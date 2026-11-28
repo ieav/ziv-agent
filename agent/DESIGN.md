@@ -29,6 +29,7 @@
 | 记忆修复批次（2026-11-27）：注入即续期 + 首条消息注入 + 按问题检索 + 关键事实全覆盖 + ToolRecall / SessionNotes | docs/memory-fix-plan.md：单测 476 pass / 5 skip，pty 29/29（新增 S28/S29）；schema 未动 |
 | 记忆修复续批（2026-11-27）：事实查重+ 分窗提取覆盖完整对话 + `/memory` 子命令与置顶 + 用户层（跨项目）+ 多窗口可见性修复 | docs/memory-fix-plan.md §6：单测 492 pass / 5 skip，pty 30/30（新增 S30）；schema 未动（置顶复用 `scope` 列） |
 | 记忆修复批的代码审查与再修（2026-11-27）：审查查出 /skill reload 越界 panic、截断回复丢档、查重丢真事实等；修复后二次复审又查出修复引入的回归并再修 | docs/memory-fix-plan.md §7（含 §7.8 二次复审）：单测 504 pass / 5 skip，pty 33/33（新增 S31-S33）；schema 未动 |
+| 记忆修复批的三～五轮复审与再修（2026-11-28）：Linux / Windows 的存档目录 iterate、提取回复按窗解析、查重不丢符号、重试链有界且认时间、积压按旧 → 新入库、旧存档的改口不覆盖新说法、同义否定各留一行、单位首字母大小写保留 | docs/memory-fix-plan.md §7.9–§7.12 + §8（按代码的现状逻辑）：单测 559 pass / 5 skip（564），pty 34/34（新增 S34）；schema 未动；真模型行为与 Linux / Windows 实跑未验证 |
 
 **v3 原表（承诺兑现核对，保持不变）：**
 

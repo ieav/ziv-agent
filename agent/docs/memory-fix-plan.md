@@ -1001,3 +1001,118 @@ LLM 路径没有空白门（≥8 字节全空白的 content 会入库）。
 - pty `python3 scripts/pty_suite.py` → **34/34**（S32 的放弃提示断言换成新措辞
   「连续 3 次拿到没法用的回复」）。
 - 交叉编译：三个发布目标构建通过（未在目标平台运行）。
+
+## 8. 现在的逻辑（按代码，2026-11-28，对应提交 a6a1f1f）
+
+> §1–§7 是按批次累积的记录；这一节把五轮之后**实际在跑的逻辑**按一次会话的
+> 时间顺序收成一份，函数名都是当前源码里的。用户层的说明见 USAGE.md §5.8。
+
+### 8.1 一次会话里（主线程）
+
+1. **启动**（`repl.run`）：打开项目层 `.ziv/memory.db` 与用户层
+   `~/.local/share/ziv/memory.db`（用户层不可用就只用项目层）。模型可用时
+   `spawnPendingExtraction` 起后台线程补提上次存档（见 8.3）。
+2. **提示符循环顶**（每轮）：`reapAbandonedExtractions`（同步档被弃提取的
+   回收）→ `collectPendingExtraction`（一次收一份，见 8.3）→ worker 空闲且
+   模型可用 → `spawnPendingExtraction` 补位。
+3. **第一条真实消息**（`repl.zig` `injectMemoryBlock` 调用点）：先
+   `collectPendingExtraction` 一次（上次会话的回复可能刚落盘），再建记忆块——
+   取项目层最近 1000 条 + 用户层全部，按 `0.5 × e 衰减（τ = 30 天）+ 0.5 × 与
+   锚点的词面余弦` 排序（锚点 = 本条消息的话题向量），置顶的整体排最前，预算
+   `memory_budget_tokens × 窗口系数`（200–8000 token）内拼成一块追加到 system
+   消息末尾；入选的每条 `touchAmong`（访问次数 +1、更新时间刷新）。只敲命令
+   不发言的会话不注入；`/clear` / `/resume` 之后复位，下一条消息重新注入。
+4. **每个回合**：`retrieveRelated` 用当前消息再查一遍两层库，词面余弦 ≥ 0.20
+   的最多 4 条、且不在记忆块里的，拼成请求尾注（不进历史，前缀缓存不受影响）；
+   命中的 `touchAt`。回合结束后拿最近 3 条用户消息的话题向量与首条消息的基线
+   比，余弦 < 0.618 且本会话还没重排过 → 重排一次记忆块（同排序、同预算、同步
+   续期）。
+5. **清理**：cron 每 e×30 分钟（≈81.5 分钟）跑 `memoryDecayTask`，本会话第一次
+   注入之后才生效（首次注入后另补跑一次，每进程一次）：两个库各自取"30 天没
+   更新、非 `user` 类、未置顶"的条目，按 `e^(-天数/30) × (访问次数+1)` 从弱到强
+   清掉 38.2%（候选不足 4 条不清）。
+6. **对话边界**（`/quit`、Ctrl-D、`/clear`、`/resume`）：`closeConversation` →
+   `sessionEndExtraction`（8.2）；`/clear` 再清历史（保留 system 消息，重建
+   提示词、摘掉记忆块 / 关键事实块并释放槽位，ToolRecall 起点前移到 /clear）。
+
+### 8.2 退出时的提取（`sessionEndExtraction`）
+
+- `ZIV_EXIT_EXTRACT_MS>0`（同步档）：`extractSessionMemoriesBounded` 有界等
+  模型，结果主线程 `applyAndReport` 落库；超时 → 关键词兜底，被弃 worker 的
+  晚到结果只清理不入库。死线内没来得及请求的窗计入 `unattempted_windows`，
+  提示写明「N 窗没来得及提取」。
+- 默认（延迟档）：
+  1. 没有模型 → 先跑关键词兜底 `extractSessionMemoriesCounted`：触发词
+     `prefer / always / never / 不要 / 总是 / 喜欢` → `user_preference` 类但
+     **留在项目层**；`error / fix / 解决 / 修复` → `error_solution`；
+     `function / struct / const / zig` → `technical_fact`。只存触发词所在的
+     那一句（≤320 B），`isLowSignal` 挡符号噪声，近似去重；全部写成功才给
+     存档打 `.kw`。
+  2. `renderExtractionTranscript`：不含 system、不含 harness 帧（技能帧只留
+     用户写的 Task 段）、工具参数与结果只留头部、末尾并入会话笔记；不足
+     200 B 不存档。
+  3. `deferSessionExtraction`：写 `<stem>.txt`，stem = max(now, 最新存档 + 1)
+     （毫秒时间戳，撞名继续 +1——存档的先后处处按 stem 比），只存会被提取
+     的那一段（最新一头往前，最多 8 × 24 KB）。存档失败且有模型 → 当场跑
+     关键词兜底。
+  4. `displacePendingArchives`：积压超过 8 份时从最旧的请出——带 `.kw` 的
+     直接删；否则先对转录跑关键词兜底再删并提示。兜底写失败 → **不挤**，记
+     一轮 `.wfails`（各轮间隔 30 秒 → 6 小时，共 5 轮；退避期内不碰），轮次
+     走完才弃并提示"最终没能写入记忆库，已放弃"。
+
+### 8.3 下次启动的补提（后台线程提取，主线程落库）
+
+- `spawnPendingExtraction`：有 worker 在飞（busy 闸）、或存档目录连续 3 次写
+  失败已暂停 → 不起。否则 `pickPendingArchive` 取**最旧**的一份可提存档
+  （`.reply` 未入库、`.gaveup` 待收尾、`.retry` 退避期内、`.attempt` 5 分钟内
+  还新鲜的都跳过）。
+- `pendingWorker`：写 `.attempt`（开始时间）→ 读转录 → `llmExtractReplyTexts`：
+  按 24 KB 分窗（按消息行对齐），最新一窗一定提，再逐窗往前，最多 8 窗；每窗
+  一次 `complete`（`max_tokens` 2048、temperature 0.2），正文里的 0x1F 换成空格，
+  每窗后面跟一个窗结束标记——完整 `<window/>`、截断 `<truncated/>`、空回复
+  `<window/>`、没请求 `<skipped/>`；回复原文原子写到 `.reply`，删 `.attempt`。
+  失败分类：空回复 → `.fails` +1（第 3 次写 `.gaveup`）；其它错误（网关 /
+  传输 / 内存）→ `.retry` 记退避（1 分钟、5 分钟、15 分钟、1、2、4、8 小时，第
+  8 次 `.gaveup`）；`.reply` 写不出 → 记退避 + 本地写失败计数（连续 3 次暂停
+  到重启）。
+- `collectPendingExtraction`（每轮一份，stem 最旧优先，`.wfails` 退避期内的
+  跳过）：
+  - 只有 `.gaveup` → `giveUpPending`：没 `.kw` 的先跑关键词兜底；兜底写失败 →
+    存档保留、记 `.wfails` 轮次；轮次走完 → 删全部文件、提示"已放弃"；否则删
+    全部文件、提示兜底结果。
+  - 有 `.reply` → `ingestPendingReply`：`parseExtractionReply` 按窗标记切窗，
+    每窗的结局三种——已处理 / 切断（→ `ExtractTruncated`）/ 没有可用内容（计
+    `skipped_windows`）。解析失败（Truncated / NoJson / EmptyReply）记 `.fails`：
+    不到第 3 次当场删 `.reply` 让 worker 重提，第 3 次 → `giveUpPending`。成功
+    → `applyLlmExtraction` 落库（带上存档时间）；有写失败 → `.reply` 留着、记
+    `.wfails` 轮次并提示；全部成功 → 删全部文件，提示"已完成并入库"（0 条时
+    如实说"没有需要入库的新事实"）。
+  - 顺手清掉没有存档做锚的附带文件（两进程竞态留下的）。
+
+### 8.4 落库与查重（`applyLlmExtraction` → `storeFact`）
+
+- **入库顺序**：窗块逆序（回复里最新一窗在前）、块内正序（提示词要求按对话
+  出现顺序、从旧到新列）——"后处理者胜"，改口时库里留最新说法。
+- **每条事实**：类型 → 层（模型判 `user_preference` 且用户层可用 → 用户层，
+  其余项目层；关键词兜底一律项目层）；`findFactInSlot` 在同类型事实里找
+  "同一件事"（先过词面余弦 0.20 预筛，再 `classify`）：
+  - `same_fact` → 原地更新：旧正文归一化更长（≤400 码点）就留旧正文，否则取
+    新；id、置顶、访问次数、创建时间保留。
+  - `superseded` → 以新说法覆盖；但来的事实比库里那条**早**（存档时间 <
+    创建时间）时不覆盖、另存一行。翻转命中优先于包含命中。
+  - `distinct` → 新增。
+- **`classify` 四条规则**（`memory/fact_dedup.zig`）：① 归一化相等 → same_fact；
+  ② 剔否定后相等、且**恰好一侧**剔掉过否定（"否定 + 助动词"与"只删否定字"两种
+  剔法各比一次）→ superseded；③ 否定同侧 + 子串包含（≥5 码点、两端在词边界）
+  → same_fact；④ 其余 distinct。归一化只丢句读：字母数字、汉字、运算符、词内
+  标点、非 ASCII 的字母 / 数字 / 符号都保留；全角折半角；破折号夹在字母数字
+  之间（可隔空白）折 `-`；数字后面单位的首字母与 b/B 保留大小写。
+- id = 内容 + 事实类型的双 Wyhash；写入是 upsert（`scope` 置顶状态保留）；
+  实体 / 关系写知识图谱（仍是只写不读）。
+
+### 8.5 控制面
+
+`/memory`（统计 + 最近 5 条）、`list / search / show / pin / unpin / forget /
+user / project`；`/context` 看注入条数；`SessionNotes`（模型自写的会话便签，
+随每个请求的尾注回显，退出并入提取）；`ToolRecall`（按 id 取回工具输出全文，
+`/clear`、`/resume` 换掉对话后之前的不再可取）。
