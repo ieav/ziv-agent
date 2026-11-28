@@ -38,6 +38,7 @@ const file_history = @import("../checkpoint/file_history.zig");
 const turn_clock = @import("../util/turn_clock.zig");
 const rollback_mod = @import("../checkpoint/rollback.zig");
 const task_store = @import("../tools/task_store.zig");
+const session_notes_mod = @import("../tools/notes_store.zig");
 const task_mod = @import("../task/mod.zig");
 const memory_mod = @import("../memory/mod.zig");
 const decision_trace = @import("../runtime/decision_trace.zig");
@@ -81,7 +82,7 @@ pub const ReplCtx = struct {
     skill_loader: *skills_mod.loader.SkillLoader,
     skill_manifest: ?[]u8,
     /// /skill reload 的重建目标：指向 run() 的 skill_manifest 槽位
-    /// （值字段 skill_manifest 只是启动快照，reload 要改写本体）。
+    /// （值字段 skill_manifest 是当前在 system 消息里的那份；reload 改写本体后紧跟着换块）。
     skill_manifest_slot: *?[]u8,
     /// ziv.md 规则块（rules/ziv_md.zig）：state 指针与 text 槽位供
     /// /agents reload；text 值快照供 /clear 重建 system 块时带上规则。
@@ -94,6 +95,14 @@ pub const ReplCtx = struct {
     applied_prompt_setting: *?[]const u8,
     applied_output_style: *[]const u8,
     memory_block: *?[]u8,
+    /// 记忆首注状态（2026-11-27 记忆修复批次 #8/#9）：/clear 复位 injected
+    /// 与重排标志、清空话题基线和去重清单——下一条消息按新话题重新注入。
+    mem_injected: *bool,
+    mem_block_rebuilt: *bool,
+    mem_topic_baseline: *?[]f32,
+    mem_block_ids: *std.ArrayList([16]u8),
+    /// /context 的占用口径：与提示符百分比、压缩梯子同源的校准系数。
+    token_calib: *f64,
     facts_block: *?[]u8,
     plan_block: *?[]u8,
     plan_raw_last: *?[]u8,
@@ -136,6 +145,98 @@ pub fn applyOutputStyle(
     repl_mod.reapplySystemPromptIfNeeded(applied_prompt_setting, applied_output_style, sys_prompt_owned, sys_prompt, history, alloc, switcher.settings.system_prompt, next_style);
 }
 
+/// 对话边界收尾（修复批复审 I-1/I-2）：/clear 与 /resume 共用**一份**序列。
+/// 此前两处各抄一份，/resume 那份抄漏了反思、话题基线与去重清单的自洽——
+/// 「清了基线和清单、却留着按旧对话排的记忆块」让漂移重排在恢复后永不
+/// 触发、尾注去重失效（复审确认的回归）。
+///
+/// 做的事，按顺序：
+///   1. 对即将被换走的对话跑记忆提取（与 /quit 同口径）；
+///   2. 反思 + 收尾在飞的洞察；清反思窗口（窗口里是被换走对话的查询，
+///      留着会污染下一段对话的失败率与 /diagnose 的置信度）；
+///   3. 清会话笔记（记的是被换走的对话）；
+///   4. 摘掉关键事实块（同理）；
+///   5. epoch +1（旧 rewind 点不再索引新对话）、ToolRecall 起点前移；
+///   6. 记忆注入状态整体复位：摘掉记忆块、injected 清零、话题基线与去重
+///      清单作废——**下一条消息按新对话的话题重新注入**。记忆块不是项目
+///      状态（它是按某一段对话排的序），换了对话就该重排。
+/// 调用方随后自己 clearHistory / 重建或保留 system 消息。
+fn closeConversation(ctx: *ReplCtx) void {
+    if (ctx.mem_sys.*) |*ms| {
+        memory_ops.sessionEndExtraction(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, ctx.file_writer, allocator, ctx.io, memory_ops.backgroundLlmConfig(allocator, ctx.switcher), ctx.switcher.settings.max_tokens);
+        if (ctx.window_queries.items.len > 0) {
+            // 边界路径没有 provider → 没有质量门 → 启发式洞察只打印不入库。
+            memory_ops.runReflection(ctx.reflector, ms, ctx.window_queries, ctx.window_tools, ctx.window_errors, allocator, ctx.w, null, .full, null, null);
+            memory_ops.drainReflectionInbox(allocator, ms, ctx.evbus, ctx.w);
+        }
+    }
+    if (ctx.window_queries.items.len > 0) {
+        memory_ops.resetReflectionWindow(ctx.window_queries, ctx.window_tools, ctx.window_errors, allocator);
+    }
+    session_notes_mod.clear();
+    // 摘块 + 释放走 dropSystemBlock：摘不掉（内存不足）就留着文本和槽位——
+    // /clear 紧接着整体重建 system 消息，/resume 之后还继续用（第三轮复审 n-3）。
+    if (ctx.facts_block.*) |fb| {
+        if (turn_history.dropSystemBlock(ctx.history, allocator, fb)) ctx.facts_block.* = null;
+    }
+    if (ctx.memory_block.*) |mb| {
+        if (turn_history.dropSystemBlock(ctx.history, allocator, mb)) ctx.memory_block.* = null; // the end-of-session defer must not double-free
+    }
+    ctx.injected_count.* = 0;
+    ctx.mem_injected.* = false;
+    ctx.mem_block_rebuilt.* = false;
+    if (ctx.mem_topic_baseline.*) |old| allocator.free(old);
+    ctx.mem_topic_baseline.* = null;
+    ctx.mem_block_ids.clearRetainingCapacity();
+    ctx.log.bumpEpoch();
+    ctx.log.setRecallFloor();
+}
+
+/// /skill reload 与 /skill remove 共用：重扫技能目录 → 同步补全 → 重建 system
+/// 提示里的技能清单块（只换清单块，其余块原样保留，见 dispatchSlash 里的
+/// 说明）。返回 system 消息是否已与新清单一致（复审 N-h）：
+///   · remove 此前只做了第一步——清单块和补全里还留着已删除的技能，模型会去
+///     调一个不存在的技能；
+///   · reload 此前先释放旧清单再改 history，还不看替换函数的返回值：内存
+///     不足时旧清单已被释放、history 没改成（块里挂着已释放的文本），却
+///     打印"已同步"。现在先建新清单、再改 history、最后才释放旧的；改不
+///     成就保留旧清单并如实返回 false。
+/// 只有内存不足时才会返回 false。
+fn rescanSkills(ctx: *ReplCtx) bool {
+    ctx.skill_loader.reload();
+    // Completion catalog follows the rescan (skills are /<name> commands in
+    // the popup and the coloring).
+    repl_mod.pushSkillsToPopup(ctx.skill_loader);
+    const old: ?[]u8 = ctx.skill_manifest_slot.*;
+    // 建不出清单（内存不足）就是没同步成——哪怕新旧都是空的也不报"已同步"
+    // （第三轮复审 n-1）。返回 null 则是合法的"没有可列的技能"，不算失败。
+    const new: ?[]u8 = ctx.skill_loader.buildManifest(allocator, 300) catch return false;
+    if (new) |nm| {
+        // 比对只认旧清单的指针身份（replaceSystemBlockByIdentity 不解引用旧文本）。
+        if (ctx.history.items.len > 0 and !turn_history.replaceSystemBlockByIdentity(ctx.history, allocator, old, nm)) {
+            // 没换成（内存不足）：history 里还是旧块。新清单不进槽位——否则
+            // /clear 重建 system 消息时会凭空多出一份清单。旧清单继续生效。
+            allocator.free(nm);
+            return false;
+        }
+        if (old) |om| allocator.free(om);
+        ctx.skill_manifest_slot.* = nm;
+        ctx.skill_manifest = nm;
+        return true;
+    }
+    // 新清单为空：没有技能了，或者（还有技能却）建不出来。
+    if (old) |om| {
+        if (ctx.history.items.len > 0) {
+            const removed = turn_history.replaceSystemBlockByIdentity(ctx.history, allocator, om, null);
+            if (!removed and turn_history.systemBlockPresent(ctx.history, om)) return false; // 内存不足：块还在
+        }
+        allocator.free(om);
+    }
+    ctx.skill_manifest_slot.* = null;
+    ctx.skill_manifest = null;
+    return true;
+}
+
 pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
     // S2 submit shape: the popup's Tab adopt leaves "/name " (trailing
     // space) and Enter sends it as-is — the exact-match arms below use
@@ -156,23 +257,16 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // is best-effort behind it; killing the window mid-exit
             // used to lose the whole session's learnings.
             if (ctx.mem_sys.*) |*ms| {
-                const ext_t0 = util_time.nowMillis();
-                if (memory_ops.exitExtractDeadlineMs() > 0) {
-                    memory_ops.extractSessionMemoriesBounded(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, ctx.file_writer, allocator, memory_ops.backgroundLlmConfig(allocator, ctx.switcher), ctx.switcher.settings.max_tokens, memory_ops.exitExtractDeadlineMs());
-                } else {
-                    // 2026-11-10 默认：退出零 LLM 等待——启发式（毫秒）+ 转录
-                    // 存档；LLM 提取下次启动后台补提。
-                    memory_ops.extractSessionMemories(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, null, ctx.switcher.settings.max_tokens) catch {};
-                    _ = memory_ops.deferSessionExtraction(allocator, ctx.io, ctx.history.items, ctx.w);
-                }
-                logger.info("session extraction: {d}ms", .{util_time.nowMillis() - ext_t0});
+                // 两档决策收敛在 memory_ops.sessionEndExtraction（2026-11-27）：
+                // 有模型 → 只存档、下次启动后台提取；没有模型 → 关键词兜底。
+                memory_ops.sessionEndExtraction(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, ctx.file_writer, allocator, ctx.io, memory_ops.backgroundLlmConfig(allocator, ctx.switcher), ctx.switcher.settings.max_tokens);
             }
             if (ctx.mem_sys.* != null and ctx.window_queries.items.len > 0) {
-                memory_ops.runReflection(ctx.reflector, &ctx.mem_sys.*.?, ctx.window_queries, ctx.window_tools, ctx.window_errors, allocator, ctx.w, null, .full, null, null, false); // exit path: heuristic-only, 不入库（罐头洞察无质量门，防污染）
+                // 退出/清空路径没有 provider → 没有质量门 → 启发式洞察只打印不入库。
+                memory_ops.runReflection(ctx.reflector, &ctx.mem_sys.*.?, ctx.window_queries, ctx.window_tools, ctx.window_errors, allocator, ctx.w, null, .full, null, null);
                 // Best-effort drain: an insight that already landed in the
                 // inbox is stored now; one still in flight dies with the
-                // process (the heuristic reflection was stored synchronously
-                // above — nothing of value blocks on a detached thread).
+                // process (nothing of value blocks on a detached thread).
                 memory_ops.drainReflectionInbox(allocator, if (ctx.mem_sys.*) |*ms| ms else null, ctx.evbus, ctx.w);
             }
             // Visibility: queued-but-unsent messages die with the
@@ -316,45 +410,29 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 return .handled;
             }
             if (std.mem.eql(u8, rest, "reload")) {
-                ctx.skill_loader.reload();
-                // Completion catalog follows the rescan (skills are /<name>
-                // commands in the popup and the coloring).
-                repl_mod.pushSkillsToPopup(ctx.skill_loader);
-                // Manifest rebuild + re-inject into history[0] (same block
-                // layout as startup: system → memory → manifest → rules).
-                // The rules block MUST ride along — the first version
-                // rebuilt without it and one /skill reload silently
-                // dropped the injected project rules (code-review 2026-11-11).
-                // The old manifest slice is freed first; run()'s defer owns the new.
-                if (ctx.skill_manifest_slot.*) |old| allocator.free(old);
-                ctx.skill_manifest_slot.* = ctx.skill_loader.buildManifest(allocator, 300) catch null;
-                ctx.skill_manifest = ctx.skill_manifest_slot.*;
-                if (ctx.history.items.len > 0) {
-                    const old_blocks = ctx.history.items[0].content;
-                    var nblocks: usize = 1;
-                    if (ctx.memory_block.* != null) nblocks += 1;
-                    if (ctx.skill_manifest_slot.* != null) nblocks += 1;
-                    if (ctx.rules_text_slot.* != null) nblocks += 1;
-                    const nb = try allocator.alloc(llm.ContentBlock, nblocks);
-                    nb[0] = old_blocks[0]; // system text — externally owned
-                    var bi: usize = 1;
-                    if (ctx.memory_block.*) |mb| {
-                        nb[bi] = .{ .text = mb };
-                        bi += 1;
-                    }
-                    if (ctx.skill_manifest_slot.*) |sm| {
-                        nb[bi] = .{ .text = sm };
-                        bi += 1;
-                    }
-                    if (ctx.rules_text_slot.*) |rt| nb[bi] = .{ .text = rt };
-                    allocator.free(@constCast(old_blocks));
-                    ctx.history.items[0].content = nb;
-                }
+                // 清单重建 + 同步 history[0]（2026-11-27 记忆修复批次 #12）：
+                // **只换清单块**，其余块（记忆 / 规则 / 计划 / 关键事实）原样
+                // 保留。旧实现按"system → 记忆 → 清单 → 规则"的固定清单重建，
+                // 计划块（T8）和关键事实块（T4.2）被静默丢掉——而
+                // refreshPlanAnchor 按内容指纹判断"没变"不会再补回来，直到
+                // plan.md 被改动。更早的版本连规则块也丢过（code-review
+                // 2026-11-11），同一个坑的第二次。
+                // 2026-11-27 修复批 A1：手写的"重建块数组"容量少算一个，有
+                // 技能时 reload 直接 index out of bounds panic。改用三个已有
+                // 单测覆盖的原语，四种组合不再有手写算术：
+                //   有旧清单 + 新非空 → 换块；有旧清单 + 新为空 → 删块；
+                //   无旧清单 + 新非空 → 追加；无旧清单 + 新为空 → 不动。
+                // 全部收在 rescanSkills 里（与 /skill remove 共用，见那里）。
+                const synced = rescanSkills(ctx);
                 try std.Io.Writer.print(ctx.w, "  已重扫：{d} 个技能", .{ctx.skill_loader.skills.items.len});
                 if (ctx.skill_loader.problems.items.len > 0) {
                     try std.Io.Writer.print(ctx.w, "，{d} 个未加载（/skills 查看）", .{ctx.skill_loader.problems.items.len});
                 }
-                try std.Io.Writer.writeAll(ctx.w, "。system 提示清单已同步。\n\n");
+                if (synced) {
+                    try std.Io.Writer.writeAll(ctx.w, "。system 提示清单已同步。\n\n");
+                } else {
+                    try std.Io.Writer.writeAll(ctx.w, "。system 提示清单没有同步（内存不足），模型看到的仍是旧清单——稍后再跑一次 /skill reload。\n\n");
+                }
                 try std.Io.File.Writer.flush(ctx.file_writer);
                 return .handled;
             }
@@ -466,6 +544,9 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     try std.Io.File.Writer.flush(ctx.file_writer);
                     return .handled;
                 }
+                // 确认前把要删的完整路径摆出来（注释一直写着 "with the full path"，
+                // 菜单标题里却没有——第四轮复审 nit）。
+                try std.Io.Writer.print(ctx.w, "  将删除整个目录：{s}\n", .{dir_of});
                 const items = [_][]const u8{ "删除（整个目录）", "取消" };
                 const pick = (menu.select(ctx.w, ctx.r, ctx.file_writer, "确认删除？", &items, 1) catch null) orelse {
                     try std.Io.Writer.writeAll(ctx.w, "  已取消\n\n");
@@ -482,8 +563,16 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     try std.Io.File.Writer.flush(ctx.file_writer);
                     return .handled;
                 };
-                ctx.skill_loader.reload();
-                try std.Io.Writer.print(ctx.w, "  已删除 {s}（剩 {d} 个技能）\n\n", .{ dir_of, ctx.skill_loader.skills.items.len });
+                // 删完与 reload 走同一条路：重扫 + 同步补全 + 换 system 提示里的
+                // 清单块。此前只重扫——清单块里还留着已删除的技能（复审 N-h）。
+                // 提示里的路径先拷一份：dir_of 是 skill.path 的子切片，重扫第一步
+                // 就把它释放了（第三轮复审 I-2：此前打印的是已释放的内存）。
+                const dir_copy: ?[]u8 = allocator.dupe(u8, dir_of) catch null;
+                defer if (dir_copy) |dc| allocator.free(dc);
+                const synced = rescanSkills(ctx);
+                try std.Io.Writer.print(ctx.w, "  已删除 {s}（剩 {d} 个技能）", .{ dir_copy orelse "(路径已释放)", ctx.skill_loader.skills.items.len });
+                if (!synced) try std.Io.Writer.writeAll(ctx.w, "；system 提示清单没有同步（内存不足），模型看到的仍是旧清单——稍后 /skill reload");
+                try std.Io.Writer.writeAll(ctx.w, "\n\n");
                 try std.Io.File.Writer.flush(ctx.file_writer);
                 return .handled;
             }
@@ -689,7 +778,8 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 turn_tools.printToolBody(ctx.w, result.output, turn_tools.langForToolInput(tool_name, parsed)); // dim + Ctrl+O fold, same as the agent-loop phase
                 try std.Io.Writer.writeAll(ctx.w, "\n");
             }
-            _ = ctx.log.record(tool_name, "executed", result.output, run_snap_id, run_snap_id != null, ctx.history.items.len, turn_history.turnLabelAt(ctx.history.items, ctx.history.items.len)) catch {};
+            // recordTool（2026-11-27）：/run 的输出同样可被 ToolRecall 取回。
+            _ = ctx.log.recordTool(tool_name, result.output, run_snap_id, run_snap_id != null, ctx.history.items.len, turn_history.turnLabelAt(ctx.history.items, ctx.history.items.len), "") catch {};
             allocator.free(result.output);
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
@@ -775,6 +865,15 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // this session, not after the next restart.
             repl_mod.reapplySystemPromptIfNeeded(ctx.applied_prompt_setting, ctx.applied_output_style, ctx.sys_prompt_owned, ctx.sys_prompt, ctx.history, allocator, ctx.switcher.settings.system_prompt, ctx.switcher.settings.output_style);
             return .handled;
+        } else if (std.mem.eql(u8, input, "/compact phi")) {
+            // Original φ truncation strategy, kept as an explicit option
+            // (also what auto-compaction runs).修复批 B10：此分支必须排在
+            // 通配 "/compact " 之前——旧顺序里 focus=="phi" 直接 return，
+            // 这个分支永不可达，敲 /compact phi 什么也不发生（而所有失败
+            // 提示都指向它）。
+            try turn_history.compactHistoryPhi(ctx.history, allocator, ctx.w, ctx.log, ctx.facts_block);
+            try std.Io.File.Writer.flush(ctx.file_writer);
+            return .handled;
         } else if (std.mem.eql(u8, input, "/compact") or std.mem.startsWith(u8, input, "/compact ")) {
             // Claude-style: LLM summarizes the OLDER conversation; the
             // summary replaces it and the most recent messages are kept
@@ -783,14 +882,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // the command steers the summary:
             //   /compact 重点保留数据库迁移的决策
             const focus = std.mem.trim(u8, input["/compact".len..], " \t");
-            if (std.mem.eql(u8, focus, "phi")) return .handled; // handled below
-            try turn_history.compactHistory(ctx.history, ctx.switcher, ctx.log, allocator, ctx.w, ctx.file_writer, ctx.total_input_tokens, ctx.total_output_tokens, focus);
-            try std.Io.File.Writer.flush(ctx.file_writer);
-            return .handled;
-        } else if (std.mem.eql(u8, input, "/compact phi")) {
-            // Original φ truncation strategy, kept as an explicit option
-            // (also what auto-compaction runs).
-            try turn_history.compactHistoryPhi(ctx.history, allocator, ctx.w, ctx.log, ctx.facts_block);
+            try turn_history.compactHistory(ctx.history, ctx.switcher, ctx.log, allocator, ctx.w, ctx.file_writer, ctx.total_input_tokens, ctx.total_output_tokens, ctx.facts_block, focus);
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/clear") or std.mem.eql(u8, input, "/reset") or std.mem.eql(u8, input, "/new")) {
@@ -804,60 +896,73 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // Extract memories FIRST (valuable, durable, ms) — reflection
             // is best-effort behind it; killing the window mid-exit
             // used to lose the whole session's learnings.
-            if (ctx.mem_sys.*) |*ms| {
-                const ext_t0 = util_time.nowMillis();
-                if (memory_ops.exitExtractDeadlineMs() > 0) {
-                    memory_ops.extractSessionMemoriesBounded(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, ctx.file_writer, allocator, memory_ops.backgroundLlmConfig(allocator, ctx.switcher), ctx.switcher.settings.max_tokens, memory_ops.exitExtractDeadlineMs());
-                } else {
-                    // 2026-11-10 默认：退出零 LLM 等待——启发式（毫秒）+ 转录
-                    // 存档；LLM 提取下次启动后台补提。
-                    memory_ops.extractSessionMemories(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, null, ctx.switcher.settings.max_tokens) catch {};
-                    _ = memory_ops.deferSessionExtraction(allocator, ctx.io, ctx.history.items, ctx.w);
-                }
-                logger.info("session extraction: {d}ms", .{util_time.nowMillis() - ext_t0});
-            }
-            if (ctx.mem_sys.* != null and ctx.window_queries.items.len > 0) {
-                memory_ops.runReflection(ctx.reflector, &ctx.mem_sys.*.?, ctx.window_queries, ctx.window_tools, ctx.window_errors, allocator, ctx.w, null, .full, null, null, false); // exit path: heuristic-only, 不入库（罐头洞察无质量门，防污染）
-                // Best-effort drain: an insight that already landed in the
-                // inbox is stored now; one still in flight dies with the
-                // process (the heuristic reflection was stored synchronously
-                // above — nothing of value blocks on a detached thread).
-                memory_ops.drainReflectionInbox(allocator, if (ctx.mem_sys.*) |*ms| ms else null, ctx.evbus, ctx.w);
-            }
+            // 对话边界收尾（提取 + 反思 + 清反思窗口 + 清笔记 + epoch +
+            // recall 起点 + 注入状态复位）走 closeConversation——与 /resume
+            // 同一份序列（修复批复审 I-1/I-2：两份手写序列曾再次漂移）。
+            closeConversation(ctx);
             turn_history.clearHistory(ctx.history, allocator);
-            ctx.log.bumpEpoch();
-            // Drop the stale memory-injection block from the surviving
-            // system message so the fresh conversation isn't primed
-            // with the cleared one's memories.
-            if (ctx.memory_block.*) |mb| {
-                allocator.free(mb);
-                // Rebuild the prompt so the embedded date/time is fresh —
-                // a session crossing midnight must not keep answering
-                // date questions with yesterday. (defer frees whatever
-                // sys_prompt_owned holds at scope exit, so swapping here
-                // stays single-ownership.)
-                if (ctx.sys_prompt_owned.*) |sp| allocator.free(sp);
-                ctx.sys_prompt_owned.* = system_prompt_mod.buildSystemPrompt(allocator, ctx.switcher.settings.system_prompt, ctx.switcher.settings.output_style) catch null;
-                ctx.sys_prompt.* = ctx.sys_prompt_owned.* orelse system_prompt_mod.default_system_prompt;
-                const fresh_count: usize = 1 + @as(usize, @intFromBool(ctx.skill_manifest != null)) + @as(usize, @intFromBool(ctx.rules_text != null));
-                const fresh_blocks = try allocator.alloc(llm.ContentBlock, fresh_count);
-                fresh_blocks[0] = .{ .text = ctx.sys_prompt.* };
-                // The skill manifest must survive /clear — rebuilding a
-                // single-block message dropped it, leaving the model
-                // blind to every /<skill> until restart (the manifest
-                // string stays owned by the outer defer). Project rules
-                // (ziv.md) survive for the same reason: rules are not
-                // session state.
-                var fi: usize = 1;
-                if (ctx.skill_manifest) |sm| {
-                    fresh_blocks[fi] = .{ .text = sm };
-                    fi += 1;
-                }
-                if (ctx.rules_text) |rt| fresh_blocks[fi] = .{ .text = rt };
+            // 重建 system 消息（2026-11-27 记忆修复批次 #9/#12）。/clear 之后留下
+            // 的是"项目状态"，不是"会话状态"：
+            //   · 提示词重新 build——内嵌的日期时间要新鲜（跨午夜的会话不能
+            //     还在回答昨天的日期）；
+            //   · 技能清单、项目规则保留（旧教训：两者都曾被这里丢过）；
+            //   · 计划块保留——.ziv/plan.md 是项目状态。旧实现按固定清单重建
+            //     时把它丢了，而 refreshPlanAnchor 按内容指纹判断"没变"不会
+            //     补回来，直到 plan.md 被改动；
+            //   · 记忆块摘掉，但下一条消息会按新话题重新注入（旧实现摘掉之后
+            //     整个进程都没有记忆）；
+            //   · 关键事实块丢掉并清空槽位——那是被清掉的对话的事实。旧实现
+            //     已把它从 system 消息里丢掉，槽位却还留着，下次截断式压缩又
+            //     合并回来。
+            // defer 负责释放 sys_prompt_owned 持有的旧值，这里的换装保持单一所有权。
+            // 先分配、再释放（第五轮复审 Y-2）：新 prompt 与新块数组都到手之后
+            // 才释放旧 prompt——此前先释放再 try alloc，内存不足时 history[0] 的
+            // 正文（仍指着旧 prompt）悬空。与压缩的"先分配、再清空"同一个标准。
+            const fresh_prompt: ?[]u8 = system_prompt_mod.buildSystemPrompt(allocator, ctx.switcher.settings.system_prompt, ctx.switcher.settings.output_style) catch null;
+            const fresh_count: usize = 1 +
+                @as(usize, @intFromBool(ctx.skill_manifest != null)) +
+                @as(usize, @intFromBool(ctx.rules_text != null)) +
+                @as(usize, @intFromBool(ctx.plan_block.* != null));
+            const fresh_blocks = allocator.alloc(llm.ContentBlock, fresh_count) catch |e| {
+                if (fresh_prompt) |fp| allocator.free(fp);
+                return e;
+            };
+            if (ctx.sys_prompt_owned.*) |sp| allocator.free(sp);
+            ctx.sys_prompt_owned.* = fresh_prompt;
+            ctx.sys_prompt.* = ctx.sys_prompt_owned.* orelse system_prompt_mod.default_system_prompt;
+            fresh_blocks[0] = .{ .text = ctx.sys_prompt.* };
+            var fi: usize = 1;
+            if (ctx.skill_manifest) |sm| {
+                fresh_blocks[fi] = .{ .text = sm };
+                fi += 1;
+            }
+            if (ctx.rules_text) |rt| {
+                fresh_blocks[fi] = .{ .text = rt };
+                fi += 1;
+            }
+            if (ctx.plan_block.*) |pb| fresh_blocks[fi] = .{ .text = pb };
+            if (ctx.history.items.len > 0) {
                 allocator.free(ctx.history.items[0].content);
                 ctx.history.items[0].content = fresh_blocks;
-                ctx.memory_block.* = null; // the end-of-session defer must not double-free
-                ctx.injected_count.* = 0;
+            } else {
+                allocator.free(fresh_blocks);
+            }
+            // 记忆块、事实块、注入状态、会话笔记、epoch、recall 起点已在
+            // closeConversation 里处理；上面的重建丢掉了旧块数组。没摘掉的
+            // （内存不足时 dropSystemBlock 保留槽位）现在块已经不在 system 消息
+            // 里了——把槽位里那份文本放掉，免得日后一次压缩把被清掉的对话的
+            // 事实并回来（第四轮复审 nit）。
+            if (ctx.facts_block.*) |fb| {
+                if (!turn_history.systemBlockPresent(ctx.history, fb)) {
+                    allocator.free(fb);
+                    ctx.facts_block.* = null;
+                }
+            }
+            if (ctx.memory_block.*) |mb| {
+                if (!turn_history.systemBlockPresent(ctx.history, mb)) {
+                    allocator.free(mb);
+                    ctx.memory_block.* = null;
+                }
             }
             ctx.message_count.* = 0;
             ctx.total_input_tokens.* = 0;
@@ -867,7 +972,11 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/context")) {
-            try history_cmds.showContext(ctx.history, ctx.total_input_tokens.*, ctx.total_output_tokens.*, ctx.w);
+            // 占用口径与提示符百分比、压缩梯子同源（2026-11-27）：校准后的估算
+            // 除以当前模型的有效窗口，不再按写死的 128K 算。
+            const context_ceiling = repl_mod.effectiveContextCeiling(ctx.switcher);
+            const context_est = turn_history.applyCalibration(turn_history.estimateHistoryTokens(ctx.history.items), ctx.token_calib.*);
+            try history_cmds.showContext(ctx.history, ctx.total_input_tokens.*, ctx.total_output_tokens.*, ctx.w, context_est, context_ceiling);
             // 检测规则现场跑 + 建议分级（2026-11-10 #2）：auto_fixable
             // 的建议直接给出一键动作文案，人按不按都在他——自动改配置
             // 不做（越权风险），「动得了」落在可执行指引而非暗改。
@@ -966,8 +1075,11 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             }
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
-        } else if (std.mem.eql(u8, input, "/memory")) {
-            try memory_ops.printMemoryStatus(if (ctx.mem_sys.*) |*ms| ms else null, ctx.injected_count.*, ctx.w);
+        } else if (std.mem.eql(u8, input, "/memory") or std.mem.startsWith(u8, input, "/memory ")) {
+            // 不带参数 = 状态；list / search / show / pin / unpin / forget /
+            // user / project 见 memory_ops.runMemoryCommand（续批 #20/#21）。
+            const rest = if (input.len > "/memory".len) input["/memory".len..] else "";
+            try memory_ops.runMemoryCommand(allocator, if (ctx.mem_sys.*) |*ms| ms else null, ctx.injected_count.*, rest, ctx.w);
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.startsWith(u8, input, "/research ")) {
@@ -1237,6 +1349,12 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // process, carrying the CURRENT skills/memory/plan anchor
             // blocks) stays; restoring the old one would duplicate it and
             // free history[0] out from under the live anchor pointers.
+            //
+            // 修复批 B3 + 复审 I-1/I-2：被换走的对话是完整的一段会话——收尾
+            // 走 closeConversation（与 /clear 同一份序列）：提取、反思、
+            // 清反思窗口与笔记、摘事实块与记忆块、epoch、ToolRecall 起点、
+            // 注入状态复位。下一条消息按**恢复后**的对话重新注入记忆。
+            closeConversation(ctx);
             const db_rows = msgs.len;
             turn_history.clearHistory(ctx.history, allocator);
             var moved: usize = 0;

@@ -101,17 +101,22 @@ pub const EventBus = struct {
         }
     }
 
-    /// Get recent events from π ring buffer (uniform coverage).
+    /// Get the `count` most recent events from the π ring buffer, newest first.
     /// Caller owns the returned slice — free it with freeEvents().
+    ///
+    /// 2026-11-27 修复：`PiRingBuffer.get(i)` 是 FIFO 下标（0 = 最旧），原实现
+    /// 取 get(n-1-i) ——环里事件多于 n 时拿到的是**最早**的 n 条。唯一的调用方
+    /// 是反思提示里的"[earlier]"事件行：会话一超过 8 个事件，每次反思带的
+    /// 都是开头那几条"用户开始提问"。
     pub fn getRecentEvents(self: *Self, count: usize) []const Event {
         const n = @min(count, self.event_log.count);
         if (n == 0) return &.{};
-        // Return the last n items from the ring buffer
+        const newest = self.event_log.count - 1;
         var result: std.ArrayList(Event) = .empty;
         defer result.deinit(self.allocator);
         var i: usize = 0;
         while (i < n) : (i += 1) {
-            if (self.event_log.get(n - 1 - i)) |evt| {
+            if (self.event_log.get(newest - i)) |evt| {
                 result.append(self.allocator, evt) catch break;
             }
         }
@@ -163,4 +168,30 @@ test "EventBus emit and subscribe" {
     var buf: [128]u8 = undefined;
     const ev = Event{ .event_type = .task_completed, .timestamp = 0, .data = .{ .task_completed = .{ .jobs = 2 } } };
     try std.testing.expect(std.mem.indexOf(u8, EventBus.describe(ev, &buf), "completed") != null);
+}
+
+test "getRecentEvents returns the NEWEST n events once the ring holds more than n (2026-11-27)" {
+    var bus = EventBus.init(std.testing.allocator);
+    defer bus.deinit();
+    // 12 个带序号的事件：task_failed.ok 当序号（1..12）。
+    var i: u8 = 1;
+    while (i <= 12) : (i += 1) {
+        bus.emit(.{ .task_failed = .{ .ok = i, .failed = 0 } });
+    }
+    const recent = bus.getRecentEvents(8);
+    defer bus.freeEvents(recent);
+    try std.testing.expectEqual(@as(usize, 8), recent.len);
+    // 最新在前：12, 11, …, 5（原实现返回的是最早的 8 条：8, 7, …, 1）。
+    try std.testing.expectEqual(@as(u8, 12), recent[0].data.task_failed.ok);
+    try std.testing.expectEqual(@as(u8, 5), recent[7].data.task_failed.ok);
+
+    // 环里事件不足 n 条时全返回，同样最新在前。
+    var small = EventBus.init(std.testing.allocator);
+    defer small.deinit();
+    small.emit(.{ .task_completed = .{ .jobs = 1 } });
+    small.emit(.{ .task_completed = .{ .jobs = 2 } });
+    const all = small.getRecentEvents(8);
+    defer small.freeEvents(all);
+    try std.testing.expectEqual(@as(usize, 2), all.len);
+    try std.testing.expectEqual(@as(u8, 2), all[0].data.task_completed.jobs);
 }

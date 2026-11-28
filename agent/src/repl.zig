@@ -61,6 +61,7 @@ const injection_mod = @import("memory/injection.zig");
 const extraction_mod = @import("memory/extraction.zig");
 const reflection_mod = @import("memory/reflection.zig");
 const database_mod = @import("storage/database.zig");
+const system_dirs_mod = @import("util/system_dirs.zig");
 const math_mod = @import("math/mod.zig");
 const embedding_mod = @import("util/embedding.zig");
 const tokens_mod = @import("util/tokens.zig");
@@ -74,6 +75,8 @@ const researcher_mod = @import("research/optimization_researcher.zig");
 const env = @import("util/env.zig");
 const turn_clock = @import("util/turn_clock.zig");
 const task_store = @import("tools/task_store.zig");
+const session_notes_mod = @import("tools/notes_store.zig");
+const tool_recall_mod = @import("tools/tool_recall.zig");
 const format_mod = @import("util/format.zig");
 const diff_util = @import("util/diff.zig");
 const cancel_mod = @import("util/cancel.zig");
@@ -184,9 +187,9 @@ pub fn reloadRulesBlock(
     }
     // New content empty: drop the block if one exists.
     if (rules_text.*) |ot| {
-        _ = turn_history.removeSystemBlockByText(history, alloc, ot);
-        alloc.free(ot);
-        rules_text.* = null;
+        // 摘不掉（内存不足）就留着文本和槽位，别在 system 消息里留悬空块
+        // （第三轮复审 n-3）。
+        if (turn_history.dropSystemBlock(history, alloc, @constCast(ot))) rules_text.* = null;
         std.Io.Writer.print(w, "  [ziv.md 已移除（内容为空/文件删除）]\n", .{}) catch {};
         std.Io.File.Writer.flush(file_writer) catch {};
         return true;
@@ -229,9 +232,62 @@ fn freeCodeContextOverlay(alloc: std.mem.Allocator, overlay: []llm.Message) void
 /// 表（provider.contextEstimate）对表外模型一律按 32K 算（真窗口更大
 /// → 过早压缩、摘要套摘要信息衰减），对表内但实际窗口更小的变体会撞
 /// 400——用户显式配置的窗口永远最准。显示与梯子共用此口径。
-fn effectiveContextCeiling(switcher: *ModelSwitcher) u32 {
+/// pub（2026-11-27）：/context 的显示也走它——此前 /context 按写死的 128K
+/// 算占用，和提示符里的百分比、压缩梯子两套口径。
+pub fn effectiveContextCeiling(switcher: *ModelSwitcher) u32 {
     if (switcher.settings.context_window > 0) return switcher.settings.context_window;
     return llm.provider.contextEstimate(switcher.modelName(), switcher.backend);
+}
+
+/// 记忆块注入（2026-11-27 记忆修复批次 #8）。取最近 1000 条做候选，按
+/// "0.5×e 衰减 + 0.5×与锚点的余弦"排序（injection.buildMemoryBlockTracked），
+/// 预算内拼成一块追加到 system 消息末尾；入选条目全部续期（touch）。
+/// 返回注入条数（0 = 库空，或预算一条都放不下）。
+///
+/// 排序、预算、行格式都没变，变的只是**时机**和**锚点**：原先启动时建块、
+/// 锚点是"最近更新的一条记忆"（代理）；现在推迟到第一条真实消息——
+///   ① 锚点就是这条消息；
+///   ② 上次会话的延迟提取在启动时后台起跑，这时多半已落库；
+///   ③ 只敲命令就退出的会话不白注入；/clear 之后下一条消息重新注入
+///      （原先 /clear 之后整个进程都没有记忆）。
+/// 块追加在 system 消息末尾，此时本会话还没发过任何请求，前缀缓存无代价。
+fn injectMemoryBlock(
+    ms: *memory_mod.MemorySystem,
+    switcher: *ModelSwitcher,
+    history: *std.ArrayList(llm.Message),
+    memory_block: *?[]u8,
+    injected_count: *usize,
+    block_ids: *std.ArrayList([16]u8),
+    anchor: ?[]const f32,
+    alloc: std.mem.Allocator,
+) usize {
+    var rows_arena = std.heap.ArenaAllocator.init(alloc);
+    defer rows_arena.deinit();
+    // 候选池 1000 而不是 20：排序只能重排 SQL 返回的行，LIMIT 太小会把
+    // 更老但更有价值的记忆挡在排序之前。行分配在 arena 上，一次 reset 回收。
+    // 两层一起取（续批 #21）：项目层最近 1000 条 + 用户层全量。
+    const entries = ms.retrieveTiersArena(rows_arena.allocator(), 1000) catch return 0;
+    // T1.2：预算按当前模型的窗口缩放（8K→x0.66 … 128K→x1.66）。
+    const ctx_est = llm.provider.contextEstimate(switcher.modelName(), switcher.backend);
+    const eff_budget = injection_mod.effectiveBudget(switcher.settings.memory_budget_tokens, ctx_est);
+    var touched: std.ArrayList([16]u8) = .empty;
+    defer touched.deinit(alloc);
+    const block_opt = injection_mod.buildMemoryBlockTracked(alloc, entries, eff_budget, anchor, &touched) catch return 0;
+    const block = block_opt orelse return 0;
+    if (!turn_history.appendSystemBlock(history, alloc, block.text)) {
+        alloc.free(block.text);
+        return 0;
+    }
+    memory_block.* = block.text;
+    // 如实计数：装进预算的条数，不是候选池大小。
+    injected_count.* = block.included;
+    for (touched.items) |id| {
+        // 注入即续期：清理任务以"30 天没更新"为候选，在用的记忆要留在口径外。
+        ms.touchAmong(entries, id);
+        block_ids.append(alloc, id) catch {};
+    }
+    logger.info("memory: injected {d} entries (anchored on the first message)", .{block.included});
+    return block.included;
 }
 
 pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void {
@@ -397,6 +453,25 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         break :blk db;
     };
     defer if (mem_db) |*db| db.deinit();
+    // 用户层记忆库（2026-11-27 续批 #21）：跨项目的偏好放用户数据目录，与
+    // 各项目的库分开。打不开（没有 HOME、目录只读）就是没有用户层——一切
+    // 照旧只写项目层。声明在 mem_sys 之前：defer 后进先出，mem_sys 先释放
+    // 语句缓存，库后关。
+    var user_db: ?database_mod.Database = blk: {
+        const dir = system_dirs_mod.dataDir(allocator) catch break :blk null;
+        defer allocator.free(dir);
+        system_dirs_mod.ensureDir(dir, io) catch break :blk null;
+        const path = std.fs.path.join(allocator, &.{ dir, "memory.db" }) catch break :blk null;
+        defer allocator.free(path);
+        var db = database_mod.Database.init(allocator, path) catch break :blk null;
+        db.runMigrations() catch {
+            logger.warning("memory: user-tier migrations failed, user tier disabled", .{});
+            db.deinit();
+            break :blk null;
+        };
+        break :blk db;
+    };
+    defer if (user_db) |*db| db.deinit();
     // P3 session persistence: every turn boundary flushes new history into
     // .ziv/sessions.db; /resume brings a past conversation (blocks, model,
     // mode) back. Best-effort — the REPL runs fine without it.
@@ -432,6 +507,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     else
         null;
     defer if (mem_sys) |*ms| ms.deinit();
+    // 接入用户层（库打不开时 hasUserStore() 为 false，写入回落项目层）。
+    if (mem_sys) |*ms| {
+        if (user_db) |*udb| ms.attachUserStore(udb);
+    }
     // Semantic tier: the knowledge graph shares the memory database.
     var kgraph: ?knowledge_graph.KnowledgeGraph = if (mem_db != null)
         knowledge_graph.KnowledgeGraph.init(allocator, &mem_db.?)
@@ -443,7 +522,14 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // 结果经 .reply 文件交接，提示符循环顶落库——启动零延迟。
     if (mem_db != null) {
         if (memory_ops.backgroundLlmConfig(allocator, &switcher)) |cfg| {
-            memory_ops.spawnPendingExtraction(cfg, allocator, io);
+            // 修复批 C4：无 key / 无后端的配置不可能跑模型提取——不 spawn
+            //（此前每轮循环都起一个立即退出的线程），直接释放快照。
+            if (memory_ops.llmExtractionPossible(cfg)) {
+                memory_ops.spawnPendingExtraction(cfg, allocator, io);
+            } else {
+                var c2 = cfg;
+                c2.deinit(allocator);
+            }
         }
     }
 
@@ -575,6 +661,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // F1 契约不变；codeContextOverlay 与校准分母都消费这一份。
     var overlay_text: ?[]u8 = null;
     defer if (overlay_text) |ot| allocator.free(ot);
+    // 请求尾注的追加段（2026-11-27 记忆修复批次 #10）：按问题检索到的相关
+    // 记忆，提示符处重建、回合内冻结（F1）。会话笔记的回显在 agent 循环里
+    // 每次迭代现取（修复批 B8），不在这里。
+    var related_text: ?[]u8 = null;
+    defer if (related_text) |rt| allocator.free(rt);
     // F2（2026-11-15）：字符估算 ↔ 网关实测的会话校准系数（1.0 = 未校
     // 准）。每个响应后用 usage.input_tokens 更新；压力梯子读
     // applyCalibration(est_ctx, token_calib)。
@@ -590,29 +681,13 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     var facts_block: ?[]u8 = null;
     defer if (facts_block) |f| allocator.free(f);
 
-    if (mem_sys) |*ms| {
-        // Candidate pool of 200, not 20: the e-decay + cosine ranking only
-        // reorders what SQL already returned — with LIMIT 20, older
-        // high-value memories were evicted before ranking ever saw them.
-        // Arena-owned rows: ~3000 per-row dupes collapse into one reset.
-        var rows_arena = std.heap.ArenaAllocator.init(allocator);
-        defer rows_arena.deinit();
-        if (ms.episodic_mem.retrieveRecentArena(rows_arena.allocator(), 1000) catch null) |entries| {
-            // T1.2: scale the manual budget by the active model's context
-            // window (8K→x0.66 … 128K→x1.66) — small local models keep a
-            // lean workspace, large contexts get recall headroom.
-            const ctx_est = llm.provider.contextEstimate(switcher.modelName(), switcher.backend);
-            const eff_budget = injection_mod.effectiveBudget(switcher.settings.memory_budget_tokens, ctx_est);
-            if (injection_mod.buildMemoryBlock(allocator, entries, eff_budget) catch null) |block| {
-                memory_block = block.text;
-                // Truthful count: entries that FIT the budget, not the
-                // candidate pool size (the old count over-reported when
-                // truncation hit).
-                injected_count = block.included;
-                logger.info("memory: injected {d} entries into system prompt", .{block.included});
-            }
-        }
-    }
+    // 记忆首注状态（2026-11-27 记忆修复批次 #8/#9）。记忆块不再在启动时建，
+    // 推迟到第一条真实消息（见下方 injectMemoryBlock 调用点与上面的说明）。
+    // /clear 把 mem_injected 复位——下一条消息按新话题重新注入。
+    var mem_injected = false;
+    // 已进记忆块的条目 id：按问题检索（请求尾注）拿它去重，块里有的不再重复。
+    var mem_block_ids: std.ArrayList([16]u8) = .empty;
+    defer mem_block_ids.deinit(allocator);
     // Skill manifest: one line per skill, budgeted (bodies load on invoke).
     var skill_manifest: ?[]u8 = null;
     defer if (skill_manifest) |m| allocator.free(m);
@@ -778,8 +853,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     };
     if (agent_tool_enabled) reg.registerDynamic(
         "agent",
-        "Run 1-10 focused subagents in parallel and get their merged reports. Default is READ-ONLY (research/verification fan-out). Set 'write':true to grant FULL permissions through the user's real rules (writes/Bash allowed; anything that would ASK is still denied — headless; write dispatches run serially). Each subagent has its own context. Optional: 'tools' narrows what each subagent may use; 'fork' makes them inherit the recent conversation tail (~16K tokens); 'max_turns' caps turns (1-10).",
-        "{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"1-10 self-contained task descriptions\"},\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional tool-name whitelist for every subagent (narrows only)\"},\"fork\":{\"type\":\"boolean\",\"description\":\"Inherit the recent conversation tail (~16K tokens) instead of starting fresh\"},\"write\":{\"type\":\"boolean\",\"description\":\"Full permissions via the user's real rules (writes allowed, ask-tier denied; forces serial execution). Default false = read-only\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Per-subagent turn cap (1-10, default 10)\"}},\"required\":[\"tasks\"]}",
+        "Run 1-10 focused subagents in parallel and get their merged reports. Default is READ-ONLY (research/verification fan-out). Set 'write':true to grant FULL permissions through the user's real rules (writes/Bash allowed; anything that would ASK is still denied — headless; write dispatches run serially). Each subagent has its own context. Optional: 'tools' narrows what each subagent may use; 'fork' makes them inherit the recent conversation tail (~16K tokens); 'max_turns' caps turns (1-16).",
+        "{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"1-10 self-contained task descriptions\"},\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional tool-name whitelist for every subagent (narrows only)\"},\"fork\":{\"type\":\"boolean\",\"description\":\"Inherit the recent conversation tail (~16K tokens) instead of starting fresh\"},\"write\":{\"type\":\"boolean\",\"description\":\"Full permissions via the user's real rules (writes allowed, ask-tier denied; forces serial execution). Default false = read-only\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Per-subagent turn cap (1-16, default 16)\"}},\"required\":[\"tasks\"]}",
         agent_dispatch.executeWithCtx,
         @ptrCast(&dispatch_ctx),
         false,
@@ -858,6 +933,14 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         true,
     ) catch |e| logger.warning("ScheduleWakeup registration failed: {}", .{e});
 
+    // ToolRecall（2026-11-27 记忆修复批次 #14）：模型按编号取回本会话任意一次
+    // 工具输出的全文。历史里只有截到 16 KiB 的副本，压缩后更只剩 512 B 的
+    // 头；全文一直在操作日志里（会话级内存），此前没有任何取回通道——
+    // /history 只列工具名，/last 只留最近 8 条各 8 KiB 且模型读不到。
+    // 只读、可并发：日志只在回合之间由主线程追加（finishToolCall），工具
+    // 批次进行中没有写入方。
+    reg.registerDynamic("ToolRecall", tool_recall_mod.DESCRIPTION, tool_recall_mod.SCHEMA, tool_recall_mod.execute, @ptrCast(&log), true, true) catch |e| logger.warning("ToolRecall registration failed: {}", .{e});
+
     // Ctrl+T style toggle goes live once every var it touches exists.
     style_toggle_ctx = .{
         .switcher = &switcher,
@@ -888,12 +971,20 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
 
         // 延迟提取回收（2026-11-10）：上次会话的后台补提结果在此落库
         // （主线程 DB 写；一次一份，小步走）。
+        // 同步档超时后被弃的提取（第三轮复审 I-1）：线程收尾了的在这里回收。
+        memory_ops.reapAbandonedExtractions(allocator);
         if (mem_sys) |*ms| {
             memory_ops.collectPendingExtraction(ms, if (kgraph) |*g| g else null, &evbus, w, allocator, io);
             // B2（2026-11-22）：补位 spawn——上一份 worker 结束后此处取
             // 下一份，会话期间逐步清积压（busy 闸防重；仅主线程调用）。
             if (memory_ops.backgroundLlmConfig(allocator, &switcher)) |cfg| {
-                memory_ops.spawnPendingExtraction(cfg, allocator, io);
+                // 同上（修复批 C4）：不可能跑就不起线程。
+                if (memory_ops.llmExtractionPossible(cfg)) {
+                    memory_ops.spawnPendingExtraction(cfg, allocator, io);
+                } else {
+                    var c2 = cfg;
+                    c2.deinit(allocator);
+                }
             }
         }
 
@@ -1014,19 +1105,14 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // silently losing the session's learnings on a common exit habit.
             // Extract first, reflect last — see the /quit path note.
             if (mem_sys) |*ms| {
-                const ext_t0 = util_time.nowMillis();
-                if (memory_ops.exitExtractDeadlineMs() > 0) {
-                    memory_ops.extractSessionMemoriesBounded(ms, if (kgraph) |*g| g else null, &history, &evbus, w, &file_writer, allocator, memory_ops.backgroundLlmConfig(allocator, &switcher), switcher.settings.max_tokens, memory_ops.exitExtractDeadlineMs());
-                } else {
-                    // 2026-11-10 默认：退出零 LLM 等待（启发式毫秒级 +
-                    // 转录存档，LLM 提取下次启动后台补）。
-                    memory_ops.extractSessionMemories(ms, if (kgraph) |*g| g else null, &history, &evbus, w, null, switcher.settings.max_tokens) catch {};
-                    _ = memory_ops.deferSessionExtraction(allocator, io, history.items, w);
-                }
-                logger.info("session extraction: {d}ms", .{util_time.nowMillis() - ext_t0});
+                // 两档决策收敛在 memory_ops.sessionEndExtraction（2026-11-27）：
+                // 有模型 → 只存档、下次启动后台提取；没有模型 → 关键词兜底。
+                memory_ops.sessionEndExtraction(ms, if (kgraph) |*g| g else null, &history, &evbus, w, &file_writer, allocator, io, memory_ops.backgroundLlmConfig(allocator, &switcher), switcher.settings.max_tokens);
             }
             if (mem_sys != null and window_queries.items.len > 0) {
-                memory_ops.runReflection(&reflector, &mem_sys.?, &window_queries, &window_tools, &window_errors, allocator, w, null, .full, null, null, false); // exit: 不入库（无质量门防污染）
+                // 退出路径没有 provider → 没有质量门 → 启发式洞察只打印不入库
+                // （口径在 runReflection 里）。
+                memory_ops.runReflection(&reflector, &mem_sys.?, &window_queries, &window_tools, &window_errors, allocator, w, null, .full, null, null);
                 // Best-effort drain: an insight that already landed in the
                 // inbox is stored now; one still in flight dies with the
                 // process (the heuristic reflection was stored synchronously
@@ -1081,6 +1167,13 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .applied_prompt_setting = &applied_prompt_setting,
         .applied_output_style = &applied_output_style,
         .memory_block = &memory_block,
+        // 记忆首注状态（2026-11-27）：/clear 要复位它们，下一条消息重新注入。
+        .mem_injected = &mem_injected,
+        .mem_block_rebuilt = &mem_block_rebuilt,
+        .mem_topic_baseline = &mem_topic_baseline,
+        .mem_block_ids = &mem_block_ids,
+        // /context 的占用口径与提示符同源（校准系数）。
+        .token_calib = &token_calib,
         .facts_block = &facts_block,
         .plan_block = &plan_block,
         .plan_raw_last = &plan_raw_last,
@@ -1162,6 +1255,45 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             });
         }
 
+        // 记忆首注（2026-11-27 记忆修复批次 #8/#9）：记忆块在第一条真实消息
+        // 时才建，锚点就是这条消息（injectMemoryBlock 上方列了三条理由）。
+        if (!mem_injected) {
+            mem_injected = true;
+            if (mem_sys) |*ms| {
+                // 上次会话的补提结果若已就绪，先收进来再排块——提示符循环顶
+                // 也会收，但用户打字的那几秒里它可能刚好才落盘。
+                memory_ops.collectPendingExtraction(ms, if (kgraph) |*g| g else null, &evbus, w, allocator, io);
+                const anchor: ?[]f32 = turn_history.topicVectorOfLastUserTurns(&history, allocator);
+                _ = injectMemoryBlock(ms, &switcher, &history, &memory_block, &injected_count, &mem_block_ids, anchor, allocator);
+                // 基线 = 首条消息的话题：之后每回合拿最近 3 条用户消息的话题
+                // 与它比，余弦跌破 0.618 才重排（每会话最多一次，下方）。
+                if (mem_topic_baseline) |old| allocator.free(old);
+                mem_topic_baseline = anchor; // 所有权移交（null 一并移交）
+                // 清理任务以"注入即续期"为前提：本会话的第一次清理必须排在
+                // 第一次注入之后。cron 在循环顶的首次触发因 injected=false
+                // 直接返回，这里补跑（失败只记日志口径）。
+                // 修复批 B7：① 补跑**每进程至多一次**（catchup_done）——/clear
+                // 复位 mem_injected 后每次首注都补跑一轮，"每轮清剩余候选的
+                // 38.2%"会复利清盘；② 补跑排在**检索之后**——先让本条消息
+                // 把相关的过期记忆续期，再清剩下的。
+                decay_ctx.injected = true;
+            }
+        }
+        // 每回合的按问题检索（#10）：用当前消息再查一遍全库，相关的几条走
+        // 请求尾注（不进历史，前缀缓存不受影响）。块里已有的条目不重复。
+        if (mem_sys) |*ms| {
+            if (related_text) |rt| allocator.free(rt);
+            related_text = null;
+            var rel_arena = std.heap.ArenaAllocator.init(allocator);
+            defer rel_arena.deinit();
+            related_text = memory_ops.retrieveRelated(ms, allocator, rel_arena.allocator(), input, mem_block_ids.items);
+        }
+        // B7：检索续期完，再补跑第一次清理（每进程一次）。
+        if (decay_ctx.injected and !decay_ctx.catchup_done) {
+            decay_ctx.catchup_done = true;
+            memory_ops.memoryDecayTask(@ptrCast(&decay_ctx)) catch |e| logger.warning("memory decay sweep failed: {}", .{e});
+        }
+
         // Reflection window + message counter (M4): reflect() bails on an
         // empty window — without this append the whole reflection subsystem
         // silently never ran (the block was dropped in the skill commit).
@@ -1193,7 +1325,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // fallback never runs — without this step no live trace could ever
         // flag the memory tier as a diagnosis root cause.
         if (live_trace) |*t| {
-            traceAddStep(t, .memory_retrieval, if (injected_count > 0) 0.8 else 0.3, "session start", "memory block", if (injected_count > 0) "recency-ranked e-decay injection" else "no memories injected", 0, allocator) catch {};
+            traceAddStep(t, .memory_retrieval, if (injected_count > 0) 0.8 else 0.3, "first user message", "memory block", if (injected_count > 0) "e-decay + topic-cosine injection (anchored on the first message)" else "no memories injected", 0, allocator) catch {};
         }
 
         // P6-③ + F1（2026-11-15 前缀缓存修复）：per-question code context
@@ -1250,9 +1382,25 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 }
                 break :blk null;
             };
-            if (combined) |ct| {
+            // 追加段（2026-11-27 记忆修复批次 #10；修复批 B8 改）：相关记忆
+            // 接在原有合成文本之后（上面三段的字节保持不变）。**会话笔记
+            // 不再烘进 overlay_text**——它改为 agent 循环里每次迭代现取：
+            // 长任务的回合中途写的笔记，本回合的下一个请求就要能看到
+            // （回合内压缩把 tool_use 折掉之后，尾注是唯一载体）；尾消息
+            // 本就逐轮变化（历史在长），刷新它没有前缀缓存代价。
+            var full: ?[]u8 = combined;
+            const related_part: []const u8 = related_text orelse "";
+            if (related_part.len > 0) {
+                const base: []const u8 = full orelse "";
+                const lead: []const u8 = if (base.len > 0) "\n" else "";
+                if (std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ base, lead, related_part })) |joined| {
+                    if (full) |old| allocator.free(old);
+                    full = joined;
+                } else |_| {}
+            }
+            if (full) |ft| {
                 if (overlay_text) |ot| allocator.free(ot);
-                overlay_text = ct;
+                overlay_text = ft;
             } else if (overlay_text) |ot| {
                 allocator.free(ot);
                 overlay_text = null;
@@ -1358,7 +1506,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         const before_pct = est_eff * 100 / ceiling;
                         std.Io.Writer.print(ow, "\x1b[2m  [上下文 {d}% — 自动提炼压缩（LLM 摘要 + 近5轮原文）…]\x1b[0m\n", .{before_pct}) catch {};
                         try std.Io.File.Writer.flush(&file_writer);
-                        turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, "", turn_history.HYBRID_KEEP) catch {};
+                        turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, &facts_block, "", turn_history.HYBRID_KEEP) catch {};
                         est_ctx = turn_history.estimateHistoryTokens(history.items);
                         est_eff = turn_history.applyCalibration(est_ctx, token_calib);
                         if (live_trace) |*t| {
@@ -1372,7 +1520,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         const before_pct = est_eff * 100 / ceiling;
                         std.Io.Writer.print(ow, "\x1b[2m  [上下文 {d}% — 紧急提炼（摘要 + 近2轮原文）…]\x1b[0m\n", .{before_pct}) catch {};
                         try std.Io.File.Writer.flush(&file_writer);
-                        turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, "", 2) catch {};
+                        turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, &facts_block, "", 2) catch {};
                         est_ctx = turn_history.estimateHistoryTokens(history.items);
                         est_eff = turn_history.applyCalibration(est_ctx, token_calib);
                         if (live_trace) |*t| {
@@ -1388,7 +1536,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     if (deep_compacts == 1 and level == .extract) {
                         const pct_now = @as(f64, @floatFromInt(est_eff)) / @as(f64, @floatFromInt(ceiling));
                         const prov2 = switcher.getProvider() catch null;
+                        // 熔断器开着就不发（第三轮复审 I-4）：首轮深压刚把熔断器打满时，
+                        // 这第二发温度 0、同一份转录，多半再失败一次——白付。
                         if (pct_now > turn_history.POST_COMPACT_TARGET and prov2 != null and
+                            !turn_history.summaryBreakerOpen() and
                             switcher.settings.auto_deep_compact and
                             llm.provider.capabilityTier(switcher.modelName(), switcher.backend) == .full and
                             history.items.len > 8)
@@ -1397,7 +1548,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                             const before_pct = est_eff * 100 / ceiling;
                             std.Io.Writer.print(ow, "\x1b[2m  [压后仍 {d}%（目标 ≤45%）— 收窄再提炼（摘要 + 近2轮原文）…]\x1b[0m\n", .{before_pct}) catch {};
                             try std.Io.File.Writer.flush(&file_writer);
-                            turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, "", 2) catch {};
+                            turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, &facts_block, "", 2) catch {};
                             est_ctx = turn_history.estimateHistoryTokens(history.items);
                             est_eff = turn_history.applyCalibration(est_ctx, token_calib);
                         }
@@ -1471,8 +1622,30 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             const llm_t0 = util_time.nowMillis();
             var had_thinking = false;
             // F1: ephemeral code-context tail — request-only, freed with the
-            // iteration. Identical bytes across this turn's iterations.
-            const ctx_overlay: ?[]llm.Message = try codeContextOverlay(allocator, history.items, overlay_text, turn_t0);
+            // iteration. 代码上下文/相关记忆（overlay_text）回合内冻结；
+            // 会话笔记每次迭代现取（修复批 B8：回合中途写的笔记，下一个
+            // 请求就要可见——回合内压缩后尾注是唯一载体。尾消息本就逐轮
+            // 变化，无缓存代价）。
+            var iter_tail: ?[]u8 = null;
+            defer if (iter_tail) |t| allocator.free(t);
+            if (session_notes_mod.overlayText(allocator)) |fresh_notes| {
+                if (overlay_text) |ot| {
+                    if (std.fmt.allocPrint(allocator, "{s}\n{s}", .{ ot, fresh_notes })) |joined| {
+                        iter_tail = joined;
+                        allocator.free(fresh_notes);
+                    } else |_| {
+                        // 拼接失败（OOM）：保住代码上下文，这一迭代丢笔记。
+                        allocator.free(fresh_notes);
+                        iter_tail = allocator.dupe(u8, ot) catch null;
+                    }
+                } else {
+                    iter_tail = fresh_notes;
+                }
+            } else if (overlay_text) |ot| {
+                iter_tail = allocator.dupe(u8, ot) catch null;
+            }
+            const tail_for_request: ?[]const u8 = iter_tail orelse overlay_text;
+            const ctx_overlay: ?[]llm.Message = try codeContextOverlay(allocator, history.items, tail_for_request, turn_t0);
             defer if (ctx_overlay) |ov| freeCodeContextOverlay(allocator, ov);
             const req_msgs: []const llm.Message = ctx_overlay orelse history.items;
             const first_resp = stream_mod.streamComplete(prov, cron_ptr, req_msgs, .{
@@ -1676,7 +1849,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // 闭环修复 ③（审计）：分母补上尾注块——实测含 code context 尾
             // 注而 est_ctx 只估历史，不补会系统性高估 calib（尾注数百
             // token，短会话里偏差可观）。
-            const overlay_tokens: u32 = if (overlay_text) |ot| turn_history.estimateTextTokens(ot) else 0;
+            // 复审 N-9：会话笔记改为每迭代现取后不在 overlay_text 里了，
+            // 分母要用本轮请求实际发出去的尾注（tail_for_request）。
+            const overlay_tokens: u32 = if (tail_for_request) |tt| turn_history.estimateTextTokens(tt) else 0;
             turn_history.updateTokenCalibration(&token_calib, response.usage.input_tokens, est_ctx +| overlay_tokens);
             // Timing 口径: one window per generation, llm_t0 → accepted
             // response. The rare budget-escalation retry keeps the same
@@ -2282,13 +2457,21 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                             const eff_budget = injection_mod.effectiveBudget(switcher.settings.memory_budget_tokens, ctx_est);
                             var rows_arena = std.heap.ArenaAllocator.init(allocator);
                             defer rows_arena.deinit();
-                            if (ms.episodic_mem.retrieveRecentArena(rows_arena.allocator(), 1000) catch null) |entries| {
-                                const ents = entries;
-                                if (injection_mod.buildMemoryBlockAnchored(allocator, ents, eff_budget, cur) catch null) |nb| {
+                            if (ms.retrieveTiersArena(rows_arena.allocator(), 1000) catch null) |entries| {
+                                // 入选条目同步续期并顶替去重清单（#7/#10）。
+                                var touched: std.ArrayList([16]u8) = .empty;
+                                defer touched.deinit(allocator);
+                                if (injection_mod.buildMemoryBlockTracked(allocator, entries, eff_budget, cur, &touched) catch null) |nb| {
                                     if (turn_history.swapMemoryBlockText(&history, allocator, memory_block.?, nb.text)) {
                                         allocator.free(memory_block.?);
                                         memory_block = nb.text;
+                                        injected_count = nb.included;
                                         mem_block_rebuilt = true;
+                                        mem_block_ids.clearRetainingCapacity();
+                                        for (touched.items) |id| {
+                                            ms.touchAmong(entries, id);
+                                            mem_block_ids.append(allocator, id) catch {};
+                                        }
                                         logger.info("memory: re-anchored after topic drift (cosine < 0.618)", .{});
                                     } else allocator.free(nb.text); // no block matched: don't leak
                                 }
@@ -2306,7 +2489,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // or after a π-spaced interval; see ReflectionEngine.shouldReflect).
         evbus.emit(.{ .user_query_end = .{ .tools = window_tools, .errors = window_errors } }); // P3 event record
         if (mem_sys != null and reflector.shouldReflect()) {
-            memory_ops.runReflection(&reflector, &mem_sys.?, &window_queries, &window_tools, &window_errors, allocator, w, switcher.getProvider() catch null, llm.provider.capabilityTier(switcher.modelName(), switcher.backend), memory_ops.backgroundLlmConfig(allocator, &switcher), &evbus, true);
+            memory_ops.runReflection(&reflector, &mem_sys.?, &window_queries, &window_tools, &window_errors, allocator, w, switcher.getProvider() catch null, llm.provider.capabilityTier(switcher.modelName(), switcher.backend), memory_ops.backgroundLlmConfig(allocator, &switcher), &evbus);
             if (live_trace) |*t| {
                 traceAddStep(t, .reflection_trigger, 0.9, "query window", "insights stored", "phi/e heuristics", 0, allocator) catch {};
             }

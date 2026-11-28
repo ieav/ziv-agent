@@ -46,6 +46,7 @@ test {
     _ = @import("commands/dispatch.zig");
     _ = @import("llm/message.zig");
     _ = @import("llm/mod.zig");
+    _ = @import("llm/frame.zig");
     _ = @import("llm/ollama.zig");
     _ = @import("llm/openai.zig");
     _ = @import("llm/provider.zig");
@@ -56,6 +57,7 @@ test {
     _ = @import("math/pi_ring.zig");
     _ = @import("memory/episodic.zig");
     _ = @import("memory/extraction.zig");
+    _ = @import("memory/fact_dedup.zig");
     _ = @import("memory/injection.zig");
     _ = @import("memory/memory.zig");
     _ = @import("memory/reflection.zig");
@@ -82,6 +84,8 @@ test {
     _ = @import("tools/rule_parser.zig");
     _ = @import("tools/task_store.zig");
     _ = @import("tools/task_get.zig");
+    _ = @import("tools/notes_store.zig");
+    _ = @import("tools/tool_recall.zig");
     _ = @import("tools/bg_task.zig");
     _ = @import("util/embedding.zig");
     _ = @import("util/menu.zig");

@@ -22,7 +22,7 @@
 |---|---|---|
 | `release.sh` | 出包脚本：5 目标交叉编译 → tar.gz/zip/pkg → SHA256SUMS + install.sh/ps1 | 跟踪 |
 | `dist/` | release.sh 产物（`ziv-v<版本>/`：5 平台二进制 + 校验和 + 安装脚本）。**保持跟踪但改动放着不管**（见 agent/CLAUDE.md 发版纪律） | 跟踪 |
-| `scripts/` | 开发脚本：`pty_suite.py`（23 场景 pty 端到端测试，TUI 行为改动的验收标准）；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache **未忽略**（会冒 ?? 状态） |
+| `scripts/` | 开发脚本：`pty_suite.py`（34 个场景 pty 端到端测试，TUI 行为改动的验收标准）；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache **未忽略**（会冒 ?? 状态） |
 
 ### 运行时数据
 
@@ -41,7 +41,7 @@
 | `TODO.md` | 任务清单与路线 |
 | `ziv.md` | 项目级 AI 规则块——repl.zig 热加载（每提示符刷新）注入 system prompt |
 | `CLAUDE.md` | 本仓给 Claude Code 的规则（dist 产物纪律） |
-| `docs/` | 专题文档：`tui-architecture`（TUI 不变量，改动须同步）、`tui-event-loop-plan`、`ziv-roadmap`、`ziv-project-root`（.ziv 锚定）、`windows-port-analysis`、`upgrade-plan`、`bug-patterns`、`config-ux-design`（配置操作规程 v2.1）、`harness-efficiency-plan`、`workflow-spike`、`repo-layout`（本文） |
+| `docs/` | 专题文档：`tui-architecture`（TUI 不变量，改动须同步）、`tui-event-loop-plan`、`ziv-roadmap`、`ziv-project-root`（.ziv 锚定）、`windows-port-analysis`、`upgrade-plan`、`bug-patterns`、`config-ux-design`（配置操作规程 v2.1）、`harness-efficiency-plan`、`long-read-plan`（长链路阅读）、`memory-fix-plan`（记忆修复批次：计划 + 落地记录）、`workflow-spike`、`repo-layout`（本文） |
 
 ### 杂物（事实记录，非清理建议）
 
@@ -63,7 +63,8 @@
 | `agent/` | oneshot（`-p` 打印模式）+ subagent 子代理 |
 | `llm/` | 后端适配（openai / claude / ollama）+ 历史 compaction + 消息模型 |
 | `session/` | 会话存储、输入历史、模型切换器 |
-| `memory/` | 记忆系统：提取 extraction、注入 injection、情景 episodic、反思 reflection |
+| `memory/` | 记忆系统：提取 extraction、注入 injection（记忆块 + 按问题检索）、情景 episodic（项目层 / 用户层两份库）、事实查重 fact_dedup、反思 reflection |
+| `tools/` 下的会话记忆 | `notes_store.zig`（会话笔记存储）+ `session_notes.zig`（工具）+ `tool_recall.zig`（工具输出全文取回，数据源是 checkpoint/op_log.zig） |
 | `knowledge/` | 知识图 graph + Web 搜索 search |
 | `research/` | optimization_researcher：并发搜方案、排序、兼容性打分（消费 math/） |
 | `storage/` | SQLite + 向量底座（`sqlite_c` 绑定、`vector.zig`） |

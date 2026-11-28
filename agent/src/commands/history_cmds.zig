@@ -13,9 +13,14 @@ const turn_history = @import("../turn/history.zig");
 const repl_mod = @import("../repl.zig");
 
 /// Show current context usage.
-pub fn showContext(history: *std.ArrayList(llm.Message), total_in: u64, total_out: u64, w: *std.Io.Writer) !void {
-    const est = turn_history.estimateHistoryTokens(history.items);
-    const pct = @as(f64, @floatFromInt(est)) / @as(f64, @floatFromInt(repl_mod.MAX_CONTEXT_TOKENS)) * 100.0;
+///
+/// `est` 是校准后的占用估算、`ceiling` 是当前模型的有效窗口——两者由调用方
+/// 按提示符百分比、压缩梯子的同一口径算出（repl.effectiveContextCeiling +
+/// applyCalibration）。2026-11-27 之前这里按写死的 128K 算百分比、把阈值
+/// 印成 61.8%：梯子早在 M3 就改成按模型窗口、75% 起压，/context 一直在报
+/// 另一套数（记忆修复批次 #16）。
+pub fn showContext(history: *std.ArrayList(llm.Message), total_in: u64, total_out: u64, w: *std.Io.Writer, est: u32, ceiling: u32) !void {
+    const pct = @as(f64, @floatFromInt(est)) / @as(f64, @floatFromInt(@max(ceiling, 1))) * 100.0;
 
     // Count by role
     var counts = [_]usize{ 0, 0, 0, 0 }; // system, user, assistant, tool
@@ -28,12 +33,12 @@ pub fn showContext(history: *std.ArrayList(llm.Message), total_in: u64, total_ou
         }
     }
 
-    const threshold = compaction.condensationTarget(repl_mod.MAX_CONTEXT_TOKENS);
-    try std.Io.Writer.print(w, "\n  Context: {d} / {d} tokens ({d:.1}%)\n", .{ est, repl_mod.MAX_CONTEXT_TOKENS, pct });
+    const onset: u64 = @as(u64, ceiling) * 75 / 100; // turn_history.COMPACT_ONSET
+    try std.Io.Writer.print(w, "\n  Context: {d} / {d} tokens ({d:.1}%)\n", .{ est, ceiling, pct });
     try std.Io.Writer.print(w, "  Messages: {d} system, {d} user, {d} assistant, {d} tool\n", .{
         counts[0], counts[1], counts[2], counts[3],
     });
-    try std.Io.Writer.print(w, "  Compaction threshold: {d} tokens (61.8%)\n", .{threshold});
+    try std.Io.Writer.print(w, "  Auto-compaction: {d} tokens (75%) · emergency at 92%\n", .{onset});
     try std.Io.Writer.print(w, "  Session total: {d} in / {d} out tokens\n\n", .{ total_in, total_out });
 }
 

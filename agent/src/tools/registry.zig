@@ -281,14 +281,22 @@ pub fn getBool(input: std.json.Value, key: []const u8) ?bool {
 /// a fresh allocation comes back (caller frees the original).
 pub const HISTORY_OUTPUT_CAP: usize = 16 * 1024;
 
-pub fn capToolOutputForHistory(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
+/// `recall_tool_name`：主会话里传 "ToolRecall"（截断标记会多给一条取回
+/// 全文的出路——修复批 C7），子代理传 null（它看不到 ToolRecall，提示
+/// 指向不存在的工具只会误导）。
+pub fn capToolOutputForHistory(alloc: std.mem.Allocator, raw: []const u8, recall_tool_name: ?[]const u8) ![]const u8 {
     if (raw.len <= HISTORY_OUTPUT_CAP) return raw;
     // Back off to a UTF-8 boundary — a mid-汉字 cut poisons every later
     // request with "Invalid UTF-8 middle byte" (same lesson as the old
     // finishToolCall inline logic).
     var cut: usize = HISTORY_OUTPUT_CAP;
     while (cut > 0 and (raw[cut] & 0xC0) == 0x80) cut -= 1;
-    const marker = try std.fmt.allocPrint(alloc, "\n[输出已截断：显示前 {d}/{d} 字节。FileRead 请传 offset/limit 分页续读；Bash/Grep 请收窄输出范围后重试]", .{ cut, raw.len });
+    var marker: []u8 = undefined;
+    if (recall_tool_name) |tn| {
+        marker = try std.fmt.allocPrint(alloc, "\n[输出已截断：显示前 {d}/{d} 字节。FileRead 请传 offset/limit 分页续读；Bash/Grep 请收窄输出范围；本会话可用 {s} 按 id 取回全文]", .{ cut, raw.len, tn });
+    } else {
+        marker = try std.fmt.allocPrint(alloc, "\n[输出已截断：显示前 {d}/{d} 字节。FileRead 请传 offset/limit 分页续读；Bash/Grep 请收窄输出范围后重试]", .{ cut, raw.len });
+    }
     defer alloc.free(marker);
     return std.mem.concat(alloc, u8, &.{ raw[0..cut], marker });
 }
@@ -628,6 +636,23 @@ pub const tool_search_tool: ToolDefinition = .{
     .search_hint = "search find tool discover",
 };
 
+/// 会话笔记（2026-11-27 记忆修复批次 #15）：模型自写的会话级便签，每个
+/// 提示符随请求尾注回显，不进历史、不受压缩影响。只碰进程内存 → 只读口径
+/// （default 免询问、plan 模式放行），与 ScheduleWakeup 同理：写的是模型
+/// 自己的便签，不是用户的文件。存储见 notes_store.zig。
+pub const session_notes_tool: ToolDefinition = .{
+    .name = "SessionNotes",
+    .description = "Keep running notes for THIS conversation: decisions made, confirmed facts, ruled-out causes, next steps. The notes are shown back to you on every turn and are NOT lost when the context is compacted — record there anything you must not forget. Actions: 'append' (default when text is given), 'set' (replace all), 'read' (default without text), 'clear'. Keep them short and current; the limit is 4 KiB.",
+    .input_schema =
+    \\{"type":"object","properties":{"action":{"type":"string","enum":["append","set","read","clear"],"description":"append = add a line (default with text); set = replace all; read = show them (default without text); clear = empty"},"text":{"type":"string","description":"The note to append, or the complete new notes for set"}}}
+    ,
+    .execute_fn = @import("session_notes.zig").execute,
+    .is_read_only = true,
+    .is_destructive = false,
+    .is_concurrency_safe_fn = alwaysConcurrencySafe,
+    .search_hint = "notes remember scratchpad session memory remember",
+};
+
 /// T9.1 plan 出环门（2026-11-19）。is_read_only=true 是刻意的：它不碰
 /// 文件，且若标成写操作，plan 模式的写拦截（auth_mode Step .plan =>
 /// deny）会把自己人也拦在外面——出环门必须在 plan 模式里可用。
@@ -679,6 +704,10 @@ pub const default_tools = &[_]ToolDefinition{
 
     // Discovery
     tool_search_tool,
+
+    // Session memory（2026-11-27：模型自写的会话笔记；原文取回 ToolRecall
+    // 是带 REPL 上下文的动态工具，在 repl.zig 注册）
+    session_notes_tool,
 };
 
 /// Convenience type for the default registry.
@@ -712,7 +741,7 @@ test "ToolRegistry has and getByName" {
 test "ToolRegistry count" {
     // +2 于 2026-11-09：TaskGet（任务详情）+ BgTask（后台任务自管理）。
     // +1 于 2026-11-19：plan_approve（T9.1 plan 出环门）。
-    try std.testing.expectEqual(@as(usize, 17), DefaultRegistry.count());
+    try std.testing.expectEqual(@as(usize, 18), DefaultRegistry.count()); // 2026-11-27：+SessionNotes
 }
 
 test "ToolDefinition matchesName" {
@@ -790,7 +819,7 @@ test "capToolOutputForHistory: under cap passes through, over cap cuts with mark
     const alloc = std.testing.allocator;
     // Under the cap: same slice back, no allocation, no marker.
     const small = "hello world";
-    const same = try capToolOutputForHistory(alloc, small);
+    const same = try capToolOutputForHistory(alloc, small, null);
     try std.testing.expectEqual(small.ptr, same.ptr);
 
     // Over the cap: fresh slice, ends with the marker naming both sizes,
@@ -799,7 +828,7 @@ test "capToolOutputForHistory: under cap passes through, over cap cuts with mark
     defer alloc.free(fat);
     @memset(fat[0 .. fat.len - 6], 'x');
     @memcpy(fat[fat.len - 6 ..], "字尾"); // 6-byte CJK tail: the cut must land on a boundary
-    const capped = try capToolOutputForHistory(alloc, fat);
+    const capped = try capToolOutputForHistory(alloc, fat, null);
     defer alloc.free(capped);
     try std.testing.expect(capped.len < fat.len + 200);
     try std.testing.expect(std.mem.indexOf(u8, capped, "输出已截断") != null);

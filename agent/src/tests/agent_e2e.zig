@@ -28,7 +28,7 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 // ── mock gateway ─────────────────────────────────────────────────────
 
-const MockMode = enum { happy, stall, gate_yes, gate_no, fail, happy_ka };
+const MockMode = enum { happy, stall, gate_yes, gate_no, fail, happy_ka, truncate_once, truncate_always, slow_ok };
 
 const MockServer = struct {
     mode: MockMode,
@@ -36,6 +36,11 @@ const MockServer = struct {
     port: u16 = 0,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     served: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// 监听窗口的起点（往上一个端口一个端口试）。前一个测试的 listener 在
+    /// `running` 翻转之后还可能活到下一次 accept 返回；macOS 上 SO_REUSEADDR
+    /// 允许两个 listener 绑同一个端口，后来的连接会落到**先绑**的那个上——
+    /// 不想被前一个测试的残留截胡，就换一个窗口。
+    port_base: u16 = 18810,
 };
 
 /// Fixed port window with probing — std.Io.net has no getsockname helper
@@ -71,7 +76,7 @@ fn mockServe(server: *MockServer) void {
     var io_state = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer io_state.deinit();
     const io = io_state.io();
-    var listener = listenOnSomePort(io, 18810) catch return;
+    var listener = listenOnSomePort(io, server.port_base) catch return;
     server.port = listener.port; // published before the accept loop starts
     while (server.running.load(.acquire)) {
         const stream = listener.server.accept(io) catch break; // listener closed → exit
@@ -85,8 +90,15 @@ fn mockServe(server: *MockServer) void {
             std.debug.print("[stall-mock] conn #{d} t={d}ms\n", .{ server.served.load(.monotonic), time_mod.nowMillis() });
         }
         switch (server.mode) {
-            .happy, .gate_yes, .gate_no => {
-                writeResponse(stream, io, server.mode);
+            .happy, .gate_yes, .gate_no, .truncate_once, .truncate_always => {
+                writeResponse(stream, io, server.mode, server.served.load(.monotonic));
+                stream.close(io);
+            },
+            // 死线过了才回：同步档已经超时退兜底，线程却还会收尾——被弃提取
+            // 的回收路径（第三轮复审 I-1）。
+            .slow_ok => {
+                time_mod.sleepMs(1500);
+                writeResponse(stream, io, server.mode, 0);
                 stream.close(io);
             },
             // 2026-11-20 段错误回归：HTTP/1.1 默认 keep-alive（不回
@@ -173,8 +185,26 @@ fn readRequest(stream: std.Io.net.Stream, io: std.Io) bool {
     return false;
 }
 
-fn writeResponse(stream: std.Io.net.Stream, io: std.Io, mode: MockMode) void {
+/// 顶到输出上限的摘要（finish_reason=length）：正文有，但尾句被切。
+const truncated_body =
+    \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"1. Goal: mock summary that got cut off at the very end of its last sec"},"finish_reason":"length"}],"usage":{"prompt_tokens":11,"completion_tokens":1024,"total_tokens":1035}}
+;
+
+const extraction_body =
+    \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"{\"facts\":[{\"type\":\"project_context\",\"content\":\"决定采用 sqlite WAL 模式并缓存全部编译产物\"}],\"entities\":[],\"relations\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":40,"total_tokens":51}}
+;
+
+const summary_body =
+    \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"1. Goal: mock summary of the older segment. 2. Key facts: none. 3. Next steps: continue."},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":40,"total_tokens":51}}
+;
+
+fn writeResponse(stream: std.Io.net.Stream, io: std.Io, mode: MockMode, served: u32) void {
+    // 第三轮复审 I-4：truncate_once 的第一发报 length（1024 的帽顶到了）、第二发
+    // （加大上限后的重试）正常收尾；truncate_always 每一发都报 length。
     const body: []const u8 = switch (mode) {
+        .truncate_once => if (served <= 1) truncated_body else summary_body,
+        .slow_ok => extraction_body,
+        .truncate_always => truncated_body,
         .gate_yes => "{\"id\":\"mock\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"yes\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}",
         .gate_no => "{\"id\":\"mock\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"no\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}",
         else => happy_body,
@@ -271,8 +301,12 @@ fn waitReady(server: *MockServer) !u16 {
 /// 漏换确定性。固定 smp_allocator（不跟调用方走：testing.allocator 会
 /// 把不 destroy 记成泄漏失败）。
 fn spawnMock(mode: MockMode) !*MockServer {
+    return spawnMockAt(mode, 18810);
+}
+
+fn spawnMockAt(mode: MockMode, port_base: u16) !*MockServer {
     const server = try std.heap.smp_allocator.create(MockServer);
-    server.* = .{ .mode = mode };
+    server.* = .{ .mode = mode, .port_base = port_base };
     const th = try std.Thread.spawn(.{}, mockServe, .{server});
     th.detach();
     _ = try waitReady(server);
@@ -351,6 +385,9 @@ test "agent dispatch E2E stall: watchdog kills, retry fails, dispatch still retu
 
 // ── P2 hybrid compaction E2E ─────────────────────────────────────────
 
+/// 一条会被 T4.2 认出来的"决定"行：含决定类关键词 + 带 .db 后缀的路径。
+const DECISION_LINE = "我们决定使用 sqlite WAL 模式，数据库文件是 /data/app.db，不要改成 delete 模式";
+
 test "hybrid compact E2E: mock gateway summarizes, layout is three-tier" {
     const alloc = std.heap.smp_allocator;
     const server = try spawnMock(.happy);
@@ -382,8 +419,13 @@ test "hybrid compact E2E: mock gateway summarizes, layout is three-tier" {
         try history.append(alloc, .{ .role = .system, .content = sb, .timestamp = 0 });
         var round: usize = 0;
         while (round < 12) : (round += 1) {
-            var ub: [64]u8 = undefined;
-            const ut = try std.fmt.bufPrint(&ub, "user question round {d}", .{round});
+            var ub: [160]u8 = undefined;
+            // Round 0 carries a decision line: it sits in the summarized
+            // segment, so only the key-facts distillation can carry it across.
+            const ut = if (round == 0)
+                std.fmt.bufPrint(&ub, "{s}", .{DECISION_LINE}) catch unreachable
+            else
+                std.fmt.bufPrint(&ub, "user question round {d}", .{round}) catch unreachable;
             const ubb = try alloc.alloc(llm.ContentBlock, 1);
             ubb[0] = .{ .text = try alloc.dupe(u8, ut) };
             try history.append(alloc, .{ .role = .user, .content = ubb, .timestamp = 0 });
@@ -413,11 +455,24 @@ test "hybrid compact E2E: mock gateway summarizes, layout is three-tier" {
     defer aw.deinit();
     var total_in: u64 = 0;
     var total_out: u64 = 0;
+    // 关键事实块挂进了 system 消息（history[0] 的一个块）：文本由下面的 history
+    // 清理统一释放，这里不能再 free 一次（初稿 double free，污染了后续测试的堆）。
+    var facts: ?[]u8 = null;
 
-    try turn_history.compactHistory(&history, &switcher, &log, alloc, &aw.writer, &fw, &total_in, &total_out, "");
+    try turn_history.compactHistory(&history, &switcher, &log, alloc, &aw.writer, &fw, &total_in, &total_out, &facts, "");
 
     // Exactly one summary call hit the mock gateway.
     try std.testing.expectEqual(@as(u32, 1), server.served.load(.monotonic));
+    // T4.2 on the hybrid path too (2026-11-27): the decision line from the
+    // SUMMARIZED segment (round 0 — mock summaries carry nothing of it)
+    // survives in the key-facts block on the system message.
+    try std.testing.expect(facts != null);
+    var facts_on_system = false;
+    for (history.items[0].content) |b| {
+        if (b == .text and std.mem.indexOf(u8, b.text, "Key facts kept through compaction:") != null and
+            std.mem.indexOf(u8, b.text, DECISION_LINE) != null) facts_on_system = true;
+    }
+    try std.testing.expect(facts_on_system);
     // Three-tier layout: system kept, summary present, last 5 rounds verbatim.
     try std.testing.expect(history.items[0].role == .system);
     var has_summary = false;
@@ -499,7 +554,7 @@ fn runReflectionWithMockGate(
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
 
-    memory_ops.runReflection(&reflector, &mem, &window, &tools, &errors, alloc, &aw.writer, prov, .full, null, null, true);
+    memory_ops.runReflection(&reflector, &mem, &window, &tools, &errors, alloc, &aw.writer, prov, .full, null, null);
 
     // Exactly one gate round trip.
     try std.testing.expectEqual(@as(u32, 1), server.served.load(.monotonic));
@@ -674,12 +729,13 @@ test "summary breaker E2E: 3 failed summaries trip, success after cooldown reset
     defer aw.deinit();
     var total_in: u64 = 0;
     var total_out: u64 = 0;
+    var facts: ?[]u8 = null; // 成功的那一腿会把它挂进 history[0]，随 history 清理释放
 
     // Three failed summary rounds: history untouched each time, breaker
     // closes on the third.
     var leg: usize = 0;
     while (leg < 3) : (leg += 1) {
-        turn_history.compactHistoryKeep(&history, &switcher, &log, alloc, &aw.writer, &fw, &total_in, &total_out, "", turn_history.HYBRID_KEEP) catch {};
+        turn_history.compactHistoryKeep(&history, &switcher, &log, alloc, &aw.writer, &fw, &total_in, &total_out, &facts, "", turn_history.HYBRID_KEEP) catch {};
         try std.testing.expectEqual(msgs_before, history.items.len);
     }
     // 请求数只设下界：provider 内部可能重试一次（served=3 或 4），
@@ -700,10 +756,236 @@ test "summary breaker E2E: 3 failed summaries trip, success after cooldown reset
     var ok_switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer ok_switcher.deinit();
 
-    turn_history.compactHistoryKeep(&history, &ok_switcher, &log, alloc, &aw.writer, &fw, &total_in, &total_out, "", turn_history.HYBRID_KEEP) catch {};
+    turn_history.compactHistoryKeep(&history, &ok_switcher, &log, alloc, &aw.writer, &fw, &total_in, &total_out, &facts, "", turn_history.HYBRID_KEEP) catch {};
     try std.testing.expect(ok_server.served.load(.monotonic) >= 1);
     try std.testing.expect(!turn_history.summaryBreakerOpen());
     try std.testing.expect(history.items.len < msgs_before); // actually compacted
+}
+
+// ── 被弃提取的回收 E2E（第三轮复审 I-1）────────────────────────────────
+
+// 说明这个测试**能**验什么、不能验什么（第四轮复审 I-3a）：worker 手里只有
+// 它自己的转录拷贝、不再引用 history，这是结构保证的（ExitExtractSlot 没有
+// history 字段），内存分配器是 smp_allocator，测不出 use-after-free；这里
+// 验的是"超时后被登记 → 线程收尾后被回收"和"晚到的模型结果不会入库"。
+test "bounded exit extraction: a worker that finishes after the deadline is reaped, and its late result is not applied" {
+    const alloc = std.heap.smp_allocator;
+    const server = try spawnMockAt(.slow_ok, 18870); // 独立端口窗口，见 MockServer.port_base
+    defer server.running.store(false, .release);
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const memory_ops = @import("../session/memory_ops.zig");
+    const memory_mod = @import("../memory/mod.zig");
+    const model_switcher = @import("../session/model_switcher.zig");
+    const config_mod = @import("../config.zig");
+    const llm = @import("../llm/mod.zig");
+    const fs_ops = @import("../util/fs_ops.zig");
+    const database_mod = @import("../storage/database.zig");
+    const time_mod2 = @import("../util/time.zig");
+
+    var pbuf: [128]u8 = undefined;
+    const db_path = try std.fmt.bufPrint(&pbuf, "/tmp/ziv_reap_{d}.db", .{time_mod2.nowMillis()});
+    defer _ = fs_ops.deleteFile(db_path);
+    var db = try database_mod.Database.init(alloc, db_path);
+    defer db.deinit();
+    try db.runMigrations();
+    var mem = memory_mod.MemorySystem.init(alloc, &db);
+    defer mem.deinit();
+
+    var settings = config_mod.Settings{};
+    settings.default_model = "gpt-mock-e2e";
+    settings.api_keys.openai = "test-key";
+    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{server.port});
+    var switcher = model_switcher.ModelSwitcher.init(settings, io);
+    defer switcher.deinit();
+
+    var history: std.ArrayList(llm.Message) = .empty;
+    {
+        const b = try alloc.alloc(llm.ContentBlock, 1);
+        b[0] = .{ .text = try alloc.dupe(u8, "SYSTEM") };
+        try history.append(alloc, .{ .role = .system, .content = b, .timestamp = 0 });
+        const b2 = try alloc.alloc(llm.ContentBlock, 1);
+        b2[0] = .{ .text = try alloc.dupe(u8, "我们决定使用 sqlite WAL 模式，数据库文件是 /data/app.db，不要改成 delete 模式") };
+        try history.append(alloc, .{ .role = .user, .content = b2, .timestamp = 1 });
+    }
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    const cfg = memory_ops.backgroundLlmConfig(alloc, &switcher);
+
+    // 先把登记表清空：别的测试留下的槽位在各自的 mock 停掉后几秒内收尾。
+    var drained: usize = 0;
+    while (memory_ops.abandonedExtractionCount() > 0 and drained < 400) : (drained += 1) {
+        memory_ops.reapAbandonedExtractions(alloc);
+        time_mod2.sleepMs(25);
+    }
+    try std.testing.expectEqual(@as(usize, 0), memory_ops.abandonedExtractionCount());
+
+    // 死线 300ms，网关 1.5s 后才回 → 超时、退关键词兜底、登记为被弃。
+    memory_ops.extractSessionMemoriesBounded(&mem, null, &history, null, &aw.writer, null, alloc, cfg, 16384, 300);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "提取超时") != null);
+    try std.testing.expectEqual(@as(usize, 1), memory_ops.abandonedExtractionCount());
+
+    // /clear 的形状：超时分支一返回就逐条释放 history。
+    for (history.items) |m| {
+        for (m.content) |b| switch (b) {
+            .text => |t| alloc.free(t),
+            else => {},
+        };
+        alloc.free(@constCast(m.content));
+    }
+    history.deinit(alloc);
+
+    // 线程还没收尾（网关 1.5s 后才回）：不回收。
+    const reaped0 = memory_ops.abandoned_reaped;
+    memory_ops.reapAbandonedExtractions(alloc);
+    try std.testing.expectEqual(@as(usize, 1), memory_ops.abandonedExtractionCount());
+    try std.testing.expectEqual(reaped0, memory_ops.abandoned_reaped);
+    // 收尾之后（最多等 10 秒）：回收，登记表清空。
+    var waited: usize = 0;
+    while (memory_ops.abandonedExtractionCount() > 0 and waited < 400) : (waited += 1) {
+        time_mod2.sleepMs(25);
+        memory_ops.reapAbandonedExtractions(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 0), memory_ops.abandonedExtractionCount());
+    try std.testing.expect(memory_ops.abandoned_reaped > reaped0);
+    // 库里只有兜底存下的那一条关键词事实：晚到的模型结果（"决定采用 sqlite WAL
+    // 模式并缓存全部编译产物"，与它不是同一句）没有人接手，不会再入库。
+    const ents = try mem.episodic_mem.retrieveRecent(5);
+    defer mem.episodic_mem.freeEntries(ents);
+    try std.testing.expectEqual(@as(usize, 1), ents.len);
+    try std.testing.expect(std.mem.indexOf(u8, ents[0].content, "WAL") != null);
+    alloc.free(settings.api_keys.openai_base_url.?);
+}
+
+// ── 摘要截断保护 E2E（第三轮复审 I-4）─────────────────────────────────
+
+const llm_e2e = @import("../llm/mod.zig");
+
+fn summaryHistory(alloc: std.mem.Allocator, history: *std.ArrayList(llm_e2e.Message)) !void {
+    const sb = try alloc.alloc(llm_e2e.ContentBlock, 1);
+    sb[0] = .{ .text = try alloc.dupe(u8, "SYSTEM") };
+    try history.append(alloc, .{ .role = .system, .content = sb, .timestamp = 0 });
+    var round: usize = 0;
+    while (round < 10) : (round += 1) {
+        var ub: [64]u8 = undefined;
+        const ut = try std.fmt.bufPrint(&ub, "user question round {d}", .{round});
+        const ubb = try alloc.alloc(llm_e2e.ContentBlock, 1);
+        ubb[0] = .{ .text = try alloc.dupe(u8, ut) };
+        try history.append(alloc, .{ .role = .user, .content = ubb, .timestamp = 0 });
+        const abb = try alloc.alloc(llm_e2e.ContentBlock, 1);
+        abb[0] = .{ .text = try alloc.dupe(u8, "assistant answer") };
+        try history.append(alloc, .{ .role = .assistant, .content = abb, .timestamp = 0 });
+        const fat = try alloc.alloc(u8, 1024);
+        @memset(fat, 'x');
+        const trb = try alloc.alloc(llm_e2e.ContentBlock, 1);
+        trb[0] = .{ .tool_result = .{ .tool_use_id = try alloc.dupe(u8, "t0"), .content = fat } };
+        try history.append(alloc, .{ .role = .user, .content = trb, .timestamp = 0 });
+    }
+}
+
+test "summary truncation E2E: a length-capped summary is retried with a larger cap before it counts as a failure" {
+    const alloc = std.heap.smp_allocator;
+    const turn_history = @import("../turn/history.zig");
+    turn_history.noteSummaryOutcome(true);
+
+    const server = try spawnMock(.truncate_once);
+    defer server.running.store(false, .release);
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const model_switcher = @import("../session/model_switcher.zig");
+    const config_mod = @import("../config.zig");
+    const op_log = @import("../checkpoint/op_log.zig");
+    const llm = @import("../llm/mod.zig");
+    var settings = config_mod.Settings{};
+    settings.default_model = "gpt-mock-e2e";
+    settings.api_keys.openai = "test-key";
+    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{server.port});
+    var switcher = model_switcher.ModelSwitcher.init(settings, io);
+    defer switcher.deinit();
+
+    var history: std.ArrayList(llm.Message) = .empty;
+    try summaryHistory(alloc, &history);
+    const msgs_before = history.items.len;
+    defer {
+        for (history.items) |m| turn_history.freeMessage(m, alloc);
+        history.deinit(alloc);
+    }
+    var log = op_log.OperationLog.init(alloc);
+    defer log.deinit();
+    const null_file = try std.Io.Dir.cwd().openFile(io, "/dev/null", .{ .mode = .write_only });
+    defer null_file.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var fw = std.Io.File.Writer.initStreaming(null_file, io, &wbuf);
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    var total_in: u64 = 0;
+    var total_out: u64 = 0;
+    var facts: ?[]u8 = null; // 成功后挂进 history[0]，随 history 清理释放
+
+    turn_history.compactHistoryKeep(&history, &switcher, &log, alloc, &aw.writer, &fw, &total_in, &total_out, &facts, "", turn_history.HYBRID_KEEP) catch {};
+    // 第一发报 length（1024 的帽）、加大上限后的重试正常收尾：两次调用，压缩成功。
+    // 只设下界：连接池里的死连接会被 provider 原样重试一次（见上面的熔断测试）。
+    try std.testing.expect(server.served.load(.monotonic) >= 2);
+    try std.testing.expect(history.items.len < msgs_before); // actually compacted
+    // 重试成功不算失败：熔断器没有被打上一次。
+    try std.testing.expect(!turn_history.summaryBreakerOpen());
+    try std.testing.expectEqual(@as(u8, 0), turn_history.summary_fails);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "output cap") == null);
+}
+
+test "summary truncation E2E: a summary that stays cut never replaces the history and trips the breaker" {
+    const alloc = std.heap.smp_allocator;
+    const turn_history = @import("../turn/history.zig");
+    turn_history.noteSummaryOutcome(true);
+
+    const server = try spawnMock(.truncate_always);
+    defer server.running.store(false, .release);
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const model_switcher = @import("../session/model_switcher.zig");
+    const config_mod = @import("../config.zig");
+    const op_log = @import("../checkpoint/op_log.zig");
+    const llm = @import("../llm/mod.zig");
+    var settings = config_mod.Settings{};
+    settings.default_model = "gpt-mock-e2e";
+    settings.api_keys.openai = "test-key";
+    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{server.port});
+    var switcher = model_switcher.ModelSwitcher.init(settings, io);
+    defer switcher.deinit();
+
+    var history: std.ArrayList(llm.Message) = .empty;
+    try summaryHistory(alloc, &history);
+    const msgs_before = history.items.len;
+    defer {
+        for (history.items) |m| turn_history.freeMessage(m, alloc);
+        history.deinit(alloc);
+    }
+    var log = op_log.OperationLog.init(alloc);
+    defer log.deinit();
+    const null_file = try std.Io.Dir.cwd().openFile(io, "/dev/null", .{ .mode = .write_only });
+    defer null_file.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var fw = std.Io.File.Writer.initStreaming(null_file, io, &wbuf);
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    var total_in: u64 = 0;
+    var total_out: u64 = 0;
+    var facts: ?[]u8 = null;
+
+    // 三轮：每轮两发都报 length，历史原样保留；第三轮把熔断器打满。
+    var leg: usize = 0;
+    while (leg < 3) : (leg += 1) {
+        aw.writer.end = 0;
+        turn_history.compactHistoryKeep(&history, &switcher, &log, alloc, &aw.writer, &fw, &total_in, &total_out, &facts, "", turn_history.HYBRID_KEEP) catch {};
+        try std.testing.expectEqual(msgs_before, history.items.len);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "output cap twice") != null);
+    }
+    try std.testing.expect(server.served.load(.monotonic) >= 6); // 每轮两发
+    try std.testing.expect(turn_history.summaryBreakerOpen());
+    turn_history.noteSummaryOutcome(true);
 }
 
 // ── model switcher retirement regression（2026-11-20 /model 段错误）──

@@ -78,8 +78,14 @@ pub const KnowledgeGraph = struct {
 
     /// Node id for an exact entity name, or null — wires LLM-extracted
     /// relations whose endpoint names may predate this session.
+    // 读到第一行就返回的缓存 SELECT 一律 `defer x.reset()`（2026-11-27 #20）：
+    // 停在半途的语句让连接的读事务一直开着。图谱与情景记忆共用一个连接，
+    // 启动时的 nodeCount() 就把快照定格在启动那一刻——整个会话看不到另一个
+    // ziv 窗口存的记忆，对方写过之后本窗口再写还会被 WAL 判成旧快照
+    // （SQLITE_BUSY_SNAPSHOT，退出时的记忆提取静默失败）。
     pub fn findNodeId(self: *Self, entity: []const u8) ?i64 {
         var find = self.stmt_find_node.acquire(self.allocator, self.db) catch return null;
+        defer find.reset();
         find.bindText(1, entity) catch return null;
         if (find.step() catch false) return find.columnInt64(0);
         return null;
@@ -90,6 +96,7 @@ pub const KnowledgeGraph = struct {
         // every session, so re-extraction grew the graph without bound.
         {
             var find = try self.stmt_find_node.acquire(self.allocator, self.db);
+            defer find.reset();
             try find.bindText(1, entity);
             if (try find.step()) return find.columnInt64(0);
         }
@@ -104,6 +111,7 @@ pub const KnowledgeGraph = struct {
         // Resolve the id by entity — on a race-lost INSERT OR IGNORE,
         // lastInsertRowId is stale and would hand out the WRONG node.
         var find = try self.stmt_find_node.acquire(self.allocator, self.db);
+        defer find.reset();
         try find.bindText(1, entity);
         if (try find.step()) return find.columnInt64(0);
         return error.NodeInsertFailed;
@@ -115,6 +123,7 @@ pub const KnowledgeGraph = struct {
         // INSERT re-added the same co_extracted edges once per run — the
         // edge table grew without bound across sessions.
         var exists = try self.stmt_edge_exists.acquire(self.allocator, self.db);
+        defer exists.reset();
         try exists.bindInt64(1, from_id);
         try exists.bindInt64(2, to_id);
         try exists.bindText(3, relation);
@@ -146,6 +155,7 @@ pub const KnowledgeGraph = struct {
     /// Get node count.
     pub fn nodeCount(self: *Self) !usize {
         var stmt = try self.stmt_count_nodes.acquire(self.allocator, self.db);
+        defer stmt.reset();
         if (!try stmt.step()) return error.NoRows;
         return @intCast(stmt.columnInt64(0));
     }

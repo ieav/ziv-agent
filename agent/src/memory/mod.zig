@@ -14,3 +14,5 @@ pub const ExtractionEngine = extraction.ExtractionEngine;
 pub const Reflection = reflection.Reflection;
 pub const ExtractedFact = extraction.ExtractedFact;
 pub const vec_dedup = @import("vec_dedup.zig");
+pub const fact_dedup = @import("fact_dedup.zig");
+pub const Tier = types.Tier;

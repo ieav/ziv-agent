@@ -407,8 +407,15 @@ pub const OllamaProvider = struct {
             }
         }
 
-        const stop_reason: provider.CompleteResponse.StopReason =
+        var stop_reason: provider.CompleteResponse.StopReason =
             if (tool_count > 0) .tool_use else .end_turn;
+        // done_reason（复审 N-f）：非流式回复此前一律报 end_turn——本地模型的
+        // 输出被 num_predict 截断时调用方不知道。提取窗靠 stop_reason 打截断
+        // 标记，这里不报，截断的窗就只能靠"没有 JSON"兜住。与流式路径
+        // （handleStreamLine）走同一个映射；带工具调用时仍报 tool_use。
+        if (tool_count == 0) {
+            if (stopReasonFromDoneReason(parsed.object.get("done_reason"))) |sr| stop_reason = sr;
+        }
 
         const usage: provider.Usage = blk: {
             var input_tokens: u32 = 0;
@@ -428,6 +435,16 @@ pub const OllamaProvider = struct {
             .stop_reason = stop_reason,
             .dom_arena = arena,
         };
+    }
+
+    /// ollama 的 done_reason → stop_reason（非流式 parseChatResponse 与流式
+    /// handleStreamLine 共用这一份映射）。"length" = 输出被 num_predict 截断；
+    /// 其它（stop / tool_call / load…）→ end_turn；字段缺失或不是字符串 → null
+    /// （调用方保持默认；老版本 ollama 的非流式回复不带这个字段）。
+    fn stopReasonFromDoneReason(v: ?std.json.Value) ?provider.CompleteResponse.StopReason {
+        const dr = v orelse return null;
+        if (dr != .string) return null;
+        return if (std.mem.eql(u8, dr.string, "length")) .max_tokens else .end_turn;
     }
 
     const OllamaLineResult = struct {
@@ -475,17 +492,7 @@ pub const OllamaProvider = struct {
                         }
                     }
                 }
-                var stop_reason: ?provider.CompleteResponse.StopReason = null;
-                if (parsed.object.get("done_reason")) |dr| {
-                    if (dr == .string) {
-                        if (std.mem.eql(u8, dr.string, "length")) {
-                            stop_reason = .max_tokens;
-                        } else {
-                            stop_reason = .end_turn;
-                        }
-                    }
-                }
-                return .{ .finished = true, .usage = usage, .stop_reason = stop_reason };
+                return .{ .finished = true, .usage = usage, .stop_reason = stopReasonFromDoneReason(parsed.object.get("done_reason")) };
             }
         }
 
@@ -662,4 +669,52 @@ test "Ollama parseChatResponse tool_calls are arena-owned with unique ids" {
     try std.testing.expect(resp.dom_arena != null);
     try std.testing.expectEqual(@as(u32, 5), resp.usage.input_tokens);
     try std.testing.expectEqual(@as(u32, 3), resp.usage.output_tokens);
+}
+
+test "Ollama parseChatResponse reports a length-capped reply as max_tokens (复审 N-f)" {
+    const config = OllamaConfig{ .model = "llama3.2" };
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = OllamaProvider.init(std.testing.allocator, io_state.io(), config);
+    defer p.deinit();
+
+    // 输出被 num_predict 截断：done_reason = "length"。
+    const cut =
+        \\{"model":"llama3.2","message":{"role":"assistant","content":"{\"facts\":[{\"type\":\"project_context\",\"content\":\"decided to"},"done":true,"done_reason":"length","prompt_eval_count":5,"eval_count":64}
+    ;
+    const resp = try p.parseChatResponse(cut);
+    defer resp.free(std.testing.allocator);
+    try std.testing.expectEqual(provider.CompleteResponse.StopReason.max_tokens, resp.stop_reason);
+
+    // 正常收尾：end_turn。
+    const done =
+        \\{"model":"llama3.2","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop","prompt_eval_count":5,"eval_count":1}
+    ;
+    const resp2 = try p.parseChatResponse(done);
+    defer resp2.free(std.testing.allocator);
+    try std.testing.expectEqual(provider.CompleteResponse.StopReason.end_turn, resp2.stop_reason);
+
+    // 没有 done_reason（老版本 ollama）：照旧 end_turn。
+    const bare =
+        \\{"model":"llama3.2","message":{"role":"assistant","content":"ok"},"done":true}
+    ;
+    const resp3 = try p.parseChatResponse(bare);
+    defer resp3.free(std.testing.allocator);
+    try std.testing.expectEqual(provider.CompleteResponse.StopReason.end_turn, resp3.stop_reason);
+
+    // 映射本身：length → max_tokens；stop / tool_call / load → end_turn；缺失、
+    // 非字符串 → null。流式路径（handleStreamLine）用的也是它。
+    try std.testing.expectEqual(@as(?provider.CompleteResponse.StopReason, .max_tokens), OllamaProvider.stopReasonFromDoneReason(.{ .string = "length" }));
+    try std.testing.expectEqual(@as(?provider.CompleteResponse.StopReason, .end_turn), OllamaProvider.stopReasonFromDoneReason(.{ .string = "stop" }));
+    try std.testing.expectEqual(@as(?provider.CompleteResponse.StopReason, .end_turn), OllamaProvider.stopReasonFromDoneReason(.{ .string = "tool_call" }));
+    try std.testing.expectEqual(@as(?provider.CompleteResponse.StopReason, null), OllamaProvider.stopReasonFromDoneReason(.{ .integer = 7 }));
+    try std.testing.expectEqual(@as(?provider.CompleteResponse.StopReason, null), OllamaProvider.stopReasonFromDoneReason(null));
+
+    // 带工具调用：即使 done_reason 是 length，也报 tool_use。
+    const tools =
+        \\{"model":"llama3.2","message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"FileRead","arguments":{"path":"/tmp/a"}}}]},"done":true,"done_reason":"length"}
+    ;
+    const resp4 = try p.parseChatResponse(tools);
+    defer resp4.free(std.testing.allocator);
+    try std.testing.expectEqual(provider.CompleteResponse.StopReason.tool_use, resp4.stop_reason);
 }

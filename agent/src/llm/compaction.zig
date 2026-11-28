@@ -59,9 +59,13 @@ pub const KEEP_TAIL_TOKEN_CAP: u32 = 12_000;
 pub const TOOL_SLIM_THRESHOLD: usize = 1 * 1024;
 pub const TOOL_SLIM_HEAD: usize = 512;
 
-/// Marker appended to a slimmed tool_result: `[截断，完整输出 N 字节]`.
+/// Marker appended to a slimmed tool_result:
+/// `[截断，完整输出 N 字节 — ToolRecall 可取回全文]`。2026-11-27 起指向
+/// ToolRecall（记忆修复批次 #14）：瘦身有损，但全文仍在操作日志里——此前
+/// 标记只说"截断了"，模型唯一的选择是重跑。**缓冲区至少 128 字节**（中文
+/// + 10 位数字约 75 B；旧标记 64 B 就够，调用方的缓冲区要跟着放大）。
 pub fn toolSlimMarker(buf: []u8, original_bytes: usize) []const u8 {
-    return std.fmt.bufPrint(buf, "\n[截断，完整输出 {d} 字节]\n", .{original_bytes}) catch "";
+    return std.fmt.bufPrint(buf, "\n[截断，完整输出 {d} 字节 — ToolRecall 可取回全文]\n", .{original_bytes}) catch "";
 }
 
 /// Round-anchored three-tier split for the hybrid strategy.
@@ -291,10 +295,16 @@ test "hybridSplit: fat single-round marathon no longer refuses to compact (2026-
 }
 
 test "toolSlimMarker carries the original byte count" {
-    var buf: [64]u8 = undefined;
+    var buf: [160]u8 = undefined;
     const m = toolSlimMarker(&buf, 16384);
     try std.testing.expect(std.mem.indexOf(u8, m, "16384") != null);
     try std.testing.expect(std.mem.indexOf(u8, m, "截断") != null);
+    // 2026-11-27 起标记指向 ToolRecall；含中文，超过 64 B——调用方的缓冲区
+    // 必须 >=128 B（旧尺寸会静默丢标记）。
+    try std.testing.expect(std.mem.indexOf(u8, m, "ToolRecall") != null);
+    try std.testing.expect(m.len > 64);
+    var small: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), toolSlimMarker(&small, 16384).len);
 }
 
 test "renderTranscript labels roles and includes tool activity" {

@@ -213,10 +213,13 @@ pub const RollbackEngine = struct {
         const keep_count: usize = if (target_idx.? == std.math.maxInt(usize)) 0 else target_idx.? + 1;
         while (self.op_log.records.items.len > keep_count) {
             const removed = self.op_log.records.pop() orelse break;
-            self.allocator.free(removed.tool_name);
-            self.allocator.free(removed.input);
-            self.allocator.free(removed.output);
+            self.op_log.freeRecord(removed);
         }
+        // 修复批复审 I-3：回退可能跨过 /clear、/resume 设下的 ToolRecall 起点
+        // （弹到起点之下）。起点是下标，不清的话此后 M-k 条新记录全在起点
+        // 之下——列表报「No tool calls」，直到日志长度重新超过起点。钳到当前
+        // 长度：边界之前的输出照旧不可取回，之后的新调用可见。
+        self.op_log.recall_floor = @min(self.op_log.recall_floor, self.op_log.records.items.len);
 
         return .{
             .restored_files = try restored_list.toOwnedSlice(self.allocator),

@@ -29,7 +29,10 @@ pub const MAX_TURNS: usize = 16;
 /// "AskUser" shorthand (exact-match deny let the real tool slip through
 /// until 2026-11-10). DirTree/Glob/Grep etc. stay VISIBLE — read-only
 /// reconnaissance is exactly what research fan-outs are for.
-const deny_tools = [_][]const u8{ "TaskCreate", "TaskList", "TaskUpdate", "TaskGet", "AskUserQuestion", "BgTask", "agent", "plan_approve", "ScheduleWakeup" };
+/// 2026-11-27 增补：ToolRecall 读的是主会话的操作日志——子代理自己的工具
+/// 调用不进那份日志，能看到也只会取回别人的输出；SessionNotes 是主会话的
+/// 便签（随主会话的请求尾注回显），多个子代理并发写会互相覆盖。
+const deny_tools = [_][]const u8{ "TaskCreate", "TaskList", "TaskUpdate", "TaskGet", "AskUserQuestion", "BgTask", "agent", "plan_approve", "ScheduleWakeup", "ToolRecall", "SessionNotes" };
 
 fn toolAllowed(name: []const u8) bool {
     for (deny_tools) |d| {
@@ -204,7 +207,7 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
         // 保持。轻量、无 LLM、可重复触发（标记行低于 min_bytes 不再命中）。
         // 阈值按全量字节（借用段也占窗），折叠只落 own_start 起的自产段。
         if (historyBytes(history.items) > ctx_ceiling * 3 * 7 / 10) {
-            _ = foldStaleResults(history.items[own_start..], alloc, 3, 256);
+            _ = foldStaleResults(history.items[own_start..], alloc, 3, FOLD_MIN_BYTES);
         }
         // In-flight cancellation: the cancel flag rides into the request
         // (watchdog-killed socket → error.EscCancelled) so an Esc'd
@@ -276,7 +279,7 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
             // complete() 超窗 400，整个任务失败，fail-fast 重试再原样爆
             // 一遍。帽子的 ptr 比较同时是「是否新分配」的判断：同一指
             // 针即原样借用（含 OOM 兜底字面量），新指针则旧串在此释放。
-            const capped: []const u8 = try registry.capToolOutputForHistory(alloc, out);
+            const capped: []const u8 = try registry.capToolOutputForHistory(alloc, out, null);
             if (capped.ptr != out.ptr) alloc.free(out);
             // Execute results become the next user turn (single block per
             // call keeps the OpenAI tool-message mapping trivial).
@@ -311,12 +314,35 @@ fn historyBytes(messages: []const llm.Message) usize {
     return n;
 }
 
+/// 折叠后保留的头部字节数（与主循环 B1 的 FOLD_DIGEST_HEAD 同值）。
+const FOLD_HEAD: usize = 256;
+
+/// 折叠标记的收尾（isFolded 匹配完整标记格式，不再靠子串嗅探——
+/// 修复批 C7：子代理读了 ziv 自己的源码，内容里出现 "[已折叠" 四个字
+/// 就被当成已折叠、永不压缩）。
+const FOLD_MARK_END = "需要全文请重新调用相应工具]";
+
+/// 已折叠过的结果（幂等：头 + 标记可能仍 ≥ min_bytes，不能再折第二次）。
+fn isFolded(content: []const u8) bool {
+    if (std.mem.indexOf(u8, content, "[已折叠") == null) return false;
+    return std.mem.indexOf(u8, content, FOLD_MARK_END) != null;
+}
+
+/// 折叠下限（C7）：头部 + 标记本身约 300+ B——比这还短的结果"折叠"后
+/// 反而变长。调用方的 min_bytes 低于此值时抬到这里。
+const FOLD_MIN_BYTES: usize = 384;
+
 /// F4b：超窗应急折叠——保留最近 `keep_results` 条工具结果原文，序数更
-/// 早且 ≥min_bytes 的替换为标记行。块数组在 block_arena（不同分配器，
-/// 不释放、随 arena 终结回收）；被替换的 content 为 cfg.alloc 所有
+/// 早且 ≥min_bytes 的替换为**头部 + 标记**。块数组在 block_arena（不同
+/// 分配器，不释放、随 arena 终结回收）；被替换的 content 为 cfg.alloc 所有
 /// （executeWhitelisted 的全部产出路径均如此，字面量兜底短于 min_bytes
 /// 永不命中），此处释放。返回折叠条数。消息数不变、id/name/role 不动
 /// ——OpenAI wire 的 use/result 配对天然保持。
+///
+/// 2026-11-27 记忆修复批次 #13：原先整条换成一行标记——子代理读了 10 个
+/// 文件、上下文一过 70% 就只剩最近 3 个文件的内容，前面的连文件名都不剩。
+/// 现在与主循环同款：前 FOLD_HEAD 字节 + 原始体量，模型保有"读过什么、
+/// 多大"的锚点。子代理没有 ToolRecall，取回只能重新调用工具。
 fn foldStaleResults(messages: []llm.Message, alloc: std.mem.Allocator, keep_results: usize, min_bytes: usize) usize {
     var total: usize = 0;
     for (messages) |m| for (m.content) |b| switch (b) {
@@ -334,7 +360,7 @@ fn foldStaleResults(messages: []llm.Message, alloc: std.mem.Allocator, keep_resu
         var has_fold = false;
         for (m.content) |b| switch (b) {
             .tool_result => |tr| {
-                if (seen + res_n < fold_below and tr.content.len >= min_bytes) has_fold = true;
+                if (seen + res_n < fold_below and tr.content.len >= min_bytes and !isFolded(tr.content)) has_fold = true;
                 res_n += 1;
             },
             else => {},
@@ -349,10 +375,14 @@ fn foldStaleResults(messages: []llm.Message, alloc: std.mem.Allocator, keep_resu
         var rord = base;
         for (old) |b| {
             if (b == .tool_result) {
-                const is_stale = rord < fold_below and b.tool_result.content.len >= min_bytes;
+                const is_stale = rord < fold_below and b.tool_result.content.len >= min_bytes and !isFolded(b.tool_result.content);
                 rord += 1;
                 if (is_stale) {
-                    const marker = std.fmt.allocPrint(alloc, "[旧输出已折叠（原 {d} B）· 需要原文请重新调用相应工具]", .{b.tool_result.content.len}) catch {
+                    // 头部回退防 mid-rune 切断毒请求。
+                    const body = b.tool_result.content;
+                    var head = @min(body.len, FOLD_HEAD);
+                    while (head > 0 and head < body.len and (body[head] & 0xC0) == 0x80) head -= 1;
+                    const marker = std.fmt.allocPrint(alloc, "{s}\n[已折叠：原 {d} B，保留前 {d} B — 需要全文请重新调用相应工具]", .{ body[0..head], body.len, head }) catch {
                         nb[bi] = b;
                         bi += 1;
                         continue;
@@ -414,7 +444,7 @@ test "foldStaleResults never touches the borrowed seed region (F4b closure fix)"
         try history.append(std.testing.allocator, .{ .role = .user, .content = rb, .timestamp = 0 });
     }
 
-    const folded = foldStaleResults(history.items[own_start..], oa, 3, 256);
+    const folded = foldStaleResults(history.items[own_start..], oa, 3, FOLD_MIN_BYTES);
     try std.testing.expectEqual(@as(usize, 2), folded);
     // 借用区：content 仍指向父会话的 bait，字节未动，无折叠标记。
     const borrowed = history.items[1].content[0].tool_result;
@@ -460,7 +490,7 @@ test "historyBytes + foldStaleResults: stale results fold, pairing intact (F4b)"
     }
     try std.testing.expect(historyBytes(history.items) > 3 * 2048);
 
-    const folded = foldStaleResults(history.items, a, 3, 256);
+    const folded = foldStaleResults(history.items, a, 3, FOLD_MIN_BYTES);
     try std.testing.expectEqual(@as(usize, 3), folded);
     try std.testing.expectEqual(@as(usize, 8), history.items.len); // 消息数不变
     var markers: usize = 0;
@@ -479,6 +509,43 @@ test "historyBytes + foldStaleResults: stale results fold, pairing intact (F4b)"
     small[0] = history.items[0];
     small[1] = history.items[1];
     try std.testing.expectEqual(@as(usize, 0), foldStaleResults(&small, a, 3, 256));
+}
+
+test "foldStaleResults keeps a head of each folded output and stays idempotent (2026-11-27)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer history.deinit(std.testing.allocator);
+    // 5 条 2 KiB 结果，各带可辨认的开头；保最近 3 条，前 2 条折。
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        const payload = try a.alloc(u8, 2048);
+        @memset(payload, 'o');
+        var pb: [32]u8 = undefined;
+        const tag = try std.fmt.bufPrint(&pb, "payload-{d}: ", .{i});
+        @memcpy(payload[0..tag.len], tag);
+        const rb = try a.alloc(llm.ContentBlock, 1);
+        rb[0] = .{ .tool_result = .{ .tool_use_id = "t", .content = payload } };
+        try history.append(std.testing.allocator, .{ .role = .user, .content = rb, .timestamp = 0 });
+    }
+    try std.testing.expectEqual(@as(usize, 2), foldStaleResults(history.items, a, 3, 256));
+    // 折叠的两条：保留头部（标签可辨）+ 标记；不再是整条换成一行标记。
+    for (history.items[0..2], 0..) |m, k| {
+        const c = m.content[0].tool_result.content;
+        var tb: [32]u8 = undefined;
+        const tag = try std.fmt.bufPrint(&tb, "payload-{d}: ", .{k});
+        try std.testing.expect(std.mem.startsWith(u8, c, tag));
+        try std.testing.expect(std.mem.indexOf(u8, c, "[已折叠：原 2048 B，保留前 256 B") != null);
+        try std.testing.expect(c.len < 2048);
+    }
+    // 未折的三条原文不变。
+    for (history.items[2..]) |m| {
+        try std.testing.expectEqual(@as(usize, 2048), m.content[0].tool_result.content.len);
+        try std.testing.expect(std.mem.indexOf(u8, m.content[0].tool_result.content, "已折叠") == null);
+    }
+    // 幂等：头 + 标记（约 330 B）≥ min_bytes，但已折叠过的不再折。
+    try std.testing.expectEqual(@as(usize, 0), foldStaleResults(history.items, a, 3, 256));
 }
 
 /// Deny-list + the CENTRAL permission pipeline (T6.2), then execute.

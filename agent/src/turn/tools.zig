@@ -225,7 +225,7 @@ pub fn finishToolCall(
     // (4096 → 16 KiB) and now carries a truncation marker — the old silent
     // cut left the model editing files it had only partially seen.
     const raw = result.output;
-    const content_for_history: []const u8 = try registry.capToolOutputForHistory(alloc, raw);
+    const content_for_history: []const u8 = try registry.capToolOutputForHistory(alloc, raw, "ToolRecall");
     const truncated = content_for_history.ptr != raw.ptr;
 
     // Full-body display (2026-11-06, user call — supersedes the ③ 80-col
@@ -256,7 +256,10 @@ pub fn finishToolCall(
             .is_error = result.is_error,
         },
     });
-    _ = log.record(p.call.tool_name, "executed", result.output, p.snap_id, p.snap_id != null, history_len, turn_label) catch {};
+    // 全文进操作日志并标记可取回（ToolRecall，2026-11-27 记忆修复批次 #14）：
+    // 历史里只有上面那份截到 16 KiB 的副本，压缩后更只剩头部；原文在日志里
+    // 一直留到会话结束。必须在下面的 free 之前记录（record 会整份复制）。
+    _ = log.recordTool(p.call.tool_name, result.output, p.snap_id, p.snap_id != null, history_len, turn_label, p.call.tool_use_id) catch {};
     if (truncated) {
         // History owns the capped copy; the original (error or not) is spent.
         alloc.free(result.output);

@@ -68,7 +68,10 @@ pub const table = [_]CommandSpec{
     .{ .name = "bg", .desc = "Background tasks panel (status/output/stop)", .group = .task_bg },
     .{ .name = "last", .args = "[N]", .desc = "Show a recent tool's full output (N=1 newest)", .group = .task_bg },
     // ── Memory & Self-improvement ──
-    .{ .name = "memory", .desc = "Show injected and stored memories", .group = .memory },
+    // 子命令（list / search / show / pin / unpin / forget / user / project）。
+    // 补全弹窗里回车 = 采纳补全再提交，带 args 的命令采纳后是 "/memory "
+    // （多一个空格）——dispatch 两种写法都认。
+    .{ .name = "memory", .args = "[list|search|pin|forget|…]", .desc = "Browse / pin / forget / move stored memories", .group = .memory },
     .{ .name = "research", .args = "<topic>", .desc = "Web research with phi-curated solutions", .group = .memory },
     .{ .name = "diagnose", .args = "<concern>", .desc = "Self-diagnose a weak answer vs your concern", .group = .memory },
     .{ .name = "knowledge", .desc = "Knowledge graph stats (semantic tier)", .group = .memory },

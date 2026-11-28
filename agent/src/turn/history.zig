@@ -152,8 +152,9 @@ pub var tokens_reclaimed: u64 = 0;
 /// 在函数内部吞掉（打印后 return），压力梯子看不见——网关停摆/限流时
 /// deep_compacts 每回合重置，每回合白付最多 2 次摘要往返。连败
 /// SUMMARY_BREAKER_TRIP 次后熔断：梯子的 deep_ok 短路，直落 φ 截断；
-/// cooldown 以「回合」为单位指数退避（1→2→4→8），退尽后半开重试一次，
-/// 再败继续翻倍。任一次成功全复位。手动 /compact 走同一函数，同样
+/// cooldown 以「回合」为单位指数退避（1→2→4→8），退尽后半开：半开之后
+/// 要再连败满 SUMMARY_BREAKER_TRIP 次才二次熔断，冷却时间翻倍。任一次
+/// 成功全复位。手动 /compact 走同一函数，同样
 /// 计数——手动压缩成功即网关恢复的信号，自动路径随之解锁。
 pub const SUMMARY_BREAKER_TRIP: u8 = 3;
 pub var summary_fails: u8 = 0;
@@ -253,11 +254,58 @@ pub fn compactHistory(
     file_writer: *std.Io.File.Writer,
     total_in: *u64,
     total_out: *u64,
+    /// Key-facts block slot (T4.2) — the summarized segment is distilled
+    /// into it first; see compactHistoryKeep.
+    facts: *?[]u8,
     /// Optional user focus instructions appended to the summary prompt
     /// ("/compact focus on X" — Claude-Code parity).
     focus: []const u8,
 ) !void {
-    return compactHistoryKeep(history, switcher, log, alloc, w, file_writer, total_in, total_out, focus, compaction.HYBRID_KEEP_ROUNDS);
+    return compactHistoryKeep(history, switcher, log, alloc, w, file_writer, total_in, total_out, facts, focus, compaction.HYBRID_KEEP_ROUNDS);
+}
+
+/// 一次摘要调用的结果（compactHistoryKeep 用）。
+const SummaryReply = struct {
+    /// 模型回的正文（各文本块拼起来，alloc 所有）。
+    text: []u8,
+    usage: llm.provider.Usage,
+    /// 顶到了输出上限：网关报了 max_tokens，或者输出 token 数不小于上限
+    /// （有的网关不报 length——content_filter 一类一律报成 end_turn）。
+    truncated: bool,
+    /// 拼正文时内存不足：手里只有半截，不能用。
+    incomplete: bool,
+
+    fn deinit(self: @This(), alloc: std.mem.Allocator) void {
+        alloc.free(self.text);
+    }
+};
+
+/// 发一次摘要请求（温度 0——P5 T3.2 前缀稳定：网关对确定性前缀有缓存 /
+/// 计价优势，同输入尽量同输出）。正文在 response 的 arena 释放前拷出来。
+fn callSummary(prov: llm.Provider, alloc: std.mem.Allocator, msgs: []const llm.Message, cap: u32) !SummaryReply {
+    var resp = try prov.complete(msgs, .{ .max_tokens = cap, .temperature = 0 });
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    var incomplete = false;
+    for (resp.content) |block| {
+        if (block != .text) continue;
+        text.appendSlice(alloc, block.text) catch {
+            incomplete = true;
+            break;
+        };
+    }
+    const owned = text.toOwnedSlice(alloc) catch |err| {
+        resp.free(alloc); // 内存不足：response 的 arena 也别漏（第四轮复审 nit）
+        return err;
+    };
+    const out = SummaryReply{
+        .text = owned,
+        .usage = resp.usage,
+        .truncated = resp.stop_reason == .max_tokens or (cap > 0 and resp.usage.output_tokens >= cap),
+        .incomplete = incomplete,
+    };
+    resp.free(alloc);
+    return out;
 }
 
 /// Hybrid compaction with an explicit verbatim-tail size. The auto
@@ -273,6 +321,7 @@ pub fn compactHistoryKeep(
     file_writer: *std.Io.File.Writer,
     total_in: *u64,
     total_out: *u64,
+    facts: *?[]u8,
     focus: []const u8,
     keep_rounds: usize,
 ) !void {
@@ -326,38 +375,71 @@ pub fn compactHistoryKeep(
         .{ .role = .system, .content = sys_blocks, .timestamp = util_time.nowMillis() },
         .{ .role = .user, .content = user_blocks, .timestamp = util_time.nowMillis() },
     };
-    var resp = prov.complete(&msgs, .{
-        // 2026-11-08 收紧：2048→1024——摘要要替代整段历史，臃肿摘要
-        // 自败其义（指令里同步给了 ~600 词预算）。
-        .max_tokens = @min(switcher.settings.max_tokens, 1024),
-        // P5 T3.2 前缀稳定：摘要温度 0——网关对确定性前缀有缓存/计价
-        // 优势，我们自己这侧先保证同输入尽量同输出。
-        .temperature = 0,
-    }) catch |err| {
+    // 2026-11-08 收紧：摘要上限 2048→1024——摘要要替代整段旧历史，臃肿摘要
+    // 自败其义（指令里同步给了 ~600 词预算）。
+    var got = callSummary(prov, alloc, &msgs, @min(switcher.settings.max_tokens, 1024)) catch |err| {
         noteSummaryOutcome(false);
         try std.Io.Writer.print(w, "  Summary call failed: {}.\n  History untouched — try /compact phi.\n\n", .{err});
         return;
     };
-    // Extract the summary text before the response DOM arena is freed.
-    var summary = std.ArrayList(u8).empty;
-    defer summary.deinit(alloc);
-    for (resp.content) |block| {
-        if (block == .text) summary.appendSlice(alloc, block.text) catch break;
+    // 这一行提示里的用量是两发合计（重试那一发也花了钱）；total_in/out 一直
+    // 是合计的，此前只有这一行只显示第二发（第五轮复审 nit）。
+    var sum_in: u64 = 0;
+    var sum_out: u64 = 0;
+    total_in.* += got.usage.input_tokens;
+    total_out.* += got.usage.output_tokens;
+    sum_in += got.usage.input_tokens;
+    sum_out += got.usage.output_tokens;
+    if (got.truncated) {
+        // 摘要顶到了输出上限（第三轮复审 I-4 / n-7 / n-8）：截断的摘要仍然会
+        // **替换**整段旧历史——半句话收尾的摘要比臃肿摘要更糟，不能用。但也
+        // 不直接计失败：摘要失败与熔断器同计，连败三次之后每次压力事件都
+        // 直落有损的 φ 截断——而这类摘要此前是被接受的。先用加大的上限重试
+        // 一次，还截断才算失败（历史原样保留，用户被指向 φ 截断）。1024 的帽
+        // 配 ~600 词的指令预算，中文长会话贴边；max_tokens 调到 1000 以下时
+        // 加大后的帽也压不下去，同样走到失败。
+        logger.info("compact: summary hit the {d}-token cap — retrying once with a larger cap", .{@min(switcher.settings.max_tokens, 1024)});
+        got.deinit(alloc);
+        got = callSummary(prov, alloc, &msgs, @min(switcher.settings.max_tokens, 2048)) catch |err| {
+            noteSummaryOutcome(false);
+            try std.Io.Writer.print(w, "  Summary call failed: {}.\n  History untouched — try /compact phi.\n\n", .{err});
+            return;
+        };
+        total_in.* += got.usage.input_tokens;
+        total_out.* += got.usage.output_tokens;
+        sum_in += got.usage.input_tokens;
+        sum_out += got.usage.output_tokens;
     }
-    const usage = resp.usage;
-    resp.free(alloc);
-    total_in.* += usage.input_tokens;
-    total_out.* += usage.output_tokens;
-
-    if (summary.items.len == 0) {
+    defer got.deinit(alloc);
+    if (got.incomplete) {
+        noteSummaryOutcome(false);
+        try std.Io.Writer.writeAll(w, "  Summary could not be assembled (out of memory) — a half summary must not replace the history.\n  History untouched — try /compact phi.\n\n");
+        return;
+    }
+    if (got.truncated) {
+        noteSummaryOutcome(false);
+        try std.Io.Writer.writeAll(w, "  Summary hit the output cap twice and came back cut — a half summary must not replace the history.\n  History untouched — try /compact phi for plain truncation.\n\n");
+        return;
+    }
+    if (got.text.len == 0) {
         noteSummaryOutcome(false);
         try std.Io.Writer.writeAll(w, "  Summary came back empty — history untouched.\n  Try /compact phi for plain truncation.\n\n");
         return;
     }
 
+    // T4.2 关键事实提炼覆盖 hybrid 路径（2026-11-27 记忆修复批次 #11）。
+    // 提炼原本只挂在截断路径（compactHistoryImpl）上——它是先做的；hybrid
+    // （P2）接入时没有复用。而强模型默认走的正是 hybrid：旧对话被摘要替换
+    // 后，决定/约束/路径只剩摘要"顺便"带到的那部分。旧段被替换**之前**
+    // 先从里面提炼，关键事实块挂在 system 消息上，不随压缩走。
+    // 失败不拦压缩：提炼不出来（没有命中行 / OOM）就按原样压。
+    if (mergeKeyFacts(alloc, history.items[1..summarize_to], facts.*)) |new_facts| {
+        applyFactsUpdate(history, facts, alloc, new_facts);
+    }
+
     // Rebuild via the shared hybrid surgery: system + summary + verbatim
     // tail + tier-3 tool-result slimming.
-    const slim = applyHybridLayout(history, alloc, summarize_to, summary.items) catch {
+    const slim = applyHybridLayout(history, alloc, summarize_to, got.text) catch {
         noteSummaryOutcome(false);
         try std.Io.Writer.writeAll(w, "  Compaction failed (rebuild layout).\n  History untouched — try /compact phi.\n\n");
         return;
@@ -376,12 +458,12 @@ pub fn compactHistoryKeep(
             before_msgs,          history.items.len,
             before_tokens,        after_tokens,
             slim.slimmed,         slim.bytes_before / 1024,
-            slim.bytes_after / 1024, usage.input_tokens,
-            usage.output_tokens,
+            slim.bytes_after / 1024, sum_in,
+            sum_out,
         });
     } else {
         try std.Io.Writer.print(w, "  Compacted: {d} → {d} messages (~{d} → ~{d} tokens | summary call {d} in / {d} out)\n\n", .{
-            before_msgs, history.items.len, before_tokens, after_tokens, usage.input_tokens, usage.output_tokens,
+            before_msgs, history.items.len, before_tokens, after_tokens, sum_in, sum_out,
         });
     }
 }
@@ -415,7 +497,7 @@ pub fn slimToolResults(messages: []llm.Message, alloc: std.mem.Allocator) SlimSt
         const nb = alloc.alloc(llm.ContentBlock, old.len) catch continue;
         for (old, 0..) |b, bi| {
             if (b == .tool_result and b.tool_result.content.len > compaction.TOOL_SLIM_THRESHOLD) {
-                var mbuf: [64]u8 = undefined;
+                var mbuf: [160]u8 = undefined; // toolSlimMarker 的标记含中文，需 >64 B
                 const marker = compaction.toolSlimMarker(&mbuf, b.tool_result.content.len);
                 const head = @min(b.tool_result.content.len, compaction.TOOL_SLIM_HEAD);
                 if (marker.len > 0) {
@@ -543,8 +625,10 @@ pub fn foldOldToolResults(messages: []llm.Message, alloc: std.mem.Allocator) Fol
                     // mid-rune 切断毒请求（与 finishToolCap 同课）。
                     var head = @min(b.tool_result.content.len, FOLD_DIGEST_HEAD);
                     while (head > 0 and head < b.tool_result.content.len and (b.tool_result.content[head] & 0xC0) == 0x80) head -= 1;
-                    var mbuf: [128]u8 = undefined;
-                    const marker = std.fmt.bufPrint(&mbuf, "\n[已折叠：原 {d} B，保留前 {d} B — 需要全文请重新调用相应工具]", .{ b.tool_result.content.len, head }) catch "\n[已折叠]";
+                    var mbuf: [160]u8 = undefined;
+                    // 2026-11-27：全文一直在操作日志里，ToolRecall 能取回——
+                    // 折叠不再等于"只能重跑"。
+                    const marker = std.fmt.bufPrint(&mbuf, "\n[已折叠：原 {d} B，保留前 {d} B — 用 ToolRecall 取回全文，或重新调用相应工具]", .{ b.tool_result.content.len, head }) catch "\n[已折叠]";
                     if (alloc.alloc(u8, head + marker.len)) |owned| {
                         @memcpy(owned[0..head], b.tool_result.content[0..head]);
                         @memcpy(owned[head..], marker);
@@ -628,9 +712,13 @@ pub fn applyHybridLayout(history: *std.ArrayList(llm.Message), alloc: std.mem.Al
         const dupe = try dupeMessage(alloc, m);
         try tail.append(alloc, dupe);
     }
+    // 先把容量备足再动 history：下面的追加在容量够了之后不会再失败——
+    // 此前"清空旧段 → 逐条追加"中途内存不足的话，旧段已经没了、尾巴也被
+    // defer 释放，调用方却报告"历史未动"（第四轮复审 nit）。
+    try history.ensureTotalCapacity(alloc, 1 + tail.items.len);
     try replaceHistoryWithSummary(history, alloc, summary);
     for (tail.items) |m| {
-        try history.append(alloc, m);
+        history.append(alloc, m) catch unreachable; // 容量已备足
     }
     // Ownership moved into history: neutralize the defer's cleanup.
     tail.clearRetainingCapacity();
@@ -641,7 +729,8 @@ pub fn applyHybridLayout(history: *std.ArrayList(llm.Message), alloc: std.mem.Al
 /// Replace everything after the system prompt with a single user message
 /// carrying the LLM summary (Claude-style compact outcome).
 fn replaceHistoryWithSummary(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocator, summary: []const u8) !void {
-    clearHistory(history, alloc);
+    // 摘要消息先准备好、容量先备足，**最后**才清空：会失败的分摊在动 history
+    // 之前——清空之后再分配，失败时旧对话已经没了。
     const text = try alloc.print(
         "Here is a summary of the conversation so far:\n\n{s}\n\nThis summary replaces the earlier conversation history. Continue from here.",
         .{summary},
@@ -650,6 +739,11 @@ fn replaceHistoryWithSummary(history: *std.ArrayList(llm.Message), alloc: std.me
     const blocks = try alloc.alloc(llm.ContentBlock, 1);
     errdefer alloc.free(blocks);
     blocks[0] = .{ .text = text };
+    // 清空后还留着 system 那一条，再 append 摘要要两个位置（第五轮复审 nit：
+    // 此前只备 1 个，append 仍是清空之后的一个可失败点——靠调用方先备了
+    // 1 + tail.len 才没出事）。
+    try history.ensureTotalCapacity(alloc, 2);
+    clearHistory(history, alloc);
     try history.append(alloc, .{
         .role = .user,
         .content = blocks,
@@ -745,22 +839,16 @@ fn mergeKeyFacts(alloc: std.mem.Allocator, dropped: []const llm.Message, existin
         i -= 1;
         const msg = dropped[i];
         if (msg.role != .user and msg.role != .assistant) continue;
+        // B6：harness 帧不是用户说过的话。plan 契约第 3 条（"…present the
+        // plan via plan_approve instead"）带信号词 "instead"，不过滤会被钉进
+        // 事实块、跨 plan 会话长期驻留；@引用是整段文件内容，import 行全中
+        // 信号词。技能帧只保留用户写的 Task 段。
+        if (msg.role == .user and llm.frame.isHarnessFrame(msg)) {
+            if (llm.frame.skillTaskText(msg)) |task| scanKeyFactLines(&aw, task, existing, &count);
+            continue;
+        }
         for (msg.content) |block| switch (block) {
-            .text => |t| {
-                var lines = std.mem.splitScalar(u8, t, '\n');
-                while (lines.next()) |ln| {
-                    const t2 = std.mem.trim(u8, ln, " \t>-*# ");
-                    if (!lineIsKeyFact(t2)) continue;
-                    // dedupe against what we already collected
-                    if (std.mem.indexOf(u8, aw.written(), t2) != null) continue;
-                    if (existing) |ex| {
-                        if (std.mem.indexOf(u8, ex, t2) != null and count >= 8) continue; // keep old copy only via merge below
-                    }
-                    aw.writer.print("- {s}\n", .{t2}) catch return null;
-                    count += 1;
-                    if (tokens_mod.estimateTokens(aw.written()) > 180) break;
-                }
-            },
+            .text => |t| scanKeyFactLines(&aw, t, existing, &count),
             else => {},
         };
         if (tokens_mod.estimateTokens(aw.written()) > 180) break;
@@ -778,6 +866,23 @@ fn mergeKeyFacts(alloc: std.mem.Allocator, dropped: []const llm.Message, existin
     }
     if (count == 0 and existing == null) return null;
     return alloc.dupe(u8, aw.written()) catch null;
+}
+
+/// mergeKeyFacts 的一段文本扫描（B6 从消息循环里抽出，harness 过滤后的
+/// Task 段与普通文本块共用）。预算打满时提前停。
+fn scanKeyFactLines(aw: *std.Io.Writer.Allocating, text: []const u8, existing: ?[]const u8, count: *usize) void {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |ln| {
+        const t2 = std.mem.trim(u8, ln, " \t>-*# ");
+        if (!lineIsKeyFact(t2)) continue;
+        if (std.mem.indexOf(u8, aw.written(), t2) != null) continue; // dedupe
+        if (existing) |ex| {
+            if (std.mem.indexOf(u8, ex, t2) != null and count.* >= 8) continue; // old copy merges in below
+        }
+        aw.writer.print("- {s}\n", .{t2}) catch return;
+        count.* += 1;
+        if (tokens_mod.estimateTokens(aw.written()) > 180) return;
+    }
 }
 
 /// Core compaction: keep system prompt + recent 61.8% of messages.
@@ -1119,6 +1224,11 @@ fn firstTextOf(blocks: []const llm.ContentBlock) ?[]const u8 {
 
 /// Mean embedding of the last ≤3 user turns — the "live topic" vector.
 /// Null before any non-empty user turn. Caller frees the result.
+///
+/// harness 代注入的 user 帧（`<system-reminder>` 开头的计划契约/通知/@引用、
+/// `[Skill: ` 开头的技能正文）不是用户说的话，不参与话题（2026-11-27）：首注
+/// 的锚点就是靠它取"这条消息"的话题，混进计划契约或一整个文件的内容会
+/// 把锚点带偏。
 pub fn topicVectorOfLastUserTurns(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocator) ?[]f32 {
     var texts: [3][]const u8 = undefined;
     var n: usize = 0;
@@ -1127,12 +1237,18 @@ pub fn topicVectorOfLastUserTurns(history: *std.ArrayList(llm.Message), alloc: s
         i -= 1;
         const m = history.items[i];
         if (m.role != .user) continue;
-        if (firstTextOf(m.content)) |t| {
-            if (t.len > 0) {
-                texts[n] = t;
-                n += 1;
-            }
+        // harness 帧整条跳过；技能帧只取用户写的 Task 段当话题（B5——
+        // `/<skill> <task>` 开场的会话此前锚点为空，退回"最近更新的一条"）。
+        if (llm.frame.isHarnessFrame(m)) {
+            const task = llm.frame.skillTaskText(m) orelse continue;
+            texts[n] = task;
+            n += 1;
+            continue;
         }
+        const t = firstTextOf(m.content) orelse continue;
+        if (t.len == 0) continue;
+        texts[n] = t;
+        n += 1;
     }
     if (n == 0) return null;
     const sum = alloc.alloc(f32, embedding_mod.DIMS) catch return null;
@@ -1193,6 +1309,50 @@ pub fn appendSystemBlock(history: *std.ArrayList(llm.Message), alloc: std.mem.Al
     alloc.free(@constCast(old));
     history.items[0].content = nb;
     return true;
+}
+
+/// system 消息里有没有文本指针就是这个 `text` 的块（只比身份，不解引用）。
+pub fn systemBlockPresent(history: *std.ArrayList(llm.Message), text: []const u8) bool {
+    if (history.items.len == 0) return false;
+    for (history.items[0].content) |b| {
+        if (b == .text and b.text.ptr == text.ptr and b.text.len == text.len) return true;
+    }
+    return false;
+}
+
+/// 从 system 消息里按指针身份摘掉一个块，并释放它的文本（调用方把槽位置空）。
+/// 摘不掉、块却还在（内存不足）→ **不释放**，返回 false——调用方保留槽位，
+/// 别留下悬空指针（第三轮复审 n-3：此前不看返回值就释放，/resume 与规则
+/// 重载会让 system 消息里挂着已释放的文本）。块本来就不在消息里 → 释放，true。
+pub fn dropSystemBlock(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocator, text: []u8) bool {
+    if (!removeSystemBlockByText(history, alloc, text) and systemBlockPresent(history, text)) return false;
+    alloc.free(text);
+    return true;
+}
+
+/// 按指针身份把系统消息里的一个块换成另一个 / 删掉 / 追加（复审 I-1：
+/// /skill reload 的组合逻辑此前内联在 dispatch 里、零单测——A1 的越界
+/// 正是这段手写算术的产物）。
+///   old == null, new != null → 追加
+///   old != null, new == null → 删除
+///   old != null, new != null → 原位替换（old 不在消息里 → 追加兜底）
+///   两个都 null                → 不动
+/// 返回是否改动了消息。四个分支都只走下面已有单测的原语。
+pub fn replaceSystemBlockByIdentity(
+    history: *std.ArrayList(llm.Message),
+    alloc: std.mem.Allocator,
+    old_text: ?[]const u8,
+    new_text: ?[]const u8,
+) bool {
+    if (old_text) |old_m| {
+        if (new_text) |new_m| {
+            if (swapMemoryBlockText(history, alloc, old_m, new_m)) return true;
+            return appendSystemBlock(history, alloc, new_m); // 旧块不在消息里：追加兜底
+        }
+        return removeSystemBlockByText(history, alloc, old_m);
+    }
+    if (new_text) |new_m| return appendSystemBlock(history, alloc, new_m);
+    return false;
 }
 
 /// T8: drop the block whose text slice matches (rebuild + shrink).
@@ -1422,6 +1582,35 @@ test "topicVectorOfLastUserTurns means last 3 user turns, ignores others" {
     try std.testing.expect(topicVectorOfLastUserTurns(&h2, alloc) == null);
 }
 
+
+test "topic vector skips harness-injected user frames (2026-11-27)" {
+    const alloc = std.testing.allocator;
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (history.items) |m| alloc.free(@constCast(m.content));
+        history.deinit(alloc);
+    }
+    const mkMsg = struct {
+        fn f(a: std.mem.Allocator, h: *std.ArrayList(llm.Message), role: @TypeOf(h.items[0].role), text: []const u8) !void {
+            const blocks = try a.alloc(llm.ContentBlock, 1);
+            blocks[0] = .{ .text = text };
+            try h.append(a, .{ .role = role, .content = blocks, .timestamp = 0 });
+        }
+    }.f;
+    // 计划契约提醒 + 技能正文：都是 user 角色的 harness 帧，不是用户说的话。
+    try mkMsg(alloc, &history, .user, "<system-reminder>\nYou are in PLAN MODE. Contract: research only</system-reminder>");
+    try mkMsg(alloc, &history, .user, "[Skill: code-review]\nfollow the skill instructions");
+    try std.testing.expect(topicVectorOfLastUserTurns(&history, alloc) == null);
+
+    // 真实的用户消息夹在 harness 帧之间：话题只取它。
+    try mkMsg(alloc, &history, .user, "zig compiler crash when building");
+    try mkMsg(alloc, &history, .user, "<system-reminder>\nattached file content</system-reminder>");
+    const v = topicVectorOfLastUserTurns(&history, alloc).?;
+    defer alloc.free(v);
+    const alone = try embedding_mod.embed(alloc, "zig compiler crash when building");
+    defer alloc.free(alone);
+    try std.testing.expect(embedding_mod.cosine(v, alone) > 0.999);
+}
 
 test "swapMemoryBlockText replaces by identity, preserves siblings" {
     const alloc = std.testing.allocator;
@@ -1986,4 +2175,113 @@ test "T4.1 summary breaker: trip after 3 fails, exponential backoff, reset on su
     try std.testing.expect(summaryBreakerOpen());
     summaryBreakerTurnTick();
     try std.testing.expect(!summaryBreakerOpen());
+}
+
+// ─── 2026-11-27 修复批 A1：/skill reload 的清单块替换（四种组合）─────────
+// 此前 dispatch 手写重建块数组，容量少算一个元素（原位替换分支也写 1 个，
+// extra 却只在"原本没有清单"时为 1）——有技能时 /skill reload 直接
+// index out of bounds panic。现在 dispatch 改用下面三个原语的组合；
+// 这个测试锁定四种组合各自的行为，防止再退回手写算术。
+
+fn expectSysTexts(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocator, want: []const []const u8) !void {
+    const cur = history.items[0].content;
+    try std.testing.expectEqual(want.len, cur.len);
+    for (want, 0..) |w, i| try std.testing.expectEqualStrings(w, cur[i].text);
+    alloc.free(@constCast(cur));
+    history.deinit(alloc);
+}
+
+test "replaceSystemBlockByIdentity: swap, remove, append, no-op, missing-old fallback (A1)" {
+    const alloc = std.testing.allocator;
+    const MANIFEST = "Available skills (invoke with /<name>):\n- /demo: do things\n";
+    const NEW_MANIFEST = "Available skills (invoke with /<name>):\n- /demo: do other things\n";
+    const PLAN = "Active plan (.ziv/plan.md):\nship it\n";
+
+    // ① 有旧清单 + 新非空（最常见的 reload）→ 原位换，兄弟块不动。
+    {
+        const blocks = try alloc.alloc(llm.ContentBlock, 3);
+        blocks[0] = .{ .text = "SYSTEM" };
+        blocks[1] = .{ .text = MANIFEST };
+        blocks[2] = .{ .text = PLAN };
+        var history: std.ArrayList(llm.Message) = .empty;
+        try history.append(alloc, .{ .role = .system, .content = blocks, .timestamp = 0 });
+        try std.testing.expect(replaceSystemBlockByIdentity(&history, alloc, MANIFEST, NEW_MANIFEST));
+        try expectSysTexts(&history, alloc, &.{ "SYSTEM", NEW_MANIFEST, PLAN });
+    }
+    // ② 有旧清单 + 新为空（技能全没了）→ 删块。
+    {
+        const blocks = try alloc.alloc(llm.ContentBlock, 3);
+        blocks[0] = .{ .text = "SYSTEM" };
+        blocks[1] = .{ .text = MANIFEST };
+        blocks[2] = .{ .text = PLAN };
+        var history: std.ArrayList(llm.Message) = .empty;
+        try history.append(alloc, .{ .role = .system, .content = blocks, .timestamp = 0 });
+        try std.testing.expect(replaceSystemBlockByIdentity(&history, alloc, MANIFEST, null));
+        try expectSysTexts(&history, alloc, &.{ "SYSTEM", PLAN });
+    }
+    // ③ 无旧清单 + 新非空（第一次装上技能）→ 追加到末尾。
+    {
+        const blocks = try alloc.alloc(llm.ContentBlock, 2);
+        blocks[0] = .{ .text = "SYSTEM" };
+        blocks[1] = .{ .text = PLAN };
+        var history: std.ArrayList(llm.Message) = .empty;
+        try history.append(alloc, .{ .role = .system, .content = blocks, .timestamp = 0 });
+        try std.testing.expect(replaceSystemBlockByIdentity(&history, alloc, null, NEW_MANIFEST));
+        try expectSysTexts(&history, alloc, &.{ "SYSTEM", PLAN, NEW_MANIFEST });
+    }
+    // ④ 无旧清单 + 新为空 → 不动（返回 false）。
+    {
+        const blocks = try alloc.alloc(llm.ContentBlock, 2);
+        blocks[0] = .{ .text = "SYSTEM" };
+        blocks[1] = .{ .text = PLAN };
+        var history: std.ArrayList(llm.Message) = .empty;
+        try history.append(alloc, .{ .role = .system, .content = blocks, .timestamp = 0 });
+        try std.testing.expect(!replaceSystemBlockByIdentity(&history, alloc, null, null));
+        try expectSysTexts(&history, alloc, &.{ "SYSTEM", PLAN });
+    }
+    // 兜底：声称要换的旧块不在消息里 → swap 失败 → 追加（不丢新清单、不重复）。
+    {
+        const blocks = try alloc.alloc(llm.ContentBlock, 1);
+        blocks[0] = .{ .text = "SYSTEM" };
+        var history: std.ArrayList(llm.Message) = .empty;
+        try history.append(alloc, .{ .role = .system, .content = blocks, .timestamp = 0 });
+        try std.testing.expect(replaceSystemBlockByIdentity(&history, alloc, MANIFEST, NEW_MANIFEST));
+        try expectSysTexts(&history, alloc, &.{ "SYSTEM", NEW_MANIFEST });
+    }
+    // 回归 A1 的实锤形状：system + 清单（没有别的块）→ 有→有。旧代码在这里
+    // index out of bounds panic（容量 1，写入 2）。
+    {
+        const blocks = try alloc.alloc(llm.ContentBlock, 2);
+        blocks[0] = .{ .text = "SYSTEM" };
+        blocks[1] = .{ .text = MANIFEST };
+        var history: std.ArrayList(llm.Message) = .empty;
+        try history.append(alloc, .{ .role = .system, .content = blocks, .timestamp = 0 });
+        try std.testing.expect(replaceSystemBlockByIdentity(&history, alloc, MANIFEST, NEW_MANIFEST));
+        try expectSysTexts(&history, alloc, &.{ "SYSTEM", NEW_MANIFEST });
+    }
+}
+
+test "key-facts extraction skips harness frames but keeps the skill Task (B6)" {
+    const alloc = std.testing.allocator;
+    // plan 契约帧：第 3 条带信号词 "instead"——不过滤会被钉进事实块。
+    // @引用帧：整段文件内容，import 行带路径后缀全中信号词。
+    // 技能帧：只保留用户写的 Task 段。
+    const dropped = [_]llm.Message{
+        .{ .role = .assistant, .content = &.{.{ .text = "assistant text without any signal words here at all" }}, .timestamp = 0 },
+        .{ .role = .user, .content = &.{.{ .text = "<system-reminder>\n3. The user's chat messages are NOT approval — do not start writes based on them; present the plan via plan_approve instead.\n</system-reminder>" }}, .timestamp = 0 },
+        .{ .role = .user, .content = &.{.{ .text = "<system-reminder>\n@src/app.ts\nimport { defineComponent } from './config.json'\n</system-reminder>" }}, .timestamp = 0 },
+        .{ .role = .user, .content = &.{.{ .text = "[Skill: bug-fix]\nMUST reproduce first; never skip the failing test\n\nTask: 登录接口报 500，必须先看日志再决定方案" }}, .timestamp = 0 },
+        .{ .role = .user, .content = &.{.{ .text = "我们决定使用 sqlite WAL 模式，数据库文件是 data/app.db" }}, .timestamp = 0 },
+    };
+    const facts = mergeKeyFacts(alloc, &dropped, null) orelse return error.TestUnexpectedResult;
+    defer alloc.free(facts);
+    // 用户的决定在。
+    try std.testing.expect(std.mem.indexOf(u8, facts, "我们决定使用 sqlite WAL 模式") != null);
+    // 技能帧里的用户 Task 在；技能正文（MUST / never）不在。
+    try std.testing.expect(std.mem.indexOf(u8, facts, "必须先看日志") != null);
+    try std.testing.expect(std.mem.indexOf(u8, facts, "MUST reproduce") == null);
+    try std.testing.expect(std.mem.indexOf(u8, facts, "never skip") == null);
+    // plan 契约与 @引用不在。
+    try std.testing.expect(std.mem.indexOf(u8, facts, "plan_approve instead") == null);
+    try std.testing.expect(std.mem.indexOf(u8, facts, "defineComponent") == null);
 }

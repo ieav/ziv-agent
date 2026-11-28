@@ -87,7 +87,41 @@ pub fn forkTail(messages: []const llm.Message, cap: u32) []const llm.Message {
     }
     if (start < 1) start = 1;
     if (start >= messages.len) return &.{};
-    return messages[start..];
+    return repairForkBounds(messages[start..]);
+}
+
+/// 切片两头的配对修复（2026-11-27 记忆修复批次 #16）。按 token 帽切出来的
+/// 尾部常常两头都不完整：
+///   · 开头是一条纯 tool_result 的 user 消息——它应答的 assistant tool_use 被
+///     切在外面（孤儿头）；
+///   · 结尾是一条带 tool_use 的 assistant 消息——它的结果还没进历史（悬空
+///     尾）。`agent` 调用本身就是这样：dispatch 在工具批次里同步执行，父历史
+///     的最后一条正是带 agent tool_use 的那条。
+/// 严格的 OpenAI 兼容网关对这两种孤儿直接 400（主循环每次改写历史后都调
+/// repairToolPairing，fork 这里漏了）。继承切片是只读借用，所以只挪边界：
+/// 只读、零分配。
+pub fn repairForkBounds(messages: []const llm.Message) []const llm.Message {
+    var start: usize = 0;
+    var end: usize = messages.len;
+    while (start < end and isPureToolResult(messages[start])) start += 1;
+    while (end > start and hasToolUse(messages[end - 1])) end -= 1;
+    return messages[start..end];
+}
+
+fn isPureToolResult(m: llm.Message) bool {
+    if (m.role != .user or m.content.len == 0) return false;
+    for (m.content) |b| {
+        if (b != .tool_result) return false;
+    }
+    return true;
+}
+
+fn hasToolUse(m: llm.Message) bool {
+    if (m.role != .assistant) return false;
+    for (m.content) |b| {
+        if (b == .tool_use) return true;
+    }
+    return false;
 }
 
 /// 单消息 token 估算（块级求和；tool_use 参数 DOM 不展开按次计）。
@@ -569,6 +603,51 @@ test "forkTail: tail slice, skips system, honors cap (M4)" {
     // 只剩 system → 空。
     const only_sys = [_]llm.Message{msgs.items[0]};
     try std.testing.expectEqual(@as(usize, 0), forkTail(&only_sys, 1_000_000).len);
+}
+
+test "forkTail repairs tool pairing at both cut edges (2026-11-27)" {
+    const a = std.testing.allocator;
+    const mkText = struct {
+        fn mk(al: std.mem.Allocator, role: llm.MessageRole, text: []const u8) llm.Message {
+            const b = al.alloc(llm.ContentBlock, 1) catch unreachable;
+            b[0] = .{ .text = @constCast(text) };
+            return .{ .role = role, .content = b, .timestamp = 0 };
+        }
+    }.mk;
+    const mkUse = struct {
+        fn mk(al: std.mem.Allocator, id: []const u8) llm.Message {
+            const b = al.alloc(llm.ContentBlock, 1) catch unreachable;
+            b[0] = .{ .tool_use = .{ .id = id, .name = "Bash", .input = .null } };
+            return .{ .role = .assistant, .content = b, .timestamp = 0 };
+        }
+    }.mk;
+    const mkRes = struct {
+        fn mk(al: std.mem.Allocator, id: []const u8) llm.Message {
+            const b = al.alloc(llm.ContentBlock, 1) catch unreachable;
+            b[0] = .{ .tool_result = .{ .tool_use_id = id, .content = "result" } };
+            return .{ .role = .user, .content = b, .timestamp = 0 };
+        }
+    }.mk;
+    var msgs = [_]llm.Message{
+        mkText(a, .system, "SYSTEM"),
+        mkText(a, .user, "user question"),
+        mkUse(a, "t1"),
+        mkRes(a, "t1"),
+        mkText(a, .user, "secret 暗号"),
+        mkUse(a, "agent-call"), // 父历史此刻的最后一条：agent 调用自己，结果未回
+    };
+    defer for (msgs) |m| a.free(m.content);
+
+    // 帽 80 tokens：从尾部数到 R1 之前正好，A1 一加就超——切口落在 R1 上：
+    // 开头是孤儿 tool_result，结尾是悬空的 agent tool_use。两头都要修掉。
+    const tail = forkTail(&msgs, 80);
+    try std.testing.expectEqual(@as(usize, 1), tail.len);
+    try std.testing.expectEqualStrings("secret 暗号", tail[0].content[0].text);
+
+    // 本就完整的切片不动：assistant tool_use 紧跟它的结果。
+    const valid = repairForkBounds(msgs[2..5]);
+    try std.testing.expectEqual(@as(usize, 3), valid.len);
+    try std.testing.expect(valid[0].content[0] == .tool_use);
 }
 
 test "dispatch constants stay bounded" {

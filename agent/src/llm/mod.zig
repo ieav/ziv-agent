@@ -1,5 +1,6 @@
 pub const provider = @import("provider.zig");
 pub const message = @import("message.zig");
+pub const frame = @import("frame.zig");
 pub const streaming = @import("streaming.zig");
 pub const openai = @import("openai.zig");
 pub const ollama = @import("ollama.zig");

@@ -780,7 +780,10 @@ def s15_project_root():
             env = dict(os.environ)
             env["TERM"] = "xterm-256color"
             env["HOME"] = sub  # hermetic: user-level settings stay out
-            os.execv(BIN, [BIN])
+            # execve：os.execv 用的是进程现有的环境，上面改过的 env 根本传不
+            # 进去——2026-11-27 续批发现这个场景一直用真实 HOME 启动（用户层
+            # 记忆库因此被建到了 ~/.local/share/ziv 下）。
+            os.execve(BIN, [BIN], env)
         z = ZivSession.__new__(ZivSession)
         z.pid, z.master = pid, master
         z.buf = b""
@@ -791,8 +794,10 @@ def s15_project_root():
             if "使用项目存储" not in z.buf.decode("utf-8", "replace"):
                 raise Fail("no inheritance hint on startup banner")
             z.send("/memory\r")
-            out = z.read_until("Most recent", 10)
-            if "root-marker" not in out:
+            # 最近几条按"短 id + 层 + 正文"列出（2026-11-27 续批），列表在
+            # Subcommands 行之前——等那一行再判正文里的标记。
+            out = z.read_until("Subcommands", 10)
+            if "ROOT_MEMORY_MARKER_42" not in out:
                 raise Fail("root memory not visible from subdir session")
             quit_and_wait(z)
             return "subdir inherits root .ziv (hint + shared memory) ✓"
@@ -1522,6 +1527,1060 @@ def s27_plan_contract_on_wire():
         quit_and_wait(z)
 
 
+def s28_memory_fix():
+    """2026-11-27 记忆修复批次的可观测锚点（docs/memory-fix-plan.md）：
+    ① ToolRecall——/run 的大输出进历史前截到 16 KiB，全文仍可按编号取回；
+    ② SessionNotes——append 后 read 回显，/clear 之后清空；
+    ③ /context 的阈值口径与压缩梯子一致（不再写死 128K / 61.8%）；
+    ④ 只敲命令、没有对话的会话，退出时不再"会话转录已存档"——系统提示
+       不再混进转录，空会话低于 200 B 的存档门槛。"""
+    z = ZivSession()
+    try:
+        z.wait_prompt()
+        # ① 20,018 B 的输出（head -c 20000 + echo + 17 B 的尾行）：显示层截断，操作日志留全文。
+        z.clear_buf()
+        z.send('/run Bash {"command":"yes recall-head-marker-9911 | head -c 20000; echo; echo tail-marker-4242"}\n')
+        z.read_until("/last 查全文", 15)
+        z.clear_buf()
+        z.send('/run ToolRecall {"list":true}\n')
+        out = z.read_until("newest first", 15)
+        if "1. Bash · 20018 B" not in out:
+            raise Fail("ToolRecall list does not show the 20018 B call: " + out[-300:])
+        z.clear_buf()
+        z.send('/run ToolRecall {"n":1,"offset":19988}\n')
+        out = z.read_until("tail-marker-4242", 15)
+        if "bytes 19988–20018 of 20018" not in out:
+            raise Fail("ToolRecall did not page to the end of the stored output: " + out[:300])
+        z.clear_buf()
+        z.send('/run ToolRecall {"n":99}\n')
+        z.read_until("no tool call #99", 15)
+        # ② 会话笔记：追加 → 回显 → /clear 清空。
+        z.clear_buf()
+        z.send('/run SessionNotes {"action":"append","text":"决定：用 WAL 模式"}\n')
+        z.read_until("Session notes updated", 15)
+        z.clear_buf()
+        z.send('/run SessionNotes {"action":"read"}\n')
+        out = z.read_until("Session notes (", 15)
+        if "决定：用 WAL 模式" not in out:
+            raise Fail("SessionNotes read did not echo the appended note")
+        z.clear_buf()
+        z.send("/tools\n")
+        out = z.read_until("Total:", 15)
+        for name in ("SessionNotes", "ToolRecall"):
+            if name not in out:
+                raise Fail(f"{name} missing from /tools")
+        # ③ /context：阈值按模型窗口算。
+        z.clear_buf()
+        z.send("/context\n")
+        out = z.read_until("Session total", 15)
+        if "Auto-compaction:" not in out or "61.8%" in out:
+            raise Fail("/context still prints the stale 128K/61.8% ladder")
+        z.clear_buf()
+        z.send("/clear\n")
+        z.read_until("Conversation cleared", 15)
+        z.clear_buf()
+        z.send('/run SessionNotes {}\n')
+        z.read_until("session notes are empty", 15)
+        # ④ 退出：没有对话的会话不存档（不白付一次模型调用）。
+        z.clear_buf()
+        quit_and_wait(z)
+        if "会话转录已存档" in z.buf.decode("utf-8", "replace"):
+            raise Fail("a command-only session still archives its transcript")
+        return "ToolRecall full text + SessionNotes round-trip + /context ladder + no empty archive ✓"
+    finally:
+        z.close()
+
+
+def s29_memory_on_wire():
+    """2026-11-27 记忆修复批次 #8/#9/#10/#15 的 wire 级锚点（mock 网关收
+    请求体）：
+    ① 第一条消息之前不发任何请求——记忆块不再在启动时建；
+    ② 第一条消息时才注入记忆块（system 消息里带 "Relevant memories"）；
+    ③ 块外的相关记忆走请求尾注（"Related memories for this message"）；
+    ④ 会话笔记随请求尾注回显；
+    ⑤ /clear 之后下一条消息重新注入记忆块，笔记清空。"""
+    import threading, http.server, json as _json, sqlite3
+    reqs = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            reqs.append(msgs)
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ok'}}]})}\n\n".encode())
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s29-")
+    # 预置记忆库：1 条新鲜的 WAL 事实、25 条新鲜的无关填充（把注入预算占满）、
+    # 1 条 200 天前的 pasta 菜谱（新鲜度极低，进不了记忆块，但和第 2 个问题
+    # 词面高度相关——只能靠按问题检索出现在尾注里）。
+    now = int(time.time() * 1000)
+    day = 86_400_000
+    os.makedirs(os.path.join(d, ".ziv"))
+    db = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"))
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS memories (id BLOB PRIMARY KEY, type TEXT, scope TEXT DEFAULT 'private',
+     name TEXT, description TEXT DEFAULT '', content TEXT, access_count INTEGER DEFAULT 0,
+     embedding_id INTEGER, model TEXT DEFAULT '', dimensions INTEGER DEFAULT 0,
+     created_at INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0);
+    """)
+
+    def ins(num, content, updated):
+        db.execute("INSERT INTO memories (id, type, name, content, created_at, updated_at) VALUES (?, 'project', ?, ?, ?, ?)",
+                   (bytes(15) + bytes([num]), content[:16], content, updated, updated))
+
+    wal = "我们决定使用 sqlite WAL 模式，数据库文件是 /data/app.db，不要改成 delete 模式"
+    ins(1, wal, now - day)
+    # 每条填充约 640 B（~160 tokens）：25 条远超注入预算（约 1990 tokens），
+    # 记忆块只装得下得分最高的十几条——新鲜度垫底的 pasta 必然落选。
+    neutral = ("about unrelated topics such as weather, traffic, coffee, mountains, rivers, "
+               "libraries and trains, written at length so that the injection budget is fully used")
+    for i in range(25):
+        ins(30 + i, f"filler fact number {i} " + (neutral + " ") * 4, now - day - i)
+    ins(2, "pasta carbonara recipe with pecorino cheese and cream", now - 200 * day)
+    db.commit(); db.close()
+
+    z = ZivSession(reuse_dir=d, settings=_json.dumps({
+        "permission_mode": "bypass",
+        "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        z.wait_prompt()
+        # ① 第一条消息之前：没有任何请求。
+        z.drain(0.8)
+        if reqs:
+            raise Fail(f"a request went out before the first user message ({len(reqs)})")
+        # ② 第一条消息时注入记忆块。
+        z.send("how do we configure sqlite WAL mode\n")
+        z.read_until("完成", 60)
+        chat = [m for m in reqs if m and "You are Ziv" in m[0]]
+        if len(chat) < 1:
+            raise Fail(f"no chat request captured ({len(reqs)} requests)")
+        r1 = chat[0]
+        blocks = [c for c in r1 if "Relevant memories from previous sessions" in c]
+        if len(blocks) != 1 or "Relevant memories from previous sessions" not in r1[0]:
+            raise Fail(f"memory block not injected once into the system message (count={len(blocks)})")
+        if "sqlite WAL" not in r1[0]:
+            raise Fail("the WAL fact (anchored on the question) is missing from the block")
+        if any("Related memories for this message" in c for c in r1):
+            raise Fail("unrelated memories showed up in the request tail")
+        # ④ 会话笔记回显；③ 块外的相关记忆走尾注。
+        z.clear_buf()
+        z.send('/run SessionNotes {"action":"append","text":"决定：启用 WAL"}\n')
+        z.read_until("Session notes updated", 15)
+        n_before = len(chat)
+        z.clear_buf()
+        z.send("tell me a pasta carbonara recipe\n")
+        z.read_until("完成", 60)
+        chat = [m for m in reqs if m and "You are Ziv" in m[0]]
+        if len(chat) != n_before + 1:
+            raise Fail(f"expected one more chat request, got {len(chat) - n_before}")
+        r2 = chat[-1]
+        if "pasta carbonara" in r2[0]:
+            raise Fail("the stale pasta memory leaked into the first-message block")
+        tail = r2[-1]
+        if "Related memories for this message" not in tail or "pasta carbonara recipe" not in tail:
+            raise Fail("related memory outside the block did not reach the request tail")
+        if "Your session notes for this conversation" not in tail or "决定：启用 WAL" not in tail:
+            raise Fail("session notes were not echoed in the request tail")
+        # ⑤ /clear 之后：下一条消息重新注入记忆块，笔记不再回显。
+        z.clear_buf()
+        z.send("/clear\n")
+        z.read_until("Conversation cleared", 15)
+        n_before = len(chat)
+        z.clear_buf()
+        z.send("how do we configure sqlite WAL mode again\n")
+        z.read_until("完成", 60)
+        chat = [m for m in reqs if m and "You are Ziv" in m[0]]
+        if len(chat) != n_before + 1:
+            raise Fail(f"expected one more chat request after /clear, got {len(chat) - n_before}")
+        r3 = chat[-1]
+        if "Relevant memories from previous sessions" not in r3[0] or "sqlite WAL" not in r3[0]:
+            raise Fail("memory block was not re-injected after /clear")
+        if any("Your session notes" in c for c in r3):
+            raise Fail("session notes survived /clear")
+        if any("Relevant memories from previous sessions" in c for c in r3[1:]):
+            raise Fail("a stale memory block survived /clear in the conversation")
+        return "no request before first message + block on first message + related tail + notes echo + re-inject after /clear ✓"
+    finally:
+        quit_and_wait(z)
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s30_memory_control():
+    """2026-11-27 续批（docs/memory-fix-plan.md §6）的可观测锚点，mock 网关收请求体：
+    ① 分窗提取（#19）——存档的转录超过一窗时，后台 worker 逐窗各发一次请求，
+       三个窗口里的事实全部入库；
+    ② /memory 子命令（#20）——list / search / show / pin / forget 在真二进制上走通；
+    ③ 用户层与置顶（#21 / #20）——/memory user 把条目搬进
+       <HOME>/.local/share/ziv/memory.db，下一条消息的请求里带上它；置顶的条目
+       排在记忆块第一行；
+    ④ 关键词兜底提取的事实只进项目层，不进用户层。"""
+    import threading, http.server, json as _json, sqlite3, re as _re
+    reqs = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            is_chat = any("You are Ziv" in m for m in msgs)
+            reqs.append(("chat" if is_chat else "extract", msgs))
+            if not is_chat:
+                # 提取走非流式 complete()：回普通 JSON（choices[].message.content）。
+                # 按这一窗正文里的事实标记组回复（每窗内容不同）。
+                marks = sorted(set(_re.findall(r"FACT:(window-fact-[A-Z]+)", msgs[-1])))
+                # 每个标记回一句措辞不同的事实。不能写成"同一句式换个词"——
+                # 那正是事实查重（#18）按"改了值"合并的形状。
+                sentences = {"window-fact-OLD": "早期决定 window-fact-OLD：先做数据库迁移再改接口",
+                             "window-fact-MID": "中期决定 window-fact-MID：日志改用 WAL 模式并调大 busy_timeout",
+                             "window-fact-NEW": "近期决定 window-fact-NEW：发布前跑完整的回归套件"}
+                content = _json.dumps({"facts": [{"type": "project_context", "content": sentences[m]}
+                                                  for m in marks]}, ensure_ascii=False)
+                raw = _json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                                                "finish_reason": "stop"}],
+                                   "usage": {"prompt_tokens": 5, "completion_tokens": 1}}).encode()
+                self.send_response(200); self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw))); self.end_headers()
+                self.wfile.write(raw)
+                return
+            # 对话请求：SSE。
+            content = 'ok'
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': content}}]}, ensure_ascii=False)}\n\n".encode())
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s30-")
+    # ① 预置一份 3 窗的存档转录：60 行 × 1000 B = 60 KB，按三段各打一个事实标记。
+    pend = os.path.join(d, ".ziv", "pending_extract")
+    os.makedirs(pend)
+    with open(os.path.join(pend, "1700000000000.txt"), "wb") as f:
+        for i in range(60):
+            tag = "window-fact-OLD" if i < 20 else ("window-fact-MID" if i < 40 else "window-fact-NEW")
+            head = f"[user] line-{i:04d} ".encode()
+            tail = f" FACT:{tag}\n".encode()
+            filler = (b"build, test and release notes for this project; " * 40)[:1000 - len(head) - len(tail)]
+            f.write(head + filler + tail)
+    user_db_path = os.path.join(d, ".local", "share", "ziv", "memory.db")
+
+    def user_db_count():
+        if not os.path.exists(user_db_path):
+            return -1
+        c = sqlite3.connect(user_db_path, timeout=5)
+        try:
+            return c.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        finally:
+            c.close()
+
+    z = ZivSession(reuse_dir=d, settings=_json.dumps({
+        "permission_mode": "bypass",
+        "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        z.wait_prompt()
+        # 敲一条 /memory 命令并等它自己的输出。不能等提示符（"ziv[" 每敲一个
+        # 字母、补全弹窗每重绘一次都会出现），也不能等 "Type your message"
+        # （占位文字只在空编辑器首次绘制时有）——等命令输出里的标记再收尾。
+        def mem_cmd(line, marker):
+            z.clear_buf()
+            z.send(line + "\n")
+            out = z.read_until(marker, 15)
+            return out + z.drain(0.4)
+
+        # ① 提示符循环顶收 .reply：worker 在启动时就起跑，但入库要等循环
+        # 转到下一轮的顶部——所以是第二条命令之前收进来。
+        ingested = False
+        for _ in range(4):
+            z.clear_buf()
+            z.send("/memory\n")
+            z.read_until("Subcommands:", 15)
+            try:
+                z.read_until_seen("记忆提取已完成并入库", 5)
+                ingested = True
+                break
+            except Fail:
+                pass
+        if not ingested:
+            raise Fail("the multi-window pending extraction was never ingested "
+                       f"({len(reqs)} requests: {[k for k, _ in reqs]})")
+        ext = [m for k, m in reqs if k == "extract"]
+        if len(ext) != 3:
+            raise Fail(f"expected one extraction request per window (3), got {len(ext)}")
+        # 除最旧一窗（余下的部分）外，每窗都是约 24K + 提取指令。
+        sizes = [len(m[-1]) for m in ext]
+        full = sizes[:-1]
+        if max(sizes) > 26_000 or any(s < 20_000 for s in full) or sizes[-1] <= 1_000:
+            raise Fail(f"extraction windows are not ~24K each (oldest may be the remainder): {sizes}")
+        if len(set(m[-1][-400:] for m in ext)) != 3:
+            raise Fail("the three extraction requests are not three different windows")
+
+        out = mem_cmd("/memory list", "newest first")
+        for fact in ("window-fact-OLD", "window-fact-MID", "window-fact-NEW"):
+            if fact not in out:
+                raise Fail(f"fact from a non-tail window missing after multi-window extraction: {fact}")
+        if [n for n in os.listdir(pend) if n.endswith((".txt", ".reply"))]:
+            raise Fail("pending_extract still holds a transcript/reply after a successful ingest: " + str(os.listdir(pend)))
+
+        # 预置三条：一条项目事实、一条老式的"留在项目库里的 user 偏好"、一条将要置顶的技术事实。
+        db = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"), timeout=5)
+        now = int(time.time() * 1000)
+        day = 86_400_000
+
+        def ins(prefix, mtype, desc, content):
+            db.execute("INSERT OR REPLACE INTO memories (id, type, scope, name, description, content, access_count, created_at, updated_at) "
+                       "VALUES (?, ?, 'private', ?, ?, ?, 2, ?, ?)",
+                       (bytes(prefix) + bytes(16 - len(prefix)), mtype, content[:16], desc, content, now - day, now - day))
+
+        ins([0xaa, 0x01], "project", "project_context", "数据库使用 WAL 模式，不要改成 delete 模式")
+        ins([0xaa, 0x02], "user", "user_preference", "回复使用中文")
+        ins([0xbb, 0x03], "project", "technical_fact", "构建命令是 zig build -Doptimize=ReleaseFast")
+        db.commit(); db.close()
+
+        # ② 子命令。裸 /memory 在补全弹窗里回车会变成 "/memory "（采纳补全
+        # 多一个空格）——两种写法都验一下。
+        out = mem_cmd("/memory", "Subcommands:")
+        if "project store: 6 entries" not in out or "user store (shared by all projects): 0 entries" not in out:
+            raise Fail("/memory status does not report both stores: " + out[-400:])
+        out = mem_cmd("/memory ", "Subcommands:")
+        if "project store: 6 entries" not in out:
+            raise Fail("'/memory ' (popup-adopted form) did not run the status view: " + out[-300:])
+        out = mem_cmd("/memory list", "newest first")
+        for sid in ("aa010000", "aa020000", "bb030000"):
+            if sid not in out:
+                raise Fail(f"/memory list is missing {sid}")
+        out = mem_cmd("/memory search wal", "aa010000")
+        if "bb030000" in out:
+            raise Fail("/memory search did not filter: " + out[-300:])
+        out = mem_cmd("/memory search nothing-matches-this", "No memory contains")
+        out = mem_cmd("/memory show bb03", "content:")
+        if "technical_fact" not in out or "created: 20" not in out or "(local)" not in out:
+            raise Fail("/memory show lacks type/dates: " + out[-400:])
+        out = mem_cmd("/memory pin bb03", "Pinned:")
+        if "Pinned: 构建命令是" not in out:
+            raise Fail("/memory pin did not confirm: " + out[-300:])
+        out = mem_cmd("/memory list", "newest first")
+        if "bb030000 * P" not in out:
+            raise Fail("pinned flag missing from /memory list: " + out[-400:])
+        out = mem_cmd("/memory forget aa02", "Forgot (user):")
+        if "回复使用中文" not in out:
+            raise Fail("/memory forget did not echo the removed memory: " + out[-300:])
+        out = mem_cmd("/memory pin ffff", "No memory id starts with")
+
+        # ③ 用户层：搬过去、搬回来、再搬过去；搬进去了就落在用户数据目录的库里。
+        out = mem_cmd("/memory user aa01", "Moved to the user store")
+        if user_db_count() != 1:
+            raise Fail(f"/memory user did not move the memory into the user store (count={user_db_count()}): " + out[-300:])
+        out = mem_cmd("/memory", "Subcommands:")
+        if "user store (shared by all projects): 1 entries" not in out:
+            raise Fail("/memory status does not show the user-tier entry: " + out[-400:])
+        out = mem_cmd("/memory project aa01", "Moved to the project store")
+        if user_db_count() != 0:
+            raise Fail("/memory project did not move the memory back")
+        out = mem_cmd("/memory user aa01", "Moved to the user store")
+        if user_db_count() != 1:
+            raise Fail("second /memory user did not move the memory")
+        # wire：用户层的那条 + 置顶的那条都进第一条消息的记忆块，置顶的排第一行。
+        n_chat = len([1 for k, _ in reqs if k == "chat"])
+        z.clear_buf()
+        z.send("数据库要怎么配置\n")
+        z.read_until("完成", 60)
+        chat = [m for k, m in reqs if k == "chat"]
+        if len(chat) != n_chat + 1:
+            raise Fail(f"expected one chat request, got {len(chat) - n_chat}")
+        sysm = chat[-1][0]
+        if "Relevant memories from previous sessions:\n- [project] 构建命令是 zig build" not in sysm:
+            raise Fail("the pinned memory is not the first line of the memory block")
+        if "数据库使用 WAL 模式" not in sysm:
+            raise Fail("the user-tier memory was not injected")
+        if "回复使用中文" in sysm:
+            raise Fail("a forgotten memory is still injected")
+        if "window-fact-OLD" not in sysm:
+            raise Fail("facts from the multi-window extraction were not injected")
+        quit_and_wait(z)
+    finally:
+        z.close()
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+    # ④ 没有模型：关键词兜底的事实只进项目层。
+    d2 = tempfile.mkdtemp(prefix="ziv-s30b-")
+    z2 = ZivSession(reuse_dir=d2)
+    try:
+        z2.wait_prompt()
+        # 转录要过 200 B 的存档门槛，所以这条消息够长。
+        msg = ("部署的时候不要手工修改数据库的连接配置文件，这是本项目自己的约定，换了一个项目就不适用了，"
+               "所以这条偏好只应该留在项目自己的记忆库里，不应该进入跨项目共享的用户层记忆，这一点要分清楚。")
+        z2.send(msg + "\n")
+        z2.read_until("No API key", 20)
+        quit_and_wait(z2)
+        if "Saved 1 memories" not in z2.buf.decode("utf-8", "replace"):
+            raise Fail("keyword fallback did not store the preference at /quit")
+        c = sqlite3.connect(os.path.join(d2, ".ziv", "memory.db"), timeout=5)
+        try:
+            rows = c.execute("SELECT description, content FROM memories").fetchall()
+        finally:
+            c.close()
+        hit = [desc for desc, content in rows if "不要手工修改数据库" in content]
+        if hit != ["user_preference"]:
+            raise Fail(f"keyword-fallback fact not in the project store as user_preference: {rows}")
+        c2 = sqlite3.connect(os.path.join(d2, ".local", "share", "ziv", "memory.db"), timeout=5)
+        try:
+            n_user = c2.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+        finally:
+            c2.close()
+        if n_user != 0:
+            raise Fail(f"keyword fallback wrote {n_user} row(s) into the user store")
+        pend2 = os.path.join(d2, ".ziv", "pending_extract")
+        archives = [n for n in os.listdir(pend2) if n.endswith(".txt")] if os.path.isdir(pend2) else []
+        if not archives:
+            raise Fail("the session transcript was not archived for delayed extraction")
+        with open(os.path.join(pend2, archives[0]), encoding="utf-8") as f:
+            if "不要手工修改数据库" not in f.read():
+                raise Fail("the archived transcript does not contain the conversation")
+        return ("3 extraction windows ingested + /memory list/search/show/pin/forget + user tier injected "
+                "+ pinned first + keyword fallback stays in the project store ✓")
+    finally:
+        z2.close()
+        shutil.rmtree(d2, ignore_errors=True)
+
+
+def s31_skill_frames():
+    """2026-11-27 修复批的可观测锚点（docs/memory-fix-plan.md §7）：
+    ① A1——装有技能时 /skill reload 不再越界 panic（Debug 构建直接崩），
+       且清单块在 wire 上恰好一份、内容更新；
+    ② B5——技能帧只丢技能正文，用户写的 Task 进提取转录、不进请求的
+       技能正文本体；
+    ③ B4——/clear 之后 ToolRecall 的起点前移：之前会话的工具输出不可取回；
+    ④ N-h——/skill remove 之后 system 提示里的清单块同步消失（与 reload 同一条路）。"""
+    import threading, http.server, json as _json, re as _re
+    reqs = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            if any("You are Ziv" in m for m in msgs):
+                reqs.append(msgs)
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ok'}}]})}\n\n".encode())
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s31-")
+    os.makedirs(os.path.join(d, ".ziv", "skills", "demo-review"))
+    with open(os.path.join(d, ".ziv", "skills", "demo-review", "SKILL.md"), "w", encoding="utf-8") as f:
+        f.write("---\nname: demo-review\ndescription: Review a diff for correctness problems\nwhen_to_use: Use when the user asks to review or audit a change\n---\n# Demo\nSKILL-BODY-MARKER do the review steps here.\n")
+    z = ZivSession(reuse_dir=d, settings=_json.dumps({
+        "permission_mode": "bypass",
+        "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        z.wait_prompt()
+        # ① 装有技能 → reload 存活（A1 复现路径：旧代码此处 panic 退出）。
+        z.clear_buf()
+        z.send("/skill reload\n")
+        out = z.read_until("已重扫：1 个技能", 15)
+        z.read_until("ziv[", 5)
+        r = os.waitpid(z.pid, os.WNOHANG)
+        if r != (0, 0):
+            raise Fail(f"/skill reload crashed the process (status {r[1]})")
+        # 清单块恰好一份、内容是更新后的。
+        with open(os.path.join(d, ".ziv", "skills", "demo-review", "SKILL.md"), "a", encoding="utf-8") as f:
+            f.write("\n(updated body)\n")
+        z.clear_buf()
+        z.send("/skill reload\n")
+        z.read_until("已重扫：1 个技能", 15)
+        z.clear_buf()
+        z.send("hello\n")
+        z.read_until("完成", 60)
+        sysm = reqs[-1][0]
+        if sysm.count("Available skills (invoke with /<name>):") != 1:
+            raise Fail(f"manifest block appears {sysm.count('Available skills')}x in the system message")
+        if "/demo-review: Review a diff for correctness problems (when: Use when the user asks to review or audit a change)" not in sysm:
+            raise Fail("manifest line missing when_to_use or description")
+        # ② 技能调用：正文进请求（模型要读），Task 保留在退出存档里。
+        z.clear_buf()
+        z.send("/demo-review 检查登录接口报 500 的问题，复现步骤是先登录再查询订单详情，"
+                 "线上环境不要重启 pod 也不要清缓存，先看日志里的错误堆栈再决定方案\n")
+        z.read_until("完成", 60)
+        last = reqs[-1]
+        if not any("SKILL-BODY-MARKER" in c for c in last):
+            raise Fail("skill body did not reach the request")
+        if not any("Task: 检查登录接口报 500" in c for c in last):
+            raise Fail("user task text missing from the skill frame")
+        # ④ N-h——/skill remove 之后 system 提示里的清单块同步消失（此前只重扫
+        #    loader：清单块与补全里还留着已删除的技能，模型会去调它）。
+        #    确认菜单默认停在"取消"：按 1 把高亮移到"删除（整个目录）"，再回车。
+        z.clear_buf()
+        z.send("/skill remove demo-review\n")
+        z.read_until("确认删除", 10)
+        z.send("1")
+        z.read_until("❯ 删除（整个目录）", 5)
+        z.send("\r")
+        removed = z.read_until("已删除", 10) + z.read_until("ziv[", 5)
+        if "剩 0 个技能" not in removed:
+            raise Fail("/skill remove did not report the remaining skill count: " + removed[-200:])
+        if os.path.isdir(os.path.join(d, ".ziv", "skills", "demo-review")):
+            raise Fail("skill directory still present after /skill remove")
+        z.clear_buf()
+        z.send("hello after remove\n")
+        z.read_until("完成", 60)
+        sysm_after = reqs[-1][0]
+        if "demo-review" in sysm_after:
+            raise Fail("manifest block still lists the removed skill after /skill remove (N-h)")
+        # 退出存档里有 Task、没有技能正文（B5 的提取口径）。
+        z.clear_buf()
+        quit_and_wait(z)
+        pend = os.path.join(d, ".ziv", "pending_extract")
+        archives = [n for n in os.listdir(pend) if n.endswith(".txt")] if os.path.isdir(pend) else []
+        if not archives:
+            raise Fail("no transcript archived at exit")
+        with open(os.path.join(pend, sorted(archives)[-1]), encoding="utf-8") as f:
+            body = f.read()
+        if "检查登录接口报 500" not in body:
+            raise Fail("user task text missing from the extraction transcript (B5)")
+        if "SKILL-BODY-MARKER" in body:
+            raise Fail("skill body leaked into the extraction transcript (B5)")
+    finally:
+        z.close()
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+    # ③ ToolRecall 边界（B4）——单独一个会话：记录一次输出 → /clear → 列表为空、
+    #    按 n 和按 id 都取不回**内容** → /clear 之后的新调用又能取到（不是
+    #    "recall 永久关闭"）。每次 /run 之后用 read_until_seen 等**提示符**
+    #    （已缓冲的也算命中——提示符多半在等输出期间已经重绘过；固定时长
+    #    drain 等不够时下一条输入的回车会落进收尾窗口，bug-patterns「pty 时序」）。
+    d2 = tempfile.mkdtemp(prefix="ziv-s31b-")
+    srv2 = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    z2 = ZivSession(reuse_dir=d2, settings=_json.dumps({
+        "permission_mode": "bypass",
+        "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv2.server_address[1]}/v1"}}))
+    try:
+        z2.wait_prompt()
+
+        def run_tool(call, *markers):
+            z2.clear_buf()
+            z2.send(call + "\n")
+            out = ""
+            for mk in markers:
+                out += z2.read_until(mk, 15)
+            z2.read_until_seen("ziv[bypass] (gpt-4o) [0%] >", 5)
+            return out
+
+        run_tool('/run Bash {"command":"echo boundary-secret-9911"}', "boundary-secret-9911")
+        out = run_tool('/run ToolRecall {"n":1}', "ToolRecall id=", "boundary-secret-9911")
+        z2.clear_buf()
+        z2.send("/clear\n")
+        z2.read_until("Conversation cleared", 15)
+        z2.read_until_seen("ziv[bypass] (gpt-4o) [0%] >", 5)
+        for call in ('{"list":true}', '{"n":1}', '{"id":"000000000000"}'):
+            out = run_tool("/run ToolRecall " + call, "ToolRecall")
+            if "boundary-secret-9911" in out:
+                raise Fail(f"pre-/clear output is still recallable via {call}: " + out[-300:])
+        run_tool('/run Bash {"command":"echo after-clear-visible-4242"}', "after-clear-visible-4242")
+        out = run_tool('/run ToolRecall {"n":1}', "ToolRecall id=", "after-clear-visible-4242")
+        if "boundary-secret-9911" in out:
+            raise Fail("post-/clear recall leaked the pre-/clear output")
+        return "skill reload alive + manifest once on wire + Task kept in transcript + manifest gone after /skill remove + ToolRecall floored at /clear ✓"
+    finally:
+        z2.close()
+        srv2.shutdown()
+        shutil.rmtree(d2, ignore_errors=True)
+
+
+def s32_truncated_reply():
+    """延迟提取重试链的端到端锚点（修复批 A2 + 复审 I-9 / K-2 / K-3 / N-c；第三轮复审）。
+    ① finish_reason=length 且 facts 数组被切 → 解析失败：.fails 记 1、**.reply 当场
+       删掉**（复审 K-2）、下一轮重提；三次后放弃——存档清空、可见提示、关键词兜底。
+    ② finish_reason=length 但 facts 段完整 → 抢救入库，打印"已完成并入库"。
+    ③ finish_reason=stop、正文 JSON 未闭合（facts 完整）→ 抢救入库。
+    ④ 网关 503 → 不计振（复审 K-3）：没有 .fails，写 .retry 暂缓；暂缓到期后重试，计到 2。
+    ⑤ 存档目录只读 → 每个进程最多白付 3 次模型调用，然后暂停并提示一次。
+    ⑥ finish_reason=stop + 没有 JSON（第三轮 A-1：新格式回复此前被判"没有新事实"、
+       存档删除、不重提）→ 与 ① 同一条重试链。
+    ⑦ 先回 `{}` 再回被切的 JSON（第三轮 A-2：此前"这一窗处理过"是粘性的，判成功
+       0 条）→ 同上；后端没报 length 时也一样。
+    每个会话的第一次提取请求都压到提示符出来之后才放行——否则它有没有赶上第一
+    轮循环顶取决于线程时序，"恰好 N 次调用"的断言会飘（第三轮复审 I-7）。"""
+    import threading, http.server, json as _json, sqlite3, re as _re
+    GOOD = '{"facts":[{"type":"project_context","content":"S32-FACT 决定采用增量构建方案并缓存全部编译产物"},{"type":"technical_fact","content":"S32-FACT 缓存目录放在 .ziv-cache 下且已加入忽略清单"}],"entities":[],"relations":[]}'
+    # facts 数组自己被切：一个事实都拼不出来。
+    FACTS_CUT = '{"facts":[{"type":"project_context","content":"S32-FACT 决定采用增量'
+    mode = {"finish": "length", "body": FACTS_CUT, "status": 200}
+    reqs = []
+    gate = threading.Event()   # 压住每个会话的第一次提取请求
+    hold = {"next": False}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            is_chat = any("You are Ziv" in m for m in msgs)
+            if not is_chat:
+                reqs.append("extract")
+                if hold["next"]:
+                    hold["next"] = False
+                    gate.wait(30)
+                if mode["status"] != 200:
+                    raw = b'{"error":{"message":"upstream unavailable"}}'
+                    self.send_response(mode["status"]); self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(raw))); self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                content = mode["body"]
+                raw = _json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                                                "finish_reason": mode["finish"]}],
+                                   "usage": {"prompt_tokens": 5, "completion_tokens": 1}}).encode()
+                self.send_response(200); self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw))); self.end_headers()
+                self.wfile.write(raw)
+                return
+            reqs.append("chat")
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ok'}}]})}\n\n".encode())
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    def n_extract():
+        return sum(1 for r in reqs if r == "extract")
+
+    def wait_artifact(timeout):
+        """等启动那次提取的 worker 把东西落盘：目录里出现存档 / .kw 之外的新文件
+        （.reply / .retry / .fails / .gaveup / .wfails）。等到之后再多给 0.3 秒
+        ——状态文件是先写 .tmp 再 rename 的。目录只读的那种情形什么都落不下来，
+        等满超时（调用方给短一点）。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if any(not n.endswith(".txt") and not n.endswith(".kw") and not n.endswith(".tmp") for n in os.listdir(pend)):
+                time.sleep(0.3)
+                return
+            time.sleep(0.05)
+
+    def cycle(d, rounds, artifact_timeout=5.0):
+        """起一个 ziv（启动时 spawn 一次），敲 rounds 轮命令（每轮循环顶 collect +
+        补位 spawn 一次）。返回清洗后的屏幕文本、这次会话里的提取请求数。
+        启动那一次提取请求压到提示符出来之后再放行，所以第一轮循环顶一定
+        能看到它的回复（或它留下的 .retry / .fails）。"""
+        before = n_extract()
+        hold["next"] = True
+        gate.clear()
+        z = ZivSession(reuse_dir=d, settings=_json.dumps({
+            "permission_mode": "bypass",
+            "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+        try:
+            z.wait_prompt()
+            gate.set()
+            wait_artifact(artifact_timeout)
+            seen = []
+            for _ in range(rounds):
+                # 放弃提示在循环顶打印（敲命令之前）——发命令前先把屏幕读进来，
+                # 再清缓冲（否则提示会被 clear_buf 清掉）。
+                z.drain(0.8)
+                seen.append(z.buf.decode("utf-8", "replace"))
+                z.clear_buf()
+                z.send("/memory\n")
+                z.read_until("Subcommands:", 15)
+                z.drain(0.5)
+            out = _re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", "".join(seen) + z.buf.decode("utf-8", "replace"))
+            return out, n_extract() - before
+        finally:
+            gate.set()       # 别让压着的请求拖住收尾
+            quit_and_wait(z)
+            z.close()
+
+    def rows():
+        c = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"), timeout=5)
+        r = [x[0] for x in c.execute("SELECT content FROM memories").fetchall()]
+        c.close()
+        return r
+
+    def reset_pend(stem):
+        for n in os.listdir(pend):
+            os.remove(os.path.join(pend, n))
+        with open(os.path.join(pend, stem + ".txt"), "w", encoding="utf-8") as f:
+            # 带一个关键词触发词（「不要」）：放弃后的关键词兜底要能从这句话提出来。
+            f.write("[user] 我们决定采用增量构建方案并缓存全部编译产物，缓存目录放在 .ziv-cache 下且已加入忽略清单，"
+                    "不要改成别的目录。这里补一些无关的细节让转录超过存档门槛：天气、午饭、终端颜色、测试跑了几遍。\n")
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s32-")
+    pend = os.path.join(d, ".ziv", "pending_extract")
+    os.makedirs(pend)
+    kw_rows_before = 0   # 只用来挑第一段的提示文案（第一次是"入库 1 条"，之后是"已在库里"）
+
+    def parse_failure_flow(stem, label, kw_notice):
+        """一份"解析不了"的回复走完整条重试链：
+        第 1 轮：.fails = 1、.reply 当场删掉（复审 K-2）、worker 重提 → 这个会话
+        恰好 2 次模型调用；再 3 轮：第 2、3 次失败 → 放弃——存档清空、模型总共
+        被问 3 次、可见提示、对转录跑关键词兜底；此后不再重提、不再提示。
+        **不能**打印"本次没有需要入库的新事实"——那是把"回复没法用"说成"模型
+        没回事实"（第三轮复审 A-1）。"""
+        nonlocal kw_rows_before
+        reset_pend(stem)
+        before = n_extract()
+        out, calls = cycle(d, 1)
+        files = sorted(os.listdir(pend))
+        fails = os.path.join(pend, stem + ".fails")
+        if not os.path.exists(fails) or open(fails).read().strip() != "1":
+            raise Fail(f"{label}: first parse failure did not count exactly once: {files}")
+        if not any(n.endswith(".txt") for n in files):
+            raise Fail(f"{label}: first failure dropped the archive: {files}")
+        if calls != 2:
+            raise Fail(f"{label}: the worker must re-extract after a parse failure (expected 2 model calls, got {calls})")
+        if "本次没有需要入库的新事实" in out:
+            raise Fail(label + ": an unusable reply was reported as 'nothing new to store'")
+        out, calls = cycle(d, 3)
+        if sorted(os.listdir(pend)) != []:
+            raise Fail(f"{label}: archive still retried after 3 failures: {sorted(os.listdir(pend))}")
+        total = n_extract() - before
+        if total != 3:
+            raise Fail(f"{label}: the model must be asked exactly 3 times before giving up (got {total})")
+        if "连续 3 次拿到没法用的回复" not in out:
+            raise Fail(label + ": give-up was not surfaced to the user: " + out[-300:])
+        if "已完成并入库" in out:
+            raise Fail(label + ": false success message printed while giving up")
+        # 关键词兜底每次放弃都跑；同一句话第二次起是原地合并。库里始终只有那一条。
+        # 关键词兜底存的是转录里那句（带「不要改成别的目录」）；S32-FACT 那两行是 ②③ 抢救入库的。
+        kw = [r for r in rows() if "不要改成别的目录" in r]
+        if len(kw) != 1:
+            raise Fail(f"{label}: the keyword fallback must keep exactly one row for this sentence; rows={rows()}")
+        if kw_notice not in out:
+            raise Fail(label + ": the keyword fallback result was not reported as expected: " + out[-400:])
+        # 放弃之后：不再重提，放弃提示也不再重复（按它**真实的**那句话找——
+        # 此前找的是"已放弃"，正常提示里根本没有这三个字，断言恒真）。
+        out, calls = cycle(d, 2)
+        if calls != 0:
+            raise Fail(f"{label}: extraction still retried after give-up ({calls} more calls)")
+        if "连续 3 次拿到没法用的回复" in out or "关键词兜底" in out:
+            raise Fail(label + ": give-up notice repeated on a later launch: " + out[-300:])
+
+    try:
+        # ① 截断切在 facts 里。
+        parse_failure_flow("1700000000000", "① facts cut + length", "关键词兜底入库 1 条")
+        if any("S32-FACT" in r for r in rows()):
+            raise Fail("① a reply whose facts array was cut must not store anything")
+
+        # ② finish_reason=length、facts 段完整（切在后面的键上）：抢救入库。
+        mode["finish"], mode["body"], mode["status"] = "length", GOOD[:len(GOOD) - 20], 200
+        reset_pend("1700000000001")
+        out, calls = cycle(d, 2)
+        got = [r for r in rows() if "S32-FACT" in r]
+        if len(got) != 2:
+            raise Fail(f"② a truncated reply with a complete facts array must store both facts; rows={rows()}")
+        if not any("增量构建" in r for r in got) or not any(".ziv-cache" in r for r in got):
+            raise Fail(f"② salvage lost one of the two facts; rows={got}")
+        if "记忆提取已完成并入库" not in out:
+            raise Fail("② successful salvage was not reported: " + out[-300:])
+        if sorted(os.listdir(pend)) != []:
+            raise Fail(f"② pending_extract not cleared after a successful ingest: {sorted(os.listdir(pend))}")
+
+        # ③ finish_reason=stop、正文未闭合（facts 完整）：同样抢救；事实与 ② 相同 → 原地合并。
+        mode["finish"] = "stop"
+        reset_pend("1700000000002")
+        out, _ = cycle(d, 2)
+        if len([r for r in rows() if "S32-FACT" in r]) != 2:
+            raise Fail(f"③ unclosed JSON must be salvaged and merged in place; rows={rows()}")
+        if "记忆提取已完成并入库" not in out or sorted(os.listdir(pend)) != []:
+            raise Fail("③ salvage of an unclosed reply did not complete: " + out[-300:])
+
+        # ④ 网关 503：传输类失败不计振，按时间退避。
+        mode["status"] = 503
+        reset_pend("1700000000003")
+        out, calls = cycle(d, 3)
+        retry = os.path.join(pend, "1700000000003.retry")
+        if calls != 1:
+            raise Fail(f"④ a gateway failure must back off instead of retrying every loop (expected 1 call, got {calls})")
+        if not os.path.exists(retry) or os.path.exists(os.path.join(pend, "1700000000003.fails")):
+            raise Fail(f"④ a gateway failure must be recorded as backoff (.retry), not as a strike (.fails): {sorted(os.listdir(pend))}")
+        if not os.path.exists(os.path.join(pend, "1700000000003.txt")):
+            raise Fail(f"④ a gateway failure dropped the archive: {sorted(os.listdir(pend))}")
+        if "连续 8 次失败" in out or "关键词兜底" in out:
+            raise Fail("④ archive given up after a single gateway failure: " + out[-300:])
+        if os.path.exists(os.path.join(pend, "1700000000003.attempt")):
+            raise Fail("④ the in-flight marker must be gone once the worker is done")
+        # 暂缓到期 → 重试；又失败 → 计到第 2 次，仍不放弃。
+        with open(retry, "w") as f:
+            f.write("1 0")
+        out, calls = cycle(d, 2)
+        if calls != 1 or open(retry).read().split()[0] != "2":
+            raise Fail(f"④ an expired backoff must retry once and count up: calls={calls} retry={open(retry).read()!r}")
+        if "连续 8 次失败" in out or not os.path.exists(os.path.join(pend, "1700000000003.txt")):
+            raise Fail("④ archive given up while still inside the backoff schedule: " + out[-300:])
+
+        # ⑤ 存档目录只读：回复落不了盘。每个进程最多白付 3 次模型调用，然后暂停 + 提示。
+        mode["status"], mode["body"] = 200, GOOD
+        reset_pend("1700000000004")
+        os.chmod(pend, 0o555)
+        try:
+            out, calls = cycle(d, 5, artifact_timeout=1.0)
+            if calls != 3:
+                raise Fail(f"⑤ unwritable archive dir must stop re-extracting after 3 local failures (got {calls} calls)")
+            if "后台提取已暂停" not in out:
+                raise Fail("⑤ suspension was not surfaced to the user: " + out[-300:])
+        finally:
+            os.chmod(pend, 0o755)
+        if not os.path.exists(os.path.join(pend, "1700000000004.txt")):
+            raise Fail("⑤ the archive must survive an unwritable directory: " + str(sorted(os.listdir(pend))))
+
+        # ⑥ stop + 没有 JSON：新格式回复每一窗都带结束标记，此前被判"模型没有回
+        #    事实"——存档删除、不重提、不兜底。
+        n_rows = len(rows())
+        mode["finish"], mode["body"] = "stop", "I would rather not produce JSON today, sorry."
+        parse_failure_flow("1700000000005", "⑥ stop + no JSON", "关键词兜底没有发现新事实（1 条已在库里）")
+        # ⑦ 先回一个 {}、正式 JSON 被切：网关报了 length / 没报，都一样。
+        mode["finish"], mode["body"] = "length", "{}\n" + FACTS_CUT
+        parse_failure_flow("1700000000006", "⑦ {} + cut (length)", "关键词兜底没有发现新事实（1 条已在库里）")
+        mode["finish"] = "stop"
+        parse_failure_flow("1700000000007", "⑦ {} + cut (unreported)", "关键词兜底没有发现新事实（1 条已在库里）")
+        # ⑥⑦ 的回复里没有一条完整事实：库里不多出任何一行（关键词兜底存的那句
+        # 在 ① 已经入库，之后是原地合并）。S32-FACT 的两行来自 ②③ 的抢救。
+        if len(rows()) != n_rows:
+            raise Fail(f"⑥⑦ must not store anything from a cut reply; rows={rows()}")
+        return ("retry chain: parse failure re-extracts (cut / no JSON / {} + cut), capped at 3 with a notice + "
+                "keyword fallback; complete facts salvaged; gateway failure backs off; unwritable dir suspends ✓")
+    finally:
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s33_notes_midturn():
+    """修复批 B8 的 wire 锚点（复审指出此前没有端到端覆盖）：回合中途写的会话
+    笔记，必须在**同一回合的下一个请求**尾注里出现——此前笔记整回合冻结，
+    长任务里回合内压缩之后模型就看不到自己刚写的笔记了。
+    mock 网关对第 1 个对话请求回一个 SessionNotes 工具调用，之后回纯文本。"""
+    import threading, http.server, json as _json
+    reqs = []
+    NOTE = "NOTE-MIDTURN-7731 decision recorded during the turn"
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            if not any("You are Ziv" in m for m in msgs):
+                raw = _json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "summary"}, "finish_reason": "stop"}]}).encode()
+                self.send_response(200); self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw))); self.end_headers()
+                self.wfile.write(raw)
+                return
+            reqs.append(msgs)
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            if len(reqs) == 1:
+                args = _json.dumps({"action": "append", "text": NOTE}, ensure_ascii=False)
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_note_1', 'type': 'function', 'function': {'name': 'SessionNotes', 'arguments': args}}]}}]})}\n\n".encode())
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]})}\n\n".encode())
+            else:
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ok'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    z = ZivSession(settings=_json.dumps({"permission_mode": "bypass", "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        z.wait_prompt()
+        z.send("do the thing and keep notes\n")
+        z.read_until("完成", 40)
+        if len(reqs) < 2:
+            raise Fail(f"expected the tool call to produce a second request in the same turn (got {len(reqs)})")
+        if any(NOTE in c for c in reqs[0]):
+            raise Fail("note leaked into the FIRST request (before it was written)")
+        tail = reqs[-1][-2:]
+        if not any("Your session notes for this conversation" in c and NOTE in c for c in tail):
+            raise Fail("mid-turn note not echoed into the next request of the same turn")
+        return "mid-turn note visible in the very next request of the turn ✓"
+    finally:
+        quit_and_wait(z)
+        srv.shutdown()
+
+
+def s34_reply_shapes():
+    """提取回复的形状（第三轮复审实测出来的三个，都是上一轮修复带出来的）：
+    ① 单窗内改口：模型按对话顺序列出新旧两种说法 → 库里只留**新**说法。
+       （A-3：此前逆序入库，库里留的是旧的。）
+    ② 后面一窗空回复：只丢那一窗，整份成功，提示如实带"1 窗没有可用内容"。
+       （A-4：此前任一窗空回复让整份失败，三振后退成关键词兜底。）
+    ③ 模型正文里带 0x1f 伪造的截断标记：不成立，照常入库。（A-5）"""
+    import threading, http.server, json as _json, sqlite3, re as _re
+    script = {"bodies": []}   # 依次回给每个提取请求
+    reqs = []
+    order = []                # 每个提取请求是哪一窗：NEW = 最新的一窗（含 TR 那句）/ OLD
+    gate = threading.Event()
+    hold = {"next": False}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            if any("You are Ziv" in m for m in msgs):
+                self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ok'}}]})}\n\n".encode())
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
+            reqs.append("extract")
+            if hold["next"]:
+                hold["next"] = False
+                gate.wait(30)
+            # 本次运行里的第几个请求（提取按"最新在前"一窗一个）。
+            k = len(reqs) - 1 - script["first"]
+            order.append("NEW" if "增量构建" in (msgs[-1] if msgs else "") else "OLD")
+            content = script["bodies"][min(k, len(script["bodies"]) - 1)]
+            raw = _json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                               "usage": {"prompt_tokens": 5, "completion_tokens": 1}}).encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw))); self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    def facts(*items):
+        return _json.dumps({"facts": [{"type": "project_context", "content": c} for c in items],
+                            "entities": [], "relations": []}, ensure_ascii=False)
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s34-")
+    pend = os.path.join(d, ".ziv", "pending_extract")
+    os.makedirs(pend)
+
+    def rows():
+        c = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"), timeout=5)
+        r = [x[0] for x in c.execute("SELECT content FROM memories").fetchall()]
+        c.close()
+        return r
+
+    def run(stem, transcript, bodies):
+        """写一份存档、起 ziv、敲 2 轮 /memory。返回清洗后的屏幕文本、提取请求数。"""
+        for n in os.listdir(pend):
+            os.remove(os.path.join(pend, n))
+        with open(os.path.join(pend, stem + ".txt"), "w", encoding="utf-8") as f:
+            f.write(transcript)
+        script["bodies"] = bodies
+        script["first"] = len(reqs)
+        before = len(reqs)
+        order_before = len(order)
+        hold["next"] = True
+        gate.clear()
+        z = ZivSession(reuse_dir=d, settings=_json.dumps({
+            "permission_mode": "bypass",
+            "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+        try:
+            z.wait_prompt()
+            gate.set()
+            # 等回复落盘（最多 5 秒），不用固定睡眠。
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not any(n.endswith(".reply") for n in os.listdir(pend)):
+                time.sleep(0.05)
+            time.sleep(0.3)
+            seen = []
+            for _ in range(2):
+                z.drain(0.8)
+                seen.append(z.buf.decode("utf-8", "replace"))
+                z.clear_buf()
+                z.send("/memory\n")
+                z.read_until("Subcommands:", 15)
+                z.drain(0.5)
+            out = _re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", "".join(seen) + z.buf.decode("utf-8", "replace"))
+            return out, len(reqs) - before, order[order_before:]
+        finally:
+            gate.set()
+            quit_and_wait(z)
+            z.close()
+
+    TR = ("[user] 我们决定采用增量构建方案并缓存全部编译产物，缓存目录放在 .ziv-cache 下且已加入忽略清单，"
+          "不要改成别的目录。这里补一些无关的细节让转录超过存档门槛：天气、午饭、终端颜色、测试跑了几遍。\n")
+    try:
+        # ① 单窗内改口：模型按对话顺序列（先旧后新）。
+        # 两条说法只差否定词——查重靠这个判翻转；带不同的标记就成两条并列事实了。
+        out, calls, _ = run("1700000000000", TR, [facts("提交前跑单元测试", "提交前不要跑单元测试")])
+        got = [r for r in rows() if "提交前" in r]
+        if calls != 1 or sorted(os.listdir(pend)) != []:
+            raise Fail(f"① expected one extraction call and an empty archive dir: calls={calls} files={sorted(os.listdir(pend))}")
+        if got != ["提交前不要跑单元测试"]:
+            raise Fail(f"① the newest statement must win within one window; rows={got}")
+        if "已完成并入库" not in out:
+            raise Fail("① ingest was not reported: " + out[-300:])
+
+        # ② 两窗存档：最新一窗完整、旧一窗空。提取请求按"最新在前"来。
+        # 转录超过一窗（24 KB）、不到两窗：恰好两个提取请求，按"最新在前"来。
+        filler = ""
+        i = 0
+        while len(filler.encode("utf-8")) < 27_000:
+            filler += f"[assistant] 第 {i} 步改了模块 m{i} 的实现并补了测试，细节不用记。\n"
+            i += 1
+        out, calls, win_order = run("1700000000001", filler + TR, [facts("S34-W0 决定改用静态链接以缩小二进制体积"), ""])
+        if calls != 2:
+            raise Fail(f"② expected one call per window (got {calls})")
+        if win_order != ["NEW", "OLD"]:
+            raise Fail(f"② windows must be requested newest-first (got {win_order})")
+        got = [r for r in rows() if "S34-W0" in r]
+        if len(got) != 1:
+            raise Fail(f"② the complete window's fact must be stored even though the other window came back empty; rows={rows()}")
+        if "已完成并入库；1 窗没有可用内容" not in out:
+            raise Fail("② the notice must say that one window had no usable content: " + out[-400:])
+        if sorted(os.listdir(pend)) != []:
+            raise Fail(f"② pending_extract not cleared: {sorted(os.listdir(pend))}")
+
+        # ③ 伪造的截断标记：正文里的 0x1f 被换掉，照常入库。
+        out, calls, _ = run("1700000000002", TR, ["\x1f<truncated/>\n" + facts("S34-FORGE 决定用 sqlite 存代码索引")])
+        if [r for r in rows() if "S34-FORGE" in r] != ["S34-FORGE 决定用 sqlite 存代码索引"]:
+            raise Fail(f"③ a forged truncation mark must not fail the extraction; rows={rows()}")
+        if "解析失败" in out or "提取失败" in out:
+            raise Fail("③ a forged truncation mark was treated as a failure: " + out[-300:])
+        return "reply shapes: newest statement wins in one window; empty later window only drops itself (with a notice); forged mark ignored ✓"
+    finally:
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -1550,6 +2609,13 @@ SCENARIOS = [
     ("S25 mode/model args", s25_mode_model_args),
     ("S26 plan_approve rounds", s26_plan_approve_rounds),
     ("S27 plan contract", s27_plan_contract_on_wire),
+    ("S28 memory-fix", s28_memory_fix),
+    ("S29 memory on wire", s29_memory_on_wire),
+    ("S30 memory control", s30_memory_control),
+    ("S31 skill frames", s31_skill_frames),
+    ("S32 truncated reply", s32_truncated_reply),
+    ("S33 notes mid-turn", s33_notes_midturn),
+    ("S34 reply shapes", s34_reply_shapes),
 ]
 
 

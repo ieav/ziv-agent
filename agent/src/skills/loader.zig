@@ -220,11 +220,25 @@ pub const SkillLoader = struct {
         while (i > 0) {
             i -= 1;
             const s = self.skills.items[i];
-            var line_buf: [512]u8 = undefined;
-            const line = std.fmt.bufPrint(&line_buf, "- /{s}: {s}\n", .{
-                s.name,
-                s.description[0..@min(s.description.len, 400)],
-            }) catch continue;
+            var line_buf: [640]u8 = undefined;
+            // when_to_use 进清单（2026-11-27 记忆修复批次 #16）：此前只解析、
+            // 不注入——技能里写的"什么场景该触发"模型从来看不到，选技能只能
+            // 靠一句描述。截断都回退到 UTF-8 边界（原描述的 400 B 切口会切断汉字）。
+            // 修复批 C7：带 when 的行把描述压到 240 B——预算 300 token 没变，
+            // 不压的话长描述技能从"装得下 2 个"变"只装得下 1 个"，超出的
+            // 技能被静默丢出清单。
+            const desc_cap: usize = if (s.when_to_use != null) 240 else 400;
+            const line = if (s.when_to_use) |when|
+                std.fmt.bufPrint(&line_buf, "- /{s}: {s} (when: {s})\n", .{
+                    s.name,
+                    s.description[0..utf8Cut(s.description, desc_cap)],
+                    when[0..utf8Cut(when, 120)],
+                }) catch continue
+            else
+                std.fmt.bufPrint(&line_buf, "- /{s}: {s}\n", .{
+                    s.name,
+                    s.description[0..utf8Cut(s.description, desc_cap)],
+                }) catch continue;
             const cost = tokens.estimateTokens(line);
             if (used + cost > budget_tokens and included > 0) break;
             try w.writeAll(line);
@@ -389,6 +403,51 @@ test "SkillLoader discovers and dedupes by name (project wins)" {
     const rm = try std.fmt.allocPrint(std.testing.allocator, "{s}/user-skill/SKILL.md", .{user_root});
     defer std.testing.allocator.free(rm);
     std.Io.Dir.deleteFileAbsolute(io, rm) catch {};
+}
+
+/// 截到 `max` 字节，不切断 UTF-8 字符。
+fn utf8Cut(text: []const u8, max: usize) usize {
+    if (text.len <= max) return text.len;
+    var cut = max;
+    while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
+    return cut;
+}
+
+test "manifest carries when_to_use and never cuts a rune (2026-11-27)" {
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var loader = SkillLoader.init(std.testing.allocator, io_state.io());
+    defer loader.deinit();
+    const a = std.testing.allocator;
+    try loader.skills.append(a, .{
+        .name = try a.dupe(u8, "release"),
+        .description = try a.dupe(u8, "Cut a release"),
+        .when_to_use = try a.dupe(u8, "when the user asks to ship a version"),
+        .path = try a.dupe(u8, "/x/SKILL.md"),
+        .source = .user,
+    });
+    // 260 个汉字的描述（"描述文字" × 65 = 780 B）：400 B 的旧切口落在第 134 个字中间。
+    const unit = "描述文字";
+    const long_desc = try a.alloc(u8, unit.len * 65);
+    defer a.free(long_desc);
+    for (0..65) |k| @memcpy(long_desc[k * unit.len ..][0..unit.len], unit);
+    try loader.skills.append(a, .{
+        .name = try a.dupe(u8, "plain"),
+        .description = try a.dupe(u8, long_desc),
+        .when_to_use = null,
+        .path = try a.dupe(u8, "/y/SKILL.md"),
+        .source = .user,
+    });
+    const manifest = (try loader.buildManifest(a, 4000)).?;
+    defer a.free(manifest);
+    // 带 when_to_use 的技能：清单行多一段 "(when: …)"。
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "- /release: Cut a release (when: when the user asks to ship a version)\n") != null);
+    // 不带的保持原格式；描述截断回退到字符边界——133 个完整的字（399 B）。
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "(when:") == std.mem.lastIndexOf(u8, manifest, "(when:"));
+    const plain_at = std.mem.indexOf(u8, manifest, "- /plain: ") orelse return error.TestUnexpectedResult;
+    const line_end = std.mem.indexOfPos(u8, manifest, plain_at, "\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, "- /plain: ".len + 399), line_end - plain_at);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(manifest[plain_at..line_end]));
 }
 
 test "frontmatter tools hint parses and body steps count (T7.1)" {
