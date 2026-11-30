@@ -12,8 +12,8 @@
 |---|---|---|
 | `src/` | Zig 源码主体（子模块见下表） | 跟踪 |
 | `deps/` | vendored C 依赖源码：`sqlite3`（存储底座）、`sqlite_vec`（向量检索，语义去重/KNN）、`tree-sitter`（语法解析）、`utf8proc`（Unicode 显示宽表） | 跟踪 |
-| `build.zig` / `build.zig.zon` / `build_full.zig` | 构建脚本 + 依赖清单 | 跟踪 |
-| `zig-out/` | `zig build` 输出：`bin/ziv`（本地开发/pty 测试用的二进制）、`ziv.exe`+`ziv.pdb`（Windows 交叉产物） | **忽略**（例外：`bin/zage`——2026-04-16 首提交遗留的 arm64 二进制，早于 .gitignore 规则，仍被跟踪） |
+| `build.zig` / `build.zig.zon` | 构建脚本 + 依赖清单（`minimum_zig_version` 与 USAGE §1 的 Zig 版本同口径） | 跟踪 |
+| `zig-out/` | `zig build` 输出：`bin/ziv`（本地开发/pty 测试用的二进制）、`ziv.exe`+`ziv.pdb`（Windows 交叉产物） | 忽略（2026-12-01 起无例外：首提交遗留的 `bin/zage` 已取消跟踪） |
 | `.zig-cache/` | Zig 构建缓存，可随时删（代价是全量重建） | 忽略 |
 
 ### 发布
@@ -21,8 +21,8 @@
 | 路径 | 说明 | git |
 |---|---|---|
 | `release.sh` | 出包脚本：5 目标交叉编译 → tar.gz/zip/pkg → SHA256SUMS + install.sh/ps1 | 跟踪 |
-| `dist/` | release.sh 产物（`ziv-v<版本>/`：5 平台二进制 + 校验和 + 安装脚本）。**保持跟踪但改动放着不管**（见 agent/CLAUDE.md 发版纪律） | 跟踪 |
-| `scripts/` | 开发脚本：`pty_suite.py`（34 个场景 pty 端到端测试，TUI 行为改动的验收标准）；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache **未忽略**（会冒 ?? 状态） |
+| `dist/` | release.sh 产物（`ziv-v<版本>/`：5 平台二进制 + 校验和 + 安装脚本）。**不跟踪**（2026-11-22 用户裁定，见 agent/CLAUDE.md；分发走 GitHub Releases） | 忽略 |
+| `scripts/` | 开发脚本：`pty_suite.py`（34 个场景 pty 端到端测试，TUI 行为改动的验收标准）；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
 
 ### 运行时数据
 

@@ -1,8 +1,8 @@
 .{
     .name = .ziv,
-    .version = "0.1.0",
+    .version = "0.9.6",
     .fingerprint = 0xab7e30738d20b4bc,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .dependencies = .{},
     .paths = .{
         "build.zig",

@@ -6,3 +6,4 @@ ziv_stderr.log
 bin/
 __pycache__/
 dist/
+.playwright-mcp/

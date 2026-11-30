@@ -95,7 +95,7 @@ pub fn build(b: *std.Build) void {
     // Run
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    const run_step = b.step("run", "Run the zage agent");
+    const run_step = b.step("run", "Run the ziv agent");
     run_step.dependOn(&run_cmd.step);
 
     // Tests
