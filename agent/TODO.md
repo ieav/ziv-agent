@@ -48,7 +48,7 @@
   2. 数组重复语法 `[_]T{v} ** n` 移除 → `@splat`（file_history / phi_condense ×2 / pi_ring / memoize 共 5 处）。
   build / test 3/3 / REPL 冒烟全过。
 - **同日收尾 (2026-10-26)**: `zig fmt` 0.17 已执行（91 文件重排，并自动升级 `@intFromEnum/@enumFromInt` → `@backingInt/@fromBackingInt` 共 12 处，零残留）；版本字符串修正（main.zig banner → v0.3.0、`/version` 改为动态取 `builtin.zig_version_string`、USAGE.md 环境表 → Zig 0.17.0，删除"版本号不一致"已知问题条目）；ZLS 经 zvm 升级至 0.17.0（zls 0.17.0 发布于 2026-10-19，已适配 zig 0.17）。
-- **剩余遗留**: `std.fmt.allocPrint`（65 处）0.17 弃用、0.18 移除 → 需迁移至 `Allocator.print`，建议 0.18 发布前一次性处理。
+- **剩余遗留**: `std.fmt.allocPrint`（65 处）0.17 弃用、0.18 移除 → 需迁移至 `Allocator.print`，建议 0.18 发布前一次性处理。**（✅ P20 首次清零；2026-12-01 复查发现回流至 135 处，已二次清零，见 P42）**
 
 ### P12: 测试套件从未真正运行（重大发现）+ T1.1 episodic 参数化
 - **状态**: ✅ 已完成 (2026-10-26)
@@ -123,7 +123,7 @@
 - **状态**: ✅ 已完成 (2026-10-26)
 - **DOM 泄漏（每 LLM 响应漏一块）**: agent loop 在把 assistant 响应放进 history 前改为**深拷贝** content blocks（`cloneContentBlocks`：text/thinking 字符串、tool_use 的 id/name 与 **json.Value 整树递归拷贝**、tool_result 字符串），随后立即 `response.free(allocator)` 释放 DOM arena；tool_use 提取循环改从 history 的 owned 拷贝迭代（响应已释放）。泄漏从"每次 LLM 调用"降为"会话级持有"（与 history 生命周期一致，进程退出回收）。新增深拷贝单测（testing.allocator 零泄漏 + 嵌套 JSON 树存活断言）；repl.zig 首次纳入测试聚合。
 - **facade 吞错**: `MemorySystem.store` 对 episodic 失败从"打印 warning 后假装成功"改为"记录并**上抛错误**"——调用方（extractSessionMemories/runReflection）原有的 catch 计数逻辑随之恢复真实（彻底杜绝 P15 式"Saved N 虚高"假阳性）。
-- **allocPrint 迁移（65 处 → 0）**: `std.fmt.allocPrint(alloc, fmt, args)` 全量改 `alloc.print(fmt, args)`（0.17 正道、0.18 前置要求），含 7 处跨行形态手工处理。`std.fmt.allocPrint` 在 src 中已绝迹。
+- **allocPrint 迁移（65 处 → 0）**: `std.fmt.allocPrint(alloc, fmt, args)` 全量改 `alloc.print(fmt, args)`（0.17 正道、0.18 前置要求），含 7 处跨行形态手工处理。`std.fmt.allocPrint` 在 src 中已绝迹。（**2026-12-01 复查：此后回流——fcc1448 时 106 处、memory-fix 批再 +29 至 135 处；已二次清零，见 P42**）
 - **验证**: build/test 全绿（含新增深拷贝测试）、REPL 冒烟正常；深拷贝的运行时路径待下次真实 LLM 对话自然覆盖（本机 Ollama 未运行，单测已覆盖同等逻辑）。
 
 ### P21: 三个空转骨架接线（agent loop 并行 / 知识图谱写入 / 真实决策链）
@@ -502,3 +502,15 @@
   - 解析 / 同步档 / 外围：同步档死线内没请求的窗补标记、如实提示「N 窗没来得及提取」；`/clear` 先分配再释放旧 prompt；写失败提示不再打两行；`isPlaceholder` 认 U+2026；摘要用量行两发合计；`ensureTotalCapacity` 差一；拼接内存不足不再当成功
 - **结果**：单测 564（559 pass / 5 skip / 0 fail；基线 461）；pty 34/34（新增 S28-S34）。schema 未动，旧库直接可用。顺带（A 组报告"范围外但同类"）：hybrid 压缩的摘要回复被 max_tokens 截断时不拿半句话的摘要替换整段历史。
 - **仍然没做（如实记录）**：Linux / Windows 上实跑一遍"退出 → 再启动 → 入库"（B1 的验证只到交叉编译）；真模型行为全部基于 mock（含"模型是否按对话顺序列事实"——不守时单窗内是旧说法胜出）；英文 be 形否定、夹副词的否定、定语式的「未」、「X 不可 Y」对「X Y」仍是词面上分不开；尾部运算符 / 反斜杠算词内带来的漏合并（`src/app/` ≠ `src/app`）；第五轮的裁定带来的漏合并——写法习惯的大小写差异（`MB`/`mb`）、同义否定各留一行、晚入库的旧说法另存一行；`.attempt` 放旧阈值 5 分钟是经验值；摘要截断"先加大上限重试一次"是我按复审员的折中定的。
+
+## P42（2026-12-01）状态检查后的修复批：仓库卫生 + allocPrint 二次清零 + ziv.md 重同步 + 文档对账
+
+**背景**：对 main（`171f3d0`）做了一次全面检查（build / 单测 / pty / toolkit 测试 / git 卫生 / 文档对账）。健康项全绿；必要修的都是仓库与文档层面，**不改任何运行逻辑**。四笔提交：
+
+- **仓库卫生（7a63e07）**：取消跟踪 `.ziv/memory.db{,-shm,-wal}`（空库，各表 0 行）与 `agent/zig-out/bin/zage`（13 MB 首提交遗留二进制）——四个文件早被 .gitignore 声明忽略却仍在索引里（`git ls-files -i -c --exclude-standard` 实锤；ignore 对已跟踪文件无效），磁盘文件不动；删 `agent/build_full.zig`（首提交的静态库路线旧版、全仓无人引用、USAGE 却标它"完整版"）与 `agent/.playwright-mcp/page-2026-10-27…yml`（P30 测试残留的 example.com 快照），补 `.playwright-mcp/` 忽略；`build.zig.zon` 的 `.version` 0.1.0→0.9.6、`minimum_zig_version` 0.16.0→0.17.0（代码依赖 `Allocator.print` / `@backingInt`）；`build.zig` 的 "Run the zage agent" 旧名；repo-layout.md 跟踪状态对账（dist/ 与 `__pycache__/` 按现行 .gitignore 与 11-22 裁定改"忽略"）
+- **allocPrint 二次清零（0ed819d）**：P20 曾清到 0，此后回流到 **135 处 / 38 文件**（fcc1448 时 106，memory-fix 批 +29）。全量迁至 `Allocator.print`（`std/mem/Allocator.zig:506`，同签名同错误集）：125 处脚本改写、10 处跨行形态落在 zig fmt 认可的形态上；`zig fmt --check` 漂移 **37→36、无新增**（session_store.zig 唯一的漂移就是那 8 处跨行 allocPrint，顺带变干净），其余 36 个文件的既有漂移按用户裁定不动
+- **ziv.md 重同步（a61a7f8）**：`agent/ziv.md` 外部区仍是 11-12 生成的"dist/ **保持 git 跟踪**、不要加 .gitignore"，与 11-22 裁定相反——ziv 在本仓库跑时注入的是错的那条。用迁移后的 Debug 二进制跑 `/agents sync`（HOME 重定向到临时目录：不读真实配置、无模型、退出不存档），标记区 == 当前 CLAUDE.md（逐字节）；首行"由 ziv 于 2026-11-12 整合生成"的时间戳在标记区外，按设计保留
+- **文档对账（本提交）**：USAGE 头部 changelog 补 0.9.4–0.9.6 与"v0.9.6 之后（未发版）"一行、修正 0.9.2/0.9.3 的先后顺序；安装示例与 banner 的 0.9.2/0.9.3 → 0.9.6；§2.1 发版流程对齐 release.sh 现状（5 个 target 含 Windows zip + install.ps1、各 target 独立 `--prefix`、dist 不进 git——原文的"4 个 target / zig-out/bin/ziv 被覆盖成交叉产物"均已过时）；§7.0 删 build_full 行；§8 已知边界 MCP 行改为"仅 `@playwright/mcp` 等少数 npx 服务器需 HTTP，其余 0.9.2 起可用"（原与 §5.13"npx stdio 已根治"自相矛盾）；§10 Windows 整块挪到 §9 之后（原排在 §9 前面），目录补 §10；TODO P11 / P20 的 allocPrint 口径补回流注记
+- **顺带清理**：已完全合并（0 ahead、工作区干净）的 `tui-event-loop`、`worktree-memory-fix` 分支与 `.claude/worktrees/memory-fix` worktree（270 MB，主要是 .zig-cache）删除
+- **结果**：单测 564（559 pass / 5 skip / 0 fail，与检查前基线一致）；pty **34/34 ALL GREEN**（迁移后的 Debug 二进制）；toolkit Python 测试 37 + 13 全过（本批未动）；`git ls-files -i -c --exclude-standard` 为空；`std.fmt.allocPrint` 在 src 中 0 处
+- **登记**：zage 的 13 MB 与 .ziv/memory.db 仍在历史对象里（不 filter-repo 不瘦）；36 个文件的既有 fmt 漂移按用户裁定保留；发版/版本号未动——main 领先 v0.9.6 共 21 个提交（含 memory-fix 大批次），待发版流程；P41 的真实验证缺口（Linux / Windows 实跑、真模型行为）沿袭未动

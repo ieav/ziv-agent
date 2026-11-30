@@ -6,12 +6,16 @@
 > **v0.8.0 — 会话恢复（/resume）、提炼压缩梯子（onset 75% + /compact 焦点文本）、错误选择器 + auto_fix、后台任务（run_in_background + /bg + BgTask）、WebFetch、/tasks /last /trace 命令、前缀缓存观测（/stats）、子代理白名单/fork/max_turns、代码索引 FTS5、/config 中文菜单自动保存、TUI 可读性（配色五分类 + Ctrl+O 折叠）**；
 > **v0.9.0 — harness 效率批次：utf8proc 宽度判定、sqlite-vec 记忆语义去重、项目根锚定（子目录共享上级 .ziv）、MCP 启动自动连接、Skill tools 强制门、M6 Hooks（Pre/PostToolUse）、M7 `-p` 非交互一发模式、tree-sitter 编辑后语法校验、退出零 LLM 等待（延迟提取档）**；
 > **v0.9.1 — TUI v2 框架化（IDLE/TURN/MODAL 状态机、常驻输入区、模态退出零残留、统一工具头）、Concise 输出风格（/style）、全能力子代理（write:true、容量上限 10、实时进度行）、请求体 UTF-8 清洗**；
-> **v0.9.3 — 效率与准确度批次（长链路/多文件/大批量）：模型可见性三修（工具输出 16 KiB 帽+截断标记 / FileRead 400 行帽+续读标记 / 子代理同帽）、前缀缓存（代码上下文改请求时尾注入——历史字节跨请求恒定）、压缩校准（实测 usage EMA 归真 + context_window 覆盖 + 梯子每迭代重估）、折叠诚实化与写类豁免、子代理护栏（触顶兜底摘要 + 16 轮 + 应急折叠不碰 fork 借用区）、Web 看门狗（WebFetch/WebSearch 20s 首字节 / 30s 空闲，挂死服务器不再卡回合）**。
 > **v0.9.2 — 并发审查五修复（子代理 LLM 请求 250ms 可取消 / live_dispatch 悬垂根治）、skill 命令族（new/show/remove/reload 热加载 + 失败可见化）、MCP stdio 根治（npx 形态可用，9 工具实测桥接）、项目规则 ziv.md（CLAUDE.md/AGENTS.md 兼容整合 + /agents 命令族 + 热重载）、DirTree 工具（第 16 个内置）、AskUserQuestion 选项化、/resume 两修复（ended_at 误报 + flush 收缩重建）、Ctrl-C 退出窗口 3s→1s**。
+> **v0.9.3 — 效率与准确度批次（长链路/多文件/大批量）：模型可见性三修（工具输出 16 KiB 帽+截断标记 / FileRead 400 行帽+续读标记 / 子代理同帽）、前缀缓存（代码上下文改请求时尾注入——历史字节跨请求恒定）、压缩校准（实测 usage EMA 归真 + context_window 覆盖 + 梯子每迭代重估）、折叠诚实化与写类豁免、子代理护栏（触顶兜底摘要 + 16 轮 + 应急折叠不碰 fork 借用区）、Web 看门狗（WebFetch/WebSearch 20s 首字节 / 30s 空闲，挂死服务器不再卡回合）**。
+> **v0.9.4 — 工具面增量：ScheduleWakeup / plan_approve / `@` 引用 / 通知随行注入 + 生命周期钩子 + 三批审查修复**；
+> **v0.9.5 — /model 参数零校验双事故修复（flag / 空白 / 超长拒绝 + 未知名警示；0.9.4 曾覆盖重打同号，此号起版本与内容一一对应）**；
+> **v0.9.6 — /mode 带参直切（/mode 与 /model 冲突根修）+ pty S25/S26 端到端锁定**。
+> **v0.9.6 之后（main 领先，未发版）— toolkit 工具对接层（现成工具经 MCP stdio 接入，ziv 侧零改动）、plan 模式契约每回合注入、记忆修复批次 memory-fix（写入止血 / 首条消息注入 / 按问题检索 / 遗忘续期 / 事实查重 / 分窗提取 / `/memory` 子命令 / 用户层，五轮复审再修；详见 docs/memory-fix-plan.md）、traces 逐出保留 500、MCP readOnlyHint 信任开关、`std.fmt.allocPrint` 二次清零**。
 
 ---
 
-**目录**：[1 环境要求](#1-环境要求) · [2 构建与运行](#2-构建与运行) · [3 CLI 使用](#3-cli-使用) · [4 架构总览](#4-架构总览) · [5 核心能力](#5-核心能力) · [6 配置说明](#6-配置说明) · [7 项目结构](#7-项目结构) · [8 当前状态](#8-当前状态与待完成项) · [9 使用前须知](#9-使用前须知)
+**目录**：[1 环境要求](#1-环境要求) · [2 构建与运行](#2-构建与运行) · [3 CLI 使用](#3-cli-使用) · [4 架构总览](#4-架构总览) · [5 核心能力](#5-核心能力) · [6 配置说明](#6-配置说明) · [7 项目结构](#7-项目结构) · [8 当前状态](#8-当前状态与待完成项) · [9 使用前须知](#9-使用前须知) · [10 Windows 支持](#10-windows-支持2026-11-12beta)
 
 ## 1. 环境要求
 
@@ -48,7 +52,7 @@ zig build install
 ```bash
 # ① 改版本号 —— 只改一处：版本单一事实源
 #    （启动 banner、/version、--version、MCP clientInfo、release.sh 全部读它）
-vim src/util/version.zig   # pub const version = "0.9.3";
+vim src/util/version.zig   # pub const version = "0.9.6";
 
 # ② 构建 + 安装包打包（唯一入口，产物见下方表格）
 ./release.sh
@@ -58,7 +62,7 @@ vim src/util/version.zig   # pub const version = "0.9.3";
 scp -r dist/ziv-vX.Y.Z user@server:             # 分发后在目标机 ./install.sh
 ```
 
-也可以显式传版本号 `./release.sh 0.9.2`，但**传参不构成 bump**——必须先改 `src/util/version.zig`，传参与源码不符会被拒绝。
+也可以显式传版本号 `./release.sh 0.9.6`，但**传参不构成 bump**——必须先改 `src/util/version.zig`，传参与源码不符会被拒绝。
 
 **版本防呆**：脚本从 `src/util/version.zig` 抽取版本；显式传参必须与源码一致，否则拒绝构建：
 
@@ -68,16 +72,17 @@ scp -r dist/ziv-vX.Y.Z user@server:             # 分发后在目标机 ./instal
 ```
 
 脚本流程：
-1. `rm -rf dist` —— 先清空整个 dist/（旧版本目录会被删除，git 状态里旧产物显示为 deleted）
-2. 依次交叉编译 4 个 target（`zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget=...`）→ 裸二进制
-3. 每个 target 打 `tar.gz`（CLI 工具标准发布形态）
+1. `rm -rf dist` —— 先清空整个 dist/（旧版本目录会被删除；dist/ 不进 git，对 git 状态无影响）
+2. 并行交叉编译 5 个 target（`zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget=...`，各 target 独立 `--prefix`，不覆盖本地开发版的 `zig-out/bin/ziv`）→ 裸二进制
+3. 4 个 posix target 各打 `tar.gz`（CLI 工具标准发布形态）；Windows 打 `.zip`（内含 `install.ps1`，资源管理器原生形态）
 4. `lipo` 合并 arm64+x86_64 → `pkgbuild` 出 macOS 安装包；构建机有 `dpkg-deb` 则再出 2 个 `.deb`
-5. 生成离线安装器 `install.sh` + 覆盖全部产物的 `SHA256SUMS.txt`
+5. 生成离线安装器 `install.sh`（posix）/ `install.ps1`（Windows）+ 覆盖全部产物的 `SHA256SUMS.txt`
 
 | 产物 | 形态 | 说明 |
 |------|------|------|
-| `ziv-<target>` ×4 | 裸二进制 | aarch64/x86_64 × macOS/linux-musl（Linux 版为静态 ELF，无运行时依赖），scp + chmod 直接执行 |
-| `ziv-$V-<target>.tar.gz` ×4 | tar.gz | 解压即用，等同裸二进制 |
+| `ziv-<target>` ×5 | 裸二进制 | aarch64/x86_64 × macOS/linux-musl + x86_64-windows-gnu（`ziv.exe`）（Linux 版为静态 ELF，无运行时依赖），scp + chmod 直接执行 |
+| `ziv-$V-<target>.tar.gz` ×4 | tar.gz | 解压即用，等同裸二进制（Windows 不打 tar.gz） |
+| `ziv-x86_64-windows-gnu.zip` | zip | `ziv.exe` + `install.ps1`（用户级装到 `%LOCALAPPDATA%\Programs\ziv`，见 §10） |
 | `ziv-$V-macos.pkg` | **macOS 安装包** | universal（arm64+x86_64 合一），安装到 `/usr/local/bin/ziv`，收据入 `/var/db/receipts`，可用 `pkgutil` 卸载 |
 | `ziv_$V-1_amd64.deb` / `ziv_$V-1_arm64.deb` | **Linux 安装包** | 静态无依赖；需构建机装有 `dpkg-deb`（`brew install dpkg`），缺失时自动跳过 |
 | `install.sh` | 离线安装器 | 自动识别平台，从本目录选对应二进制装到 `<prefix>/bin`（默认 /usr/local，无写权限自动回退 ~/.local）；`uninstall` 子命令可卸载；tmp+mv 原子替换，旧版运行中也可安全覆盖升级 |
@@ -85,7 +90,7 @@ scp -r dist/ziv-vX.Y.Z user@server:             # 分发后在目标机 ./instal
 
 注意：
 - 脚本每次运行先 `rm -rf dist`，只保留**最新一个版本**的产物目录；要保留历史版本需自行归档（如 `mv dist/ziv-vX.Y.Z ~/releases/`）
-- 脚本跑完后 `zig-out/bin/ziv` 是循环中**最后一个 target**（aarch64-linux-musl）的产物，在 macOS 上直接运行会报格式错误，属正常现象——分发请用 dist/ 内对应平台的文件
+- 各 target 用独立 `--prefix` 安装，`zig-out/bin/ziv` 始终是本地 `zig build` 的开发版，发版不会把它覆盖成交叉产物——分发请用 dist/ 内对应平台的文件
 - 脚本依赖 `rg`（提取版本号）、`shasum`；`lipo`/`pkgbuild` 为 macOS 原生自带；`dpkg-deb` 可选
 - `.pkg` 未签名公证（需 Apple 开发者账号）：首次安装如被 Gatekeeper 拦，右键→打开，或 `xattr -d com.apple.quarantine ziv-*.pkg`
 
@@ -109,21 +114,21 @@ ziv --help          # 或 -h：打印用法退出
 四种安装方式按需选：
 
 ```bash
-cd agent/dist/ziv-v0.9.2
+cd agent/dist/ziv-v0.9.6
 
 # 方式一：离线安装脚本（自动识别平台；默认 /usr/local，无写权限自动回退 ~/.local）
 ./install.sh
 ./install.sh uninstall     # 卸载二进制（配置与 .ziv/ 数据保留，按需手动删）
 
 # 方式二：macOS 安装包（universal，装到 /usr/local/bin/ziv）
-sudo installer -pkg ziv-0.9.2-macos.pkg -target /        # 或双击安装
+sudo installer -pkg ziv-0.9.6-macos.pkg -target /        # 或双击安装
 sudo pkgutil --forget com.ziv.ziv                        # 卸载登记（另需 sudo rm /usr/local/bin/ziv）
 
 # 方式三：Linux .deb（卸载：sudo dpkg -r ziv）
-sudo dpkg -i ziv_0.9.2-1_amd64.deb
+sudo dpkg -i ziv_0.9.6-1_amd64.deb
 
 # 方式四：tar.gz / 裸二进制，解压即用
-tar xzf ziv-0.9.2-aarch64-macos.tar.gz && ./ziv-aarch64-macos
+tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 ```
 
 - 传输后确认执行位（`chmod +x`）；Linux musl 版为静态链接，目标机无需安装任何运行时
@@ -155,7 +160,7 @@ tar xzf ziv-0.9.2-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 
 ```
 ╔══════════════════════════════════════╗
-║  Ziv - v0.9.3 | (Self-learning)      ║
+║  Ziv - v0.9.6 | (Self-learning)      ║
 ║  π 圆融 · e 增长 · φ 浓缩             ║
 ╚══════════════════════════════════════╝
   π   = 3.1415926536
@@ -841,9 +846,8 @@ const provider = ollama.toProvider();
 
 | 文件/目录 | 说明 |
 |---|---|
-| `build.zig` | Zig 构建配置（主） |
-| `build_full.zig` | Zig 构建配置（完整版） |
-| `build.zig.zon` | 包管理依赖声明 |
+| `build.zig` | Zig 构建配置（SQLite / sqlite-vec / utf8proc / tree-sitter 全部编进模块） |
+| `build.zig.zon` | 包声明：版本号与 `src/util/version.zig` 同口径、`minimum_zig_version` 与 §1 环境要求同口径 |
 | `DESIGN.md` | 设计文档（含对账表 v4） |
 | `USAGE.md` | 本文件 |
 | `TODO.md` | 待办事项 |
@@ -890,26 +894,10 @@ const provider = ollama.toProvider();
 
 ### 已知边界
 - `/rewind` 序号/y-N 在管道模式消费后续行——交互模式使用（设计内）
-- MCP：npx 由 ziv 原生拉起的 stdio 形态握手不兼容，用 HTTP 方式接入
+- MCP：`@playwright/mcp` 等少数 npx 服务器在 ziv 原生 spawn 下握手卡住——用 HTTP 接入（终端起服务 `npx -y @playwright/mcp@latest --port <端口>`，再 `/mcp add <名> http://localhost:<端口>/mcp`）；其余 npx 形态 v0.9.2 起已可用（见 §5.13）
 - Workflow 编排（M5）目前为语法 spike（docs/workflow-spike.md），未产品化
 
 ---
-
-## 10. Windows 支持（2026-11-12，beta）
-
-**平台决策**：PowerShell（Bash 工具的 shell）· 仅 Windows Terminal · windows-gnu（mingw 交叉编译，无需 Windows 机构建机）。
-
-| 主题 | 行为 |
-|------|------|
-| 安装 | `ziv-x86_64-windows-gnu.zip` 解压后运行 `install.ps1`（用户级装到 `%LOCALAPPDATA%\Programs\ziv` 并加 PATH，免管理员；`-Uninstall` 卸载）。**默认执行策略会拦脚本**：`powershell -ExecutionPolicy Bypass -File .\install.ps1` |
-| 目录 | 全局配置 `%APPDATA%\ziv\`（settings.json / mcp.json / skills / ziv.md）；项目数据仍在工作目录 `.ziv\` |
-| Shell 工具 | PowerShell（`-NoProfile -NonInteractive`）；进程治理 = Job Object（杀树语义等价 posix kill(-pgid)）；PowerShell 转义（`'`→`''`） |
-| 终端 | UTF-8 代码页自动设置（CP65001）；kitty 键盘协议/粘贴折叠/CSI 与 macOS/Linux 同一套字节流逻辑；Ctrl-C 双击退出（1 秒窗口）同 |
-| 输入法/中文 | 控制台输入输出均 UTF-8 |
-| MCP | stdio 形态暂未支持（M3 批次）；HTTP 形态可用 |
-| 已知边界 | Ctrl-Z 挂起无（Windows 无作业控制）；老 conhost 不保证（VT 处理已尽力启用） |
-
-**移植架构**：`util/wincompat.zig`（平台缝：sleep/poll/kill/管道/锁/pid）+ `util/termio.zig`（终端原语：raw/poll/尺寸/VT init）+ `util/winproc.zig`（Job Object 树杀）。posix 侧逐字平移原行为，双平台共用同一调用方代码。
 
 ## 9. 使用前须知
 
@@ -930,3 +918,19 @@ const provider = ollama.toProvider();
 自定义网关模型（glm/deepseek 等）：配好对应 base_url + key，`/model glm-4.6` 时选后端，或 settings.json 直接设 `default_backend`。
 
 **不配 API Key 也能用**：`/run` 直接执行工具不需要 LLM，文件读写、搜索、Bash、后台任务等工具都能正常工作。
+
+## 10. Windows 支持（2026-11-12，beta）
+
+**平台决策**：PowerShell（Bash 工具的 shell）· 仅 Windows Terminal · windows-gnu（mingw 交叉编译，无需 Windows 机构建机）。
+
+| 主题 | 行为 |
+|------|------|
+| 安装 | `ziv-x86_64-windows-gnu.zip` 解压后运行 `install.ps1`（用户级装到 `%LOCALAPPDATA%\Programs\ziv` 并加 PATH，免管理员；`-Uninstall` 卸载）。**默认执行策略会拦脚本**：`powershell -ExecutionPolicy Bypass -File .\install.ps1` |
+| 目录 | 全局配置 `%APPDATA%\ziv\`（settings.json / mcp.json / skills / ziv.md）；项目数据仍在工作目录 `.ziv\` |
+| Shell 工具 | PowerShell（`-NoProfile -NonInteractive`）；进程治理 = Job Object（杀树语义等价 posix kill(-pgid)）；PowerShell 转义（`'`→`''`） |
+| 终端 | UTF-8 代码页自动设置（CP65001）；kitty 键盘协议/粘贴折叠/CSI 与 macOS/Linux 同一套字节流逻辑；Ctrl-C 双击退出（1 秒窗口）同 |
+| 输入法/中文 | 控制台输入输出均 UTF-8 |
+| MCP | stdio 形态暂未支持（M3 批次）；HTTP 形态可用 |
+| 已知边界 | Ctrl-Z 挂起无（Windows 无作业控制）；老 conhost 不保证（VT 处理已尽力启用） |
+
+**移植架构**：`util/wincompat.zig`（平台缝：sleep/poll/kill/管道/锁/pid）+ `util/termio.zig`（终端原语：raw/poll/尺寸/VT init）+ `util/winproc.zig`（Job Object 树杀）。posix 侧逐字平移原行为，双平台共用同一调用方代码。
