@@ -171,7 +171,7 @@ pub fn saveInputHistory(alloc: std.mem.Allocator, history: *std.ArrayList([]u8))
     fs_ops.ensureDir(zivroot.sub(&ed, ".")) catch return;
     var tmp_buf: [128]u8 = undefined;
     var hp3: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp = std.fmt.bufPrint(&tmp_buf, "{s}.tmp{d}", .{ zivroot.sub(&hp3, "input_history"), wincompat.pid() }) catch return;
+    const tmp = std.mem.print(&tmp_buf, "{s}.tmp{d}", .{ zivroot.sub(&hp3, "input_history"), wincompat.pid() }) catch return;
     fs_ops.writeFile(tmp, buf.items) catch
         return logger.warning("input history save failed", .{});
     std.Io.Dir.rename(std.Io.Dir.cwd(), tmp, std.Io.Dir.cwd(), zivroot.sub(&hp3, "input_history"), io_state.io()) catch {
@@ -222,7 +222,7 @@ test "mergeInputHistory unions concurrent windows and caps the tail" {
     defer big_sess.deinit(alloc);
     var n: usize = 0;
     while (n < 495) : (n += 1) {
-        names[n] = try std.fmt.bufPrint(&name_bufs[n], "fresh{d}", .{n});
+        names[n] = try std.mem.print(&name_bufs[n], "fresh{d}", .{n});
         try big_sess.append(alloc, names[n]);
     }
     const m5 = try mergeInputHistory(alloc, &big_file, big_sess.items);

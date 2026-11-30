@@ -187,9 +187,9 @@ fn renderLine(buf: []u8, e: types.MemoryEntry, content_limit: usize) ?[]const u8
     const name = e.name[0..utf8Boundary(e.name, max_name)];
     const content = e.content[0..utf8Boundary(e.content, content_limit)];
     if (std.mem.startsWith(u8, content, name)) {
-        return std.fmt.bufPrint(buf, "- [{s}] {s}\n", .{ @tagName(e.mem_type), content }) catch null;
+        return std.mem.print(buf, "- [{s}] {s}\n", .{ @tagName(e.mem_type), content }) catch null;
     }
-    return std.fmt.bufPrint(buf, "- [{s}] {s}: {s}\n", .{ @tagName(e.mem_type), name, content }) catch null;
+    return std.mem.print(buf, "- [{s}] {s}: {s}\n", .{ @tagName(e.mem_type), name, content }) catch null;
 }
 
 // ── 按问题检索（2026-11-27 记忆修复批次 #10）──────────────────────────
@@ -382,7 +382,7 @@ test "buildMemoryBlock respects budget and includes keyword" {
 
 test "end-to-end: store via EpisodicStore, reload, inject" {
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_inject_e2e_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_inject_e2e_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = @import("../util/fs_ops.zig").deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);

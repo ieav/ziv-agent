@@ -182,7 +182,7 @@ fn detailUnlock() void {
 pub fn setErrorDetail(comptime fmt: []const u8, args: anytype) void {
     detailLock();
     defer detailUnlock();
-    const s = std.fmt.bufPrint(&detail_buf, fmt, args) catch detail_buf[0..0];
+    const s = std.mem.print(&detail_buf, fmt, args) catch detail_buf[0..0];
     detail_len = s.len;
 }
 

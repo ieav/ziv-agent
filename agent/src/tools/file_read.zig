@@ -409,7 +409,7 @@ test "reading registry: ring wraps at 32, oldest evicted (B5)" {
     var i: usize = 0;
     while (i < 34) : (i += 1) {
         var pb: [64]u8 = undefined;
-        const p = std.fmt.bufPrint(&pb, "/tmp/f{d}.zig", .{i}) catch unreachable;
+        const p = std.mem.print(&pb, "/tmp/f{d}.zig", .{i}) catch unreachable;
         noteFileRead(p, i + 1);
     }
     const t = (readFilesText(std.testing.allocator)) orelse return error.TestUnexpectedResult;

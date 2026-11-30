@@ -796,7 +796,7 @@ test "guard: no static-literal ToolResult outputs (free-safety)" {
         while (it.next(io) catch null) |ent| {
             if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".zig")) continue;
             var pb: [512]u8 = undefined;
-            const p = std.fmt.bufPrint(&pb, "{s}/{s}", .{ dir_name, ent.name }) catch continue;
+            const p = std.mem.print(&pb, "{s}/{s}", .{ dir_name, ent.name }) catch continue;
             const src = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, p, alloc, std.Io.Limit.limited(4 * 1024 * 1024)) catch continue;
             defer alloc.free(src);
             var lines = std.mem.splitScalar(u8, src, '\n');

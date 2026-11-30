@@ -237,7 +237,7 @@ fn openTestDb(alloc: std.mem.Allocator, tag: []const u8) !struct { db: database.
 test "MemorySystem store and retrieve" {
     // Note: requires a temp database
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/zage_mem_test_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/zage_mem_test_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);

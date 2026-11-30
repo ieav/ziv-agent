@@ -147,7 +147,7 @@ pub const DecisionTrace = struct {
         const d: std.Io.Dir = .cwd();
         try d.createDirPath(io, dir_path);
         var path_buf: [160]u8 = undefined;
-        const path = try std.fmt.bufPrint(&path_buf, "{s}/{d}.jsonl", .{ dir_path, self.started_at });
+        const path = try std.mem.print(&path_buf, "{s}/{d}.jsonl", .{ dir_path, self.started_at });
         try d.writeFile(io, .{ .sub_path = path, .data = data });
     }
 };
@@ -184,7 +184,7 @@ pub fn pruneTraces(io: std.Io, dir_path: []const u8, keep: usize, alloc: std.mem
     var deleted: usize = 0;
     var pb: [std.fs.max_path_bytes]u8 = undefined;
     for (names.items[keep..]) |n| {
-        const p = std.fmt.bufPrint(&pb, "{s}/{s}", .{ dir_path, n }) catch continue;
+        const p = std.mem.print(&pb, "{s}/{s}", .{ dir_path, n }) catch continue;
         d.deleteFile(io, p) catch continue;
         deleted += 1;
     }
@@ -205,7 +205,7 @@ test "T1 pruneTraces: keeps newest N by timestamp name, no-op under cap" {
             var it = h.iterate();
             while (it.next(io) catch null) |e| {
                 if (e.kind != .file) continue;
-                const p = std.fmt.bufPrint(&cb, "{s}/{s}", .{ dir, e.name }) catch continue;
+                const p = std.mem.print(&cb, "{s}/{s}", .{ dir, e.name }) catch continue;
                 d.deleteFile(io, p) catch {};
             }
             h.close(io);
@@ -216,10 +216,10 @@ test "T1 pruneTraces: keeps newest N by timestamp name, no-op under cap" {
     // 5 份时间戳名(同位数,字典序=时间序)+ 1 个非 jsonl 干扰文件。
     var nb: [64]u8 = undefined;
     for (1..6) |i| {
-        const n = std.fmt.bufPrint(&nb, "{s}/179000000000{d}.jsonl", .{ dir, i }) catch unreachable;
+        const n = std.mem.print(&nb, "{s}/179000000000{d}.jsonl", .{ dir, i }) catch unreachable;
         d.writeFile(io, .{ .sub_path = n, .data = "{}" }) catch return error.TestSetup;
     }
-    d.writeFile(io, .{ .sub_path = std.fmt.bufPrint(&nb, "{s}/noise.txt", .{dir}) catch unreachable, .data = "x" }) catch return error.TestSetup;
+    d.writeFile(io, .{ .sub_path = std.mem.print(&nb, "{s}/noise.txt", .{dir}) catch unreachable, .data = "x" }) catch return error.TestSetup;
 
     // ≤keep:no-op。
     try std.testing.expectEqual(@as(usize, 0), pruneTraces(io, dir, 10, a));
@@ -280,10 +280,10 @@ test "trace jsonl carries per-step durations" {
     var io_state = std.Io.Threaded.init(a, .{});
     defer io_state.deinit();
     var dir_buf: [64]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dir_buf, "{s}/ziv_trace_test_{d}", .{ @import("../util/time.zig").tmpRoot(), @import("../util/wincompat.zig").pid() }) catch return;
+    const dir = std.mem.print(&dir_buf, "{s}/ziv_trace_test_{d}", .{ @import("../util/time.zig").tmpRoot(), @import("../util/wincompat.zig").pid() }) catch return;
     t.writeJsonlFile(io_state.io(), dir, a) catch return; // fs-less envs: skip
     var fpath_buf: [128]u8 = undefined;
-    const fpath = std.fmt.bufPrint(&fpath_buf, "{s}/{d}.jsonl", .{ dir, t.started_at }) catch return;
+    const fpath = std.mem.print(&fpath_buf, "{s}/{d}.jsonl", .{ dir, t.started_at }) catch return;
     var back_buf: [4096]u8 = undefined;
     const back = std.Io.Dir.cwd().readFile(io_state.io(), fpath, &back_buf) catch return;
     try std.testing.expect(std.mem.indexOf(u8, back, "\"phase\":\"llm_generation\"") != null);

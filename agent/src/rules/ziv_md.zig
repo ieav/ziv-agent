@@ -259,7 +259,7 @@ pub fn fingerprint(io: std.Io) Fingerprint {
     if (@import("../util/system_dirs.zig").configDir(std.heap.smp_allocator) catch null) |gdir| {
         defer std.heap.smp_allocator.free(gdir);
         var gb: [std.fs.max_path_bytes]u8 = undefined;
-        if (std.fmt.bufPrint(&gb, "{s}/ziv.md", .{gdir})) |p| {
+        if (std.mem.print(&gb, "{s}/ziv.md", .{gdir})) |p| {
             var st = statLayer(io, p);
             if (st.ms == 0 and st.len == 0) {
                 if (findInsensitive(std.heap.smp_allocator, io, gdir, "ziv.md")) |real| {
@@ -350,7 +350,7 @@ pub fn syncExternal(alloc: std.mem.Allocator, io: std.Io) SyncOutcome {
 
     // No fence (hand-made or foreign format): back up, regenerate whole.
     var bak_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const backup = std.fmt.bufPrint(&bak_buf, "{s}.bak", .{ziv_path}) catch return .write_failed;
+    const backup = std.mem.print(&bak_buf, "{s}.bak", .{ziv_path}) catch return .write_failed;
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = backup, .data = existing }) catch return .write_failed;
     const agents_txt: ?[]const u8 = if (agents_name) |n| readForeign(a, io, anchor, n) else null;
     const claude_txt: ?[]const u8 = if (claude_name) |n| readForeign(a, io, anchor, n) else null;

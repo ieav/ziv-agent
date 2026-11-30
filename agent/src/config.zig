@@ -743,9 +743,9 @@ pub fn appendAllowRuleAtPath(
 fn ruleStringEquals(rule_text: []const u8, tool_name: []const u8, pattern: ?[]const u8) bool {
     var buf: [512]u8 = undefined;
     const rebuilt = if (pattern) |ptn|
-        std.fmt.bufPrint(&buf, "{s}({s})", .{ tool_name, ptn }) catch return false
+        std.mem.print(&buf, "{s}({s})", .{ tool_name, ptn }) catch return false
     else
-        std.fmt.bufPrint(&buf, "{s}", .{tool_name}) catch return false;
+        std.mem.print(&buf, "{s}", .{tool_name}) catch return false;
     return std.mem.eql(u8, rule_text, rebuilt);
 }
 

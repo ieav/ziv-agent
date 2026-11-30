@@ -105,7 +105,7 @@ pub fn printToolBody(w: *std.Io.Writer, raw: []const u8, lang: ?ts.Lang) void {
         while (it.next()) |ln| {
             if (n >= 3) break;
             var tb: [4096]u8 = undefined;
-            const line = std.fmt.bufPrint(&tb, "  {s}\n", .{std.mem.trimEnd(u8, ln, " \t\r")}) catch "  …(单行超 4KiB)\n";
+            const line = std.mem.print(&tb, "  {s}\n", .{std.mem.trimEnd(u8, ln, " \t\r")}) catch "  …(单行超 4KiB)\n";
             std.Io.Writer.writeAll(w, line) catch {};
             n += 1;
         }

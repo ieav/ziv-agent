@@ -414,11 +414,11 @@ test "upsert/query/staleness against a real index db (roadmap acceptance)" {
 
     // Scratch dir + a real file (freshness stats the disk).
     var dbuf: [128]u8 = undefined;
-    const dir = try std.fmt.bufPrint(&dbuf, "/tmp/ziv_ci_{d}", .{util_time2.nowMillis()});
+    const dir = try std.mem.print(&dbuf, "/tmp/ziv_ci_{d}", .{util_time2.nowMillis()});
     try fs_ops.ensureDir(dir);
 
     var pbuf: [160]u8 = undefined;
-    const file_a = try std.fmt.bufPrint(&pbuf, "{s}/alpha.zig", .{dir});
+    const file_a = try std.mem.print(&pbuf, "{s}/alpha.zig", .{dir});
     try fs_ops.writeFile(file_a, "pub fn hybridSplit() usize {\n    return 46;\n}\n");
 
     var io_state = std.Io.Threaded.init(alloc, .{});
@@ -427,7 +427,7 @@ test "upsert/query/staleness against a real index db (roadmap acceptance)" {
     const io = io_state.io();
 
     var vbuf: [128]u8 = undefined;
-    const db_path = try std.fmt.bufPrint(&vbuf, "{s}/index.db", .{dir});
+    const db_path = try std.mem.print(&vbuf, "{s}/index.db", .{dir});
     var db = try database_mod.Database.init(alloc, db_path);
     defer db.deinit();
     try ensureSchema(&db);
@@ -471,17 +471,17 @@ test "buildContextBlock: question keywords retrieve fresh snippets (P6-③)" {
     const alloc = std.testing.allocator;
     const util_time2 = @import("../util/time.zig");
     var dbuf: [128]u8 = undefined;
-    const dir = try std.fmt.bufPrint(&dbuf, "/tmp/ziv_ci_ctx_{d}", .{util_time2.nowMillis()});
+    const dir = try std.mem.print(&dbuf, "/tmp/ziv_ci_ctx_{d}", .{util_time2.nowMillis()});
     try fs_ops.ensureDir(dir);
     var pbuf: [160]u8 = undefined;
-    const file_a = try std.fmt.bufPrint(&pbuf, "{s}/widget.zig", .{dir});
+    const file_a = try std.mem.print(&pbuf, "{s}/widget.zig", .{dir});
     try fs_ops.writeFile(file_a, "pub const WIDGET_MARKER = 7;\npub fn widgetRender() void {}\nconst unrelated = 1;\n");
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
     defer std.Io.Dir.cwd().deleteTree(io_state.io(), dir) catch {};
     const io = io_state.io();
     var vbuf: [128]u8 = undefined;
-    const db_path = try std.fmt.bufPrint(&vbuf, "{s}/index.db", .{dir});
+    const db_path = try std.mem.print(&vbuf, "{s}/index.db", .{dir});
     var db = try database_mod.Database.init(alloc, db_path);
     defer db.deinit();
     try ensureSchema(&db);

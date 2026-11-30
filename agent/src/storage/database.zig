@@ -351,7 +351,7 @@ pub const CachedStatement = struct {
 
 test "Database init and migration" {
     var tmp_dir_name: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp_dir_name, "/tmp/zage_test_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp_dir_name, "/tmp/zage_test_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try Database.init(std.testing.allocator, path);
@@ -364,7 +364,7 @@ test "Database init and migration" {
 test "runMigrations dedupes graph: remaps edges, keeps relations, enforces unique" {
     const alloc = std.testing.allocator;
     var path_buf: [128]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/ziv_mig_{d}.db", .{ time_mod.tmpRoot(), wincompat.pid() });
+    const path = try std.mem.print(&path_buf, "{s}/ziv_mig_{d}.db", .{ time_mod.tmpRoot(), wincompat.pid() });
     defer _ = @import("../util/fs_ops.zig").deleteFile(path);
 
     var db = try Database.init(alloc, path);

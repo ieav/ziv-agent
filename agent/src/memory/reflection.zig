@@ -316,7 +316,7 @@ test "piSample spans the full window deterministically (replay, not recency)" {
     var buf: [100][16]u8 = undefined;
     var all: [100][]const u8 = undefined;
     for (0..100) |i| {
-        all[i] = try std.fmt.bufPrint(&buf[i], "q{d:0>3}", .{i});
+        all[i] = try std.mem.print(&buf[i], "q{d:0>3}", .{i});
     }
     const s1 = try piSample(alloc, &all, 20);
     defer alloc.free(@constCast(s1));

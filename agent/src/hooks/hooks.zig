@@ -166,7 +166,7 @@ fn appendEscaped(w: *std.Io.Writer, s: []const u8) void {
             else => {
                 if (c < 0x20) {
                     var eb: [8]u8 = undefined;
-                    const e = std.fmt.bufPrint(&eb, "\\u{x:0>4}", .{c}) catch continue;
+                    const e = std.mem.print(&eb, "\\u{x:0>4}", .{c}) catch continue;
                     std.Io.Writer.writeAll(w, e) catch return;
                 } else {
                     std.Io.Writer.writeByte(w, c) catch return;

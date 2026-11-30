@@ -53,7 +53,7 @@ pub fn runConfigMenu(
         var b12: [80]u8 = undefined;
         var cwbuf: [24]u8 = undefined;
         const cw_label: []const u8 = if (switcher.settings.context_window > 0)
-            (std.fmt.bufPrint(&cwbuf, "{d} tokens", .{switcher.settings.context_window}) catch "自定义")
+            (std.mem.print(&cwbuf, "{d} tokens", .{switcher.settings.context_window}) catch "自定义")
         else
             "自动（按模型名估）";
         const items = [_][]const u8{
@@ -216,7 +216,7 @@ pub fn runConfigMenu(
 }
 
 fn try_std_fmt(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
-    return std.fmt.bufPrint(buf, fmt, args) catch fmt;
+    return std.mem.print(buf, fmt, args) catch fmt;
 }
 
 /// Shared custom-model entry: read the name, and when it is unrecognized
@@ -303,15 +303,15 @@ fn fetchGatewayModels(alloc: std.mem.Allocator, io: std.Io, switcher: *ModelSwit
     var auth_buf: [512]u8 = undefined;
     const url: []const u8, const key: ?[]const u8 = switch (backend) {
         .openai => .{
-            std.fmt.bufPrint(&url_buf, "{s}/models", .{switcher.settings.api_keys.openai_base_url orelse "https://api.openai.com/v1"}) catch return error.BadURL,
+            std.mem.print(&url_buf, "{s}/models", .{switcher.settings.api_keys.openai_base_url orelse "https://api.openai.com/v1"}) catch return error.BadURL,
             switcher.settings.api_keys.openai,
         },
         .claude => .{
-            std.fmt.bufPrint(&url_buf, "{s}/v1/models", .{switcher.settings.api_keys.anthropic_base_url orelse "https://api.anthropic.com"}) catch return error.BadURL,
+            std.mem.print(&url_buf, "{s}/v1/models", .{switcher.settings.api_keys.anthropic_base_url orelse "https://api.anthropic.com"}) catch return error.BadURL,
             switcher.settings.api_keys.anthropic,
         },
         .ollama => .{
-            std.fmt.bufPrint(&url_buf, "{s}/api/tags", .{switcher.settings.api_keys.ollama_host}) catch return error.BadURL,
+            std.mem.print(&url_buf, "{s}/api/tags", .{switcher.settings.api_keys.ollama_host}) catch return error.BadURL,
             null,
         },
     };
@@ -320,7 +320,7 @@ fn fetchGatewayModels(alloc: std.mem.Allocator, io: std.Io, switcher: *ModelSwit
     var auth_header: []const u8 = "";
     var auth_val: std.http.Client.Request.Headers.Value = .default;
     if (backend == .openai and key != null) {
-        auth_header = try std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{key.?});
+        auth_header = try std.mem.print(&auth_buf, "Bearer {s}", .{key.?});
         auth_val = .{ .override = auth_header };
     }
     var extra: [1]std.http.Header = undefined;
@@ -649,7 +649,7 @@ fn printModelInfo(w: *std.Io.Writer, switcher: *ModelSwitcher) !void {
         // under a box header were the "table that isn't a table"); padding
         // is display-width aware so non-ASCII stays aligned.
         var cell: [40]u8 = undefined;
-        const name_cell = std.fmt.bufPrint(&cell, "{s} {s}", .{ marker, entry.name }) catch entry.name;
+        const name_cell = std.mem.print(&cell, "{s} {s}", .{ marker, entry.name }) catch entry.name;
         try std.Io.Writer.writeAll(w, "  │ ");
         try format_mod.writePadded(w, name_cell, 19);
         try std.Io.Writer.writeAll(w, " │ ");

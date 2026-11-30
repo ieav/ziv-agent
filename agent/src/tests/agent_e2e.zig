@@ -107,7 +107,7 @@ fn mockServe(server: *MockServer) void {
             // 搬移即悬垂。退役回归测试依赖这个形态。
             .happy_ka => {
                 var rsp: [256]u8 = undefined;
-                const head = std.fmt.bufPrint(&rsp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{happy_body.len}) catch return;
+                const head = std.mem.print(&rsp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{happy_body.len}) catch return;
                 writeAll(stream, io, head);
                 writeAll(stream, io, happy_body);
                 // 不 close：连接保活，客户端还池
@@ -210,7 +210,7 @@ fn writeResponse(stream: std.Io.net.Stream, io: std.Io, mode: MockMode, served: 
         else => happy_body,
     };
     var rsp: [256]u8 = undefined;
-    const head = std.fmt.bufPrint(&rsp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch return;
+    const head = std.mem.print(&rsp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch return;
     writeAll(stream, io, head);
     writeAll(stream, io, body);
 }
@@ -423,9 +423,9 @@ test "hybrid compact E2E: mock gateway summarizes, layout is three-tier" {
             // Round 0 carries a decision line: it sits in the summarized
             // segment, so only the key-facts distillation can carry it across.
             const ut = if (round == 0)
-                std.fmt.bufPrint(&ub, "{s}", .{DECISION_LINE}) catch unreachable
+                std.mem.print(&ub, "{s}", .{DECISION_LINE}) catch unreachable
             else
-                std.fmt.bufPrint(&ub, "user question round {d}", .{round}) catch unreachable;
+                std.mem.print(&ub, "user question round {d}", .{round}) catch unreachable;
             const ubb = try alloc.alloc(llm.ContentBlock, 1);
             ubb[0] = .{ .text = try alloc.dupe(u8, ut) };
             try history.append(alloc, .{ .role = .user, .content = ubb, .timestamp = 0 });
@@ -522,7 +522,7 @@ fn runReflectionWithMockGate(
     const time_mod2 = @import("../util/time.zig");
 
     var pbuf: [128]u8 = undefined;
-    const db_path = try std.fmt.bufPrint(&pbuf, "/tmp/ziv_gate_{d}.db", .{time_mod2.nowMillis()});
+    const db_path = try std.mem.print(&pbuf, "/tmp/ziv_gate_{d}.db", .{time_mod2.nowMillis()});
     defer _ = fs_ops.deleteFile(db_path);
     var db = try database_mod.Database.init(alloc, db_path);
     defer db.deinit();
@@ -598,7 +598,7 @@ test "bounded exit extraction: stalled gateway falls back within deadline" {
     const time_mod2 = @import("../util/time.zig");
 
     var pbuf: [128]u8 = undefined;
-    const db_path = try std.fmt.bufPrint(&pbuf, "/tmp/ziv_bex_{d}.db", .{time_mod2.nowMillis()});
+    const db_path = try std.mem.print(&pbuf, "/tmp/ziv_bex_{d}.db", .{time_mod2.nowMillis()});
     defer _ = fs_ops.deleteFile(db_path);
     var db = try database_mod.Database.init(alloc, db_path);
     defer db.deinit();
@@ -699,7 +699,7 @@ test "summary breaker E2E: 3 failed summaries trip, success after cooldown reset
         var round: usize = 0;
         while (round < 10) : (round += 1) {
             var ub: [64]u8 = undefined;
-            const ut = try std.fmt.bufPrint(&ub, "user question round {d}", .{round});
+            const ut = try std.mem.print(&ub, "user question round {d}", .{round});
             const ubb = try alloc.alloc(llm.ContentBlock, 1);
             ubb[0] = .{ .text = try alloc.dupe(u8, ut) };
             try history.append(alloc, .{ .role = .user, .content = ubb, .timestamp = 0 });
@@ -785,7 +785,7 @@ test "bounded exit extraction: a worker that finishes after the deadline is reap
     const time_mod2 = @import("../util/time.zig");
 
     var pbuf: [128]u8 = undefined;
-    const db_path = try std.fmt.bufPrint(&pbuf, "/tmp/ziv_reap_{d}.db", .{time_mod2.nowMillis()});
+    const db_path = try std.mem.print(&pbuf, "/tmp/ziv_reap_{d}.db", .{time_mod2.nowMillis()});
     defer _ = fs_ops.deleteFile(db_path);
     var db = try database_mod.Database.init(alloc, db_path);
     defer db.deinit();
@@ -869,7 +869,7 @@ fn summaryHistory(alloc: std.mem.Allocator, history: *std.ArrayList(llm_e2e.Mess
     var round: usize = 0;
     while (round < 10) : (round += 1) {
         var ub: [64]u8 = undefined;
-        const ut = try std.fmt.bufPrint(&ub, "user question round {d}", .{round});
+        const ut = try std.mem.print(&ub, "user question round {d}", .{round});
         const ubb = try alloc.alloc(llm_e2e.ContentBlock, 1);
         ubb[0] = .{ .text = try alloc.dupe(u8, ut) };
         try history.append(alloc, .{ .role = .user, .content = ubb, .timestamp = 0 });

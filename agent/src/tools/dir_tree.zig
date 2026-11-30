@@ -141,13 +141,13 @@ test "dir tree: prune/depth/cap and stable order" {
 
     const ts: u32 = @truncate(@as(u64, @bitCast(@import("../util/time.zig").nowMillis())));
     var base_buf: [128]u8 = undefined;
-    const base = try std.fmt.bufPrint(&base_buf, "/tmp/ziv_dtree_{d}", .{ts});
+    const base = try std.mem.print(&base_buf, "/tmp/ziv_dtree_{d}", .{ts});
     // Layout: src/(llm/mod.zig, zz_last.zig), docs/a.md, README.md;
     // node_modules/x.js must vanish; d4.txt sits beyond maxDepth=2.
     const dirs = [_][]const u8{ "/src/llm", "/docs", "/node_modules/pkg", "/src/deep4" };
     for (dirs) |rel| {
         var pb: [192]u8 = undefined;
-        const p = try std.fmt.bufPrint(&pb, "{s}{s}", .{ base, rel });
+        const p = try std.mem.print(&pb, "{s}{s}", .{ base, rel });
         std.Io.Dir.cwd().createDirPath(io, p) catch unreachable;
     }
     const files = [_][]const u8{
@@ -156,7 +156,7 @@ test "dir tree: prune/depth/cap and stable order" {
     };
     for (files) |rel| {
         var pb: [192]u8 = undefined;
-        const p = try std.fmt.bufPrint(&pb, "{s}{s}", .{ base, rel });
+        const p = try std.mem.print(&pb, "{s}{s}", .{ base, rel });
         std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = "x" }) catch unreachable;
     }
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
@@ -165,7 +165,7 @@ test "dir tree: prune/depth/cap and stable order" {
     var arena2 = std.heap.ArenaAllocator.init(alloc);
     defer arena2.deinit();
     var json_buf: [192]u8 = undefined;
-    const json = try std.fmt.bufPrint(&json_buf, "{{\"path\":\"{s}\",\"maxDepth\":2}}", .{base});
+    const json = try std.mem.print(&json_buf, "{{\"path\":\"{s}\",\"maxDepth\":2}}", .{base});
     const input = try std.json.parseFromSliceLeaky(std.json.Value, arena2.allocator(), json, .{});
     const res = try execute(alloc, input, io);
     defer alloc.free(res.output);

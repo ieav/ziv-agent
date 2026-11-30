@@ -65,7 +65,7 @@ pub const TOOL_SLIM_HEAD: usize = 512;
 /// 标记只说"截断了"，模型唯一的选择是重跑。**缓冲区至少 128 字节**（中文
 /// + 10 位数字约 75 B；旧标记 64 B 就够，调用方的缓冲区要跟着放大）。
 pub fn toolSlimMarker(buf: []u8, original_bytes: usize) []const u8 {
-    return std.fmt.bufPrint(buf, "\n[截断，完整输出 {d} 字节 — ToolRecall 可取回全文]\n", .{original_bytes}) catch "";
+    return std.mem.print(buf, "\n[截断，完整输出 {d} 字节 — ToolRecall 可取回全文]\n", .{original_bytes}) catch "";
 }
 
 /// Round-anchored three-tier split for the hybrid strategy.

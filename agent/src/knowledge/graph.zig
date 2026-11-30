@@ -278,7 +278,7 @@ pub const KnowledgeGraph = struct {
 
 test "KnowledgeGraph addNode and addEdge" {
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/zage_kg_test_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/zage_kg_test_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);
@@ -305,7 +305,7 @@ test "KnowledgeGraph addNode and addEdge" {
 test "scanHealth finds orphan nodes and reports clean graphs" {
     const alloc = std.testing.allocator;
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/zage_scan_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/zage_scan_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
     var db = try database.Database.init(alloc, path);
     defer db.deinit();

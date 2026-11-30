@@ -303,7 +303,7 @@ pub fn main(init: std.process.Init) !void {
                     if (rest.len == 0) {
                         shown = "~";
                     } else if (rest[0] == '/') {
-                        if (std.fmt.bufPrint(&disp_buf, "~{s}", .{rest})) |s| {
+                        if (std.mem.print(&disp_buf, "~{s}", .{rest})) |s| {
                             shown = s;
                         } else |_| {}
                     }

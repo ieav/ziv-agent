@@ -143,7 +143,7 @@ fn shortDirLabel(out: []u8, cwd: []const u8) []const u8 {
         break :blk wi;
     };
     const parent = parent_part[psep + 1 ..];
-    return std.fmt.bufPrint(out, "{s}/{s}", .{ parent, cur }) catch cur;
+    return std.mem.print(out, "{s}/{s}", .{ parent, cur }) catch cur;
 }
 
 /// ziv.md hot reload: refresh both layers and swap/append/remove the
@@ -1059,7 +1059,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         const ctx_ceiling = effectiveContextCeiling(&switcher);
         const ctx_pct = @as(u32, @intFromFloat(@as(f64, @floatFromInt(turn_history.applyCalibration(est_ctx, token_calib))) / @as(f64, @floatFromInt(ctx_ceiling)) * 100.0));
         var prompt_buf: [160]u8 = undefined;
-        const prompt = std.fmt.bufPrint(&prompt_buf, "{s} ({s}) [{d}%] > ", .{ mode_str, switcher.modelName(), ctx_pct }) catch "> ";
+        const prompt = std.mem.print(&prompt_buf, "{s} ({s}) [{d}%] > ", .{ mode_str, switcher.modelName(), ctx_pct }) catch "> ";
         // The turn-scoped live region's input row renders with this SAME
         // prefix — one input area identity across turn and prompt.
         lineinput.regionPromptSet(prompt);
@@ -1511,7 +1511,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         est_eff = turn_history.applyCalibration(est_ctx, token_calib);
                         if (live_trace) |*t| {
                             var tb: [96]u8 = undefined;
-                            const desc = std.fmt.bufPrint(&tb, "deep ~{d}% -> ~{d}%", .{ before_pct, est_eff * 100 / ceiling }) catch "deep compact";
+                            const desc = std.mem.print(&tb, "deep ~{d}% -> ~{d}%", .{ before_pct, est_eff * 100 / ceiling }) catch "deep compact";
                             traceAddStep(t, .context_assembly, 0.85, "context pressure", desc, "llm extraction", 0, allocator) catch {};
                         }
                     } else if (deep_ok and level == .emergency) {
@@ -1525,7 +1525,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         est_eff = turn_history.applyCalibration(est_ctx, token_calib);
                         if (live_trace) |*t| {
                             var tb: [96]u8 = undefined;
-                            const desc = std.fmt.bufPrint(&tb, "emergency keep=2 ~{d}% -> ~{d}%", .{ before_pct, est_eff * 100 / ceiling }) catch "emergency compact";
+                            const desc = std.mem.print(&tb, "emergency keep=2 ~{d}% -> ~{d}%", .{ before_pct, est_eff * 100 / ceiling }) catch "emergency compact";
                             traceAddStep(t, .context_assembly, 0.9, "context pressure", desc, "llm extraction (narrow)", 0, allocator) catch {};
                         }
                     }
@@ -1571,7 +1571,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         if (cmp_ev.compacted) {
                             if (live_trace) |*t| {
                                 var tb: [96]u8 = undefined;
-                                const desc = std.fmt.bufPrint(&tb, "phi+slim ~{d} -> ~{d} tok", .{ cmp_ev.before_tokens, cmp_ev.tokens }) catch "phi+slim";
+                                const desc = std.mem.print(&tb, "phi+slim ~{d} -> ~{d} tok", .{ cmp_ev.before_tokens, cmp_ev.tokens }) catch "phi+slim";
                                 traceAddStep(t, .context_assembly, 0.8, "context pressure", desc, "auto-compaction", 0, allocator) catch {};
                             }
                         }
@@ -1609,7 +1609,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // Call LLM with full history
             if (live_trace) |*t| {
                 var ctx_buf: [96]u8 = undefined;
-                const out_desc = std.fmt.bufPrint(&ctx_buf, "history={d} ctx~{d}t", .{ history.items.len, est_ctx }) catch "history";
+                const out_desc = std.mem.print(&ctx_buf, "history={d} ctx~{d}t", .{ history.items.len, est_ctx }) catch "history";
                 traceAddStep(t, .context_assembly, if (est_ctx < MAX_CONTEXT_TOKENS) 0.9 else 0.5, "messages + memory block", out_desc, "compaction-checked assembly", 0, allocator) catch {};
             }
             // Pre-call log demoted to debug: the user-facing summary line after
@@ -1755,14 +1755,14 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // log line above" — the reason belongs IN the interface).
                 if (llm.provider.lastErrorDetail().len > 0) {
                     var db: [520]u8 = undefined;
-                    const dline = std.fmt.bufPrint(&db, "  \x1b[2m[网关返回: {s}]\x1b[0m\n", .{llm.provider.lastErrorDetail()}) catch "";
+                    const dline = std.mem.print(&db, "  \x1b[2m[网关返回: {s}]\x1b[0m\n", .{llm.provider.lastErrorDetail()}) catch "";
                     try std.Io.Writer.writeAll(ow, dline);
                 }
                 // Point at the persistent trail — the TUI mutes stderr, so
                 // without this hint a session's diagnostics are invisible.
                 if (logger.logFilePath().len > 0) {
                     var lb: [300]u8 = undefined;
-                    const lline = std.fmt.bufPrint(&lb, "  \x1b[2m[详细日志: {s}，上一会话在同目录 ziv.log.prev]\x1b[0m\n", .{logger.logFilePath()}) catch "";
+                    const lline = std.mem.print(&lb, "  \x1b[2m[详细日志: {s}，上一会话在同目录 ziv.log.prev]\x1b[0m\n", .{logger.logFilePath()}) catch "";
                     try std.Io.Writer.writeAll(ow, lline);
                 }
                 try std.Io.Writer.writeAll(ow, "\n");
@@ -2056,7 +2056,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 if (total_calls > 0) {
                     const conf: f64 = if (total_calls == 0) 0.9 else @as(f64, @floatFromInt(prepared.items.len)) / @as(f64, @floatFromInt(total_calls));
                     var sel_buf: [96]u8 = undefined;
-                    const out_desc = std.fmt.bufPrint(&sel_buf, "approved={d} rejected={d}", .{ prepared.items.len, total_calls - prepared.items.len }) catch "selection";
+                    const out_desc = std.mem.print(&sel_buf, "approved={d} rejected={d}", .{ prepared.items.len, total_calls - prepared.items.len }) catch "selection";
                     traceAddStep(t, .tool_selection, conf, "tool_use blocks", out_desc, "permission gate", 0, allocator) catch {};
                 }
             }
@@ -2120,13 +2120,13 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         const ts = task_store.global();
                         var task_seg: [40]u8 = undefined;
                         const tseg: []const u8 = if (ts.count() > 0)
-                            std.fmt.bufPrint(&task_seg, " · 任务 {d}/{d}", .{ ts.completedCount(), ts.count() }) catch ""
+                            std.mem.print(&task_seg, " · 任务 {d}/{d}", .{ ts.completedCount(), ts.count() }) catch ""
                         else
                             "";
                         return if (n_calls == 1)
-                            std.fmt.bufPrint(buf, "⚙ 工具 {s}{s} · LLM {d}轮 · 回合 {d:.1}s", .{ first_tool, tseg, llm_rounds, tsum }) catch "⚙ 执行工具"
+                            std.mem.print(buf, "⚙ 工具 {s}{s} · LLM {d}轮 · 回合 {d:.1}s", .{ first_tool, tseg, llm_rounds, tsum }) catch "⚙ 执行工具"
                         else
-                            std.fmt.bufPrint(buf, "⚙ 执行 {d} 个工具（{s}…）{s} · LLM {d}轮 · 回合 {d:.1}s", .{ n_calls, first_tool, tseg, llm_rounds, tsum }) catch "⚙ 执行工具";
+                            std.mem.print(buf, "⚙ 执行 {d} 个工具（{s}…）{s} · LLM {d}轮 · 回合 {d:.1}s", .{ n_calls, first_tool, tseg, llm_rounds, tsum }) catch "⚙ 执行工具";
                     }
                 };
                 var tool_job = ToolJob{};
@@ -2268,7 +2268,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     if (live_trace) |*t| {
                         const conf = 1.0 - @as(f64, @floatFromInt(batch_errors)) / @as(f64, @floatFromInt(prepared.items.len));
                         var step_buf: [96]u8 = undefined;
-                        const out_desc = std.fmt.bufPrint(&step_buf, "tools={d} errors={d}", .{ prepared.items.len, batch_errors }) catch "batch";
+                        const out_desc = std.mem.print(&step_buf, "tools={d} errors={d}", .{ prepared.items.len, batch_errors }) catch "batch";
                         traceAddStep(t, .tool_execution, conf, "approved batch", out_desc, "permission gate + thread pool", @intCast(util_time.nowMillis() - batch_t0), allocator) catch {};
                     }
                 }
@@ -2358,7 +2358,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 var sb: [160]u8 = undefined;
                 // Non-empty fallback: regionStatus("") would erase the
                 // region rows instead of freezing a summary.
-                const summary = std.fmt.bufPrint(&sb, "✓ 完成 · in {d} → out {d} · LLM {d}次 {d:.1}s · 工具 {d}个 {d:.1}s · 总 {d:.1}s", .{ turn_in, turn_out, turn_llm_calls, @as(f64, @floatFromInt(turn_llm_ms)) / 1000.0, turn_tool_calls, @as(f64, @floatFromInt(turn_tool_ms)) / 1000.0, turn_s }) catch "✓ 完成";
+                const summary = std.mem.print(&sb, "✓ 完成 · in {d} → out {d} · LLM {d}次 {d:.1}s · 工具 {d}个 {d:.1}s · 总 {d:.1}s", .{ turn_in, turn_out, turn_llm_calls, @as(f64, @floatFromInt(turn_llm_ms)) / 1000.0, turn_tool_calls, @as(f64, @floatFromInt(turn_tool_ms)) / 1000.0, turn_s }) catch "✓ 完成";
                 lineinput.regionStatus(w, summary);
                 lineinput.regionFreeze(w);
                 // Same numbers into the persistent log — the frozen row
@@ -2377,7 +2377,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     var tseg_b: [48]u8 = undefined;
                     const undone = ts.count() -| ts.completedCount();
                     const tseg: []const u8 = if (undone > 0)
-                        std.fmt.bufPrint(&tseg_b, " · 未完任务 {d}（/tasks 查看）", .{undone}) catch ""
+                        std.mem.print(&tseg_b, " · 未完任务 {d}（/tasks 查看）", .{undone}) catch ""
                     else
                         "";
                     std.Io.Writer.print(ow, "  \x1b[2m⏱ 中断 · LLM {d}次 {d:.1}s · 工具 {d}个 {d:.1}s · 已进行 {d:.1}s{s} · 逐步耗时见 .ziv/traces/（/trace 直读）\x1b[0m\n", .{ turn_llm_calls, @as(f64, @floatFromInt(turn_llm_ms)) / 1000.0, turn_tool_calls, @as(f64, @floatFromInt(turn_tool_ms)) / 1000.0, abort_s, tseg }) catch {};
@@ -2424,7 +2424,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     // /trace reads this path back — record it on success only.
                     var path_b: [160]u8 = undefined;
                     var tr2: [std.fs.max_path_bytes]u8 = undefined;
-                    if (std.fmt.bufPrint(&path_b, "{s}/{d}.jsonl", .{ zivroot.sub(&tr2, "traces"), t.started_at })) |p| {
+                    if (std.mem.print(&path_b, "{s}/{d}.jsonl", .{ zivroot.sub(&tr2, "traces"), t.started_at })) |p| {
                         turn_clock.setTracePath(p);
                     } else |_| {}
                     // T1:写后清增量(刚写的最新一份在保留窗内永不会被删)。
@@ -2573,7 +2573,7 @@ pub fn traceStepSummary(line: []const u8, buf: []u8) ?[]const u8 {
     const m0 = std.mem.indexOf(u8, line, ms_key) orelse return null;
     const m1 = m0 + ms_key.len;
     const m2 = std.mem.indexOfScalarPos(u8, line, m1, ',') orelse line.len;
-    return std.fmt.bufPrint(buf, "{s:<18} {s}ms", .{ line[p1..p2], line[m1..m2] }) catch null;
+    return std.mem.print(buf, "{s:<18} {s}ms", .{ line[p1..p2], line[m1..m2] }) catch null;
 }
 
 /// Header row of a trace file: "「query」 · N 步 · 总 X.Ys".
@@ -2599,7 +2599,7 @@ pub fn traceHeaderSummary(header: []const u8, buf: []u8) ![]const u8 {
     const s0 = std.mem.indexOf(u8, header, sk) orelse return error.BadHeader;
     const s1 = s0 + sk.len;
     const s2 = std.mem.indexOfScalarPos(u8, header, s1, ',') orelse header.len;
-    return std.fmt.bufPrint(buf, "「{s}」 · {s} 步 · 总 {d}.{d}s", .{ query, header[s1..s2], @divTrunc(total_ms, 1000), @divTrunc(@mod(total_ms, 1000), 100) });
+    return std.mem.print(buf, "「{s}」 · {s} 步 · 总 {d}.{d}s", .{ query, header[s1..s2], @divTrunc(total_ms, 1000), @divTrunc(@mod(total_ms, 1000), 100) });
 }
 
 test "trace line summary: step rows parsed, header skipped" {

@@ -48,7 +48,7 @@ test "quoteString SQL injection attempt" {
 
 test "EpisodicStore store and touch" {
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_episodic_test_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_episodic_test_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);
@@ -81,7 +81,7 @@ test "EpisodicStore store and touch" {
 
 test "EpisodicStore store with special characters" {
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_episodic_special_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_episodic_special_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);
@@ -116,7 +116,7 @@ test "EpisodicStore store with special characters" {
 
 test "KnowledgeGraph addNode returns valid row ID" {
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_kg_rowid_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_kg_rowid_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);
@@ -134,7 +134,7 @@ test "KnowledgeGraph addNode returns valid row ID" {
 
 test "KnowledgeGraph addNode with SQL-special characters" {
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_kg_sql_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_kg_sql_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);
@@ -156,7 +156,7 @@ test "KnowledgeGraph addNode with SQL-special characters" {
 
 test "KnowledgeGraph pruneWeakEdges" {
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_kg_prune_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_kg_prune_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);
@@ -503,7 +503,7 @@ test "SSEParser retry field" {
 
 test "Database full migration round-trip" {
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_full_migration_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_full_migration_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);

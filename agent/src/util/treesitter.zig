@@ -124,7 +124,7 @@ fn errFromNode(node: c.TSNode, missing: bool) SyntaxError {
     const t = if (typ != null) std.mem.sliceTo(typ.?, 0) else "?";
     const t_cut = if (t.len > fb.len) t[0..fb.len] else t;
     @memcpy(fb[0..t_cut.len], t_cut);
-    e.detail_len = (std.fmt.bufPrint(&e.detail, "{s}{s}", .{ prefix, t_cut }) catch return e).len;
+    e.detail_len = (std.mem.print(&e.detail, "{s}{s}", .{ prefix, t_cut }) catch return e).len;
     return e;
 }
 
@@ -195,7 +195,7 @@ test "firstError: valid sources pass, broken ones report 1-based position" {
 test "formatWarning includes path line col" {
     const alloc = std.testing.allocator;
     var e: SyntaxError = .{ .line = 3, .col = 7, .detail = undefined, .detail_len = 0 };
-    e.detail_len = (std.fmt.bufPrint(&e.detail, "ERROR", .{}) catch return error.Test).len;
+    e.detail_len = (std.mem.print(&e.detail, "ERROR", .{}) catch return error.Test).len;
     const w = formatWarning(alloc, "src/a.py", &e) orelse return error.Test;
     defer alloc.free(w);
     try std.testing.expect(std.mem.indexOf(u8, w, "a.py:3:7") != null);
@@ -223,7 +223,7 @@ test "false-positive scan over this repo's real code" {
             if (ent.kind != .file) continue;
             const lang = langForPath(ent.name) orelse continue;
             var pb: [512]u8 = undefined;
-            const p = std.fmt.bufPrint(&pb, "{s}/{s}", .{ dir_name, ent.name }) catch continue;
+            const p = std.mem.print(&pb, "{s}/{s}", .{ dir_name, ent.name }) catch continue;
             const src = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, p, alloc, std.Io.Limit.limited(4 * 1024 * 1024)) catch continue;
             defer alloc.free(src);
             total += 1;

@@ -628,7 +628,7 @@ pub fn foldOldToolResults(messages: []llm.Message, alloc: std.mem.Allocator) Fol
                     var mbuf: [160]u8 = undefined;
                     // 2026-11-27：全文一直在操作日志里，ToolRecall 能取回——
                     // 折叠不再等于"只能重跑"。
-                    const marker = std.fmt.bufPrint(&mbuf, "\n[已折叠：原 {d} B，保留前 {d} B — 用 ToolRecall 取回全文，或重新调用相应工具]", .{ b.tool_result.content.len, head }) catch "\n[已折叠]";
+                    const marker = std.mem.print(&mbuf, "\n[已折叠：原 {d} B，保留前 {d} B — 用 ToolRecall 取回全文，或重新调用相应工具]", .{ b.tool_result.content.len, head }) catch "\n[已折叠]";
                     if (alloc.alloc(u8, head + marker.len)) |owned| {
                         @memcpy(owned[0..head], b.tool_result.content[0..head]);
                         @memcpy(owned[head..], marker);
@@ -1505,7 +1505,7 @@ test "key facts survive repeated phi compaction (T4.2)" {
     // Filler turns so phi actually drops the head.
     for (0..40) |i| {
         var tb: [64]u8 = undefined;
-        const t = try std.fmt.bufPrint(&tb, "regular exchange number {d} nothing worth keeping", .{i});
+        const t = try std.mem.print(&tb, "regular exchange number {d} nothing worth keeping", .{i});
         try appendTurn(alloc, &history, t);
     }
     // NOTE: the facts block lives in history[0]'s blocks — its text is
@@ -1517,7 +1517,7 @@ test "key facts survive repeated phi compaction (T4.2)" {
         // replenish filler so each round actually compacts again
         for (0..20) |i| {
             var tb: [64]u8 = undefined;
-            const t = try std.fmt.bufPrint(&tb, "later padding {d} for the round", .{i});
+            const t = try std.mem.print(&tb, "later padding {d} for the round", .{i});
             try appendTurn(alloc, &history, t);
         }
         applyFactsUpdate(&history, &facts, alloc, compactHistoryImpl(&history, alloc, facts));
@@ -1660,13 +1660,13 @@ test "hybrid layout: 20 rounds keep last 5 verbatim, slim tool results, <40% tok
     var round: usize = 0;
     while (round < 20) : (round += 1) {
         var ub: [64]u8 = undefined;
-        const ut = try std.fmt.bufPrint(&ub, "user question round {d} about topic {d}", .{ round, round * 7 });
+        const ut = try std.mem.print(&ub, "user question round {d} about topic {d}", .{ round, round * 7 });
         const ubb = try alloc.alloc(llm.ContentBlock, 1);
         ubb[0] = .{ .text = try alloc.dupe(u8, ut) };
         try history.append(alloc, .{ .role = .user, .content = ubb, .timestamp = 0 });
 
         var ab: [64]u8 = undefined;
-        const at = try std.fmt.bufPrint(&ab, "assistant answer round {d}", .{round});
+        const at = try std.mem.print(&ab, "assistant answer round {d}", .{round});
         const abb = try alloc.alloc(llm.ContentBlock, 1);
         abb[0] = .{ .text = try alloc.dupe(u8, at) };
         try history.append(alloc, .{ .role = .assistant, .content = abb, .timestamp = 0 });

@@ -184,7 +184,7 @@ test "committed input echoes in full: magenta, multi-line, capped pastes" {
     for (0..20) |i| {
         if (i > 0) try big.append(std.testing.allocator, '\n');
         var lb: [10]u8 = undefined;
-        const ls = try std.fmt.bufPrint(&lb, "line{d}", .{i + 1});
+        const ls = try std.mem.print(&lb, "line{d}", .{i + 1});
         try big.appendSlice(std.testing.allocator, ls);
     }
     try renderCommitted(&aw5.writer, "> ", big.items);
@@ -371,7 +371,7 @@ const PasteSlot = struct {
 };
 
 fn pillText(stat: PasteStat, buf: []u8) []const u8 {
-    return std.fmt.bufPrint(buf, "[📄 粘贴 · {d} 行 · {d}B]", .{ stat.lines, stat.bytes }) catch "[📄 粘贴]";
+    return std.mem.print(buf, "[📄 粘贴 · {d} 行 · {d}B]", .{ stat.lines, stat.bytes }) catch "[📄 粘贴]";
 }
 
 const PasteStat = struct { lines: usize, bytes: usize };
@@ -554,14 +554,14 @@ fn dumpPastePill(slot: u8, w: ?*std.Io.Writer) void {
     const ed = live_ed orelse return;
     const p = ed.pastes[slot] orelse return;
     var hb: [96]u8 = undefined;
-    const head = std.fmt.bufPrint(&hb, "\x1b[2m—— 展开折叠粘贴 #{d}（{d} 行，提交时仍作为一条消息）——\x1b[0m", .{ slot + 1, p.lines }) catch "";
+    const head = std.mem.print(&hb, "\x1b[2m—— 展开折叠粘贴 #{d}（{d} 行，提交时仍作为一条消息）——\x1b[0m", .{ slot + 1, p.lines }) catch "";
     if (head.len > 0) regionPrintLine(ww, head);
     var rest = p.data;
     var shown: usize = 0;
     while (rest.len > 0 and shown < 50) : (shown += 1) {
         const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
         var lb: [4096]u8 = undefined;
-        const line = std.fmt.bufPrint(&lb, "{s}", .{rest[0..nl]}) catch break;
+        const line = std.mem.print(&lb, "{s}", .{rest[0..nl]}) catch break;
         regionPrintLine(ww, line);
         rest = if (nl < rest.len) rest[nl + 1 ..] else "";
     }
@@ -1778,7 +1778,7 @@ fn regionEndLocked(w: *std.Io.Writer) void {
     var row = region_h;
     var b: [32]u8 = undefined;
     while (row > split) : (row -= 1) {
-        const seq = std.fmt.bufPrint(&b, "\x1b[{d};1H\x1b[2K", .{row}) catch break;
+        const seq = std.mem.print(&b, "\x1b[{d};1H\x1b[2K", .{row}) catch break;
         std.Io.Writer.writeAll(w, seq) catch {};
     }
     std.Io.Writer.writeAll(w, "\x1b[r\x1b8") catch {}; // reset bounds, back to flow
@@ -1799,7 +1799,7 @@ pub fn regionFreeze(w: *std.Io.Writer) void {
     defer ttyUnlock();
     if (pending_shown and pending_status_len > 0) {
         var buf: [128]u8 = undefined;
-        const summary = std.fmt.bufPrint(&buf, "\x1b[2m{s}\x1b[0m\n", .{pending_status_buf[0..pending_status_len]}) catch "";
+        const summary = std.mem.print(&buf, "\x1b[2m{s}\x1b[0m\n", .{pending_status_buf[0..pending_status_len]}) catch "";
         regionPrintLineLocked(w, summary);
     }
     regionEndLocked(w);
@@ -2395,9 +2395,9 @@ pub fn regionEchoCommitted(w: *std.Io.Writer, line: []const u8) void {
     if (whole_hidden > 0 or sliced) {
         var mb: [96]u8 = undefined;
         const marker = if (whole_hidden == 0)
-            std.fmt.bufPrint(&mb, "\x1b[2m… 本行已截断 {d} 字节（/last 或 ↑ 召回全文）\x1b[0m", .{line.len -| (shown_bytes + eaten_nl)}) catch ""
+            std.mem.print(&mb, "\x1b[2m… 本行已截断 {d} 字节（/last 或 ↑ 召回全文）\x1b[0m", .{line.len -| (shown_bytes + eaten_nl)}) catch ""
         else
-            std.fmt.bufPrint(&mb, "\x1b[2m… 另有 {d} 行（/last 或 ↑ 召回全文）\x1b[0m", .{whole_hidden + @intFromBool(sliced)}) catch "";
+            std.mem.print(&mb, "\x1b[2m… 另有 {d} 行（/last 或 ↑ 召回全文）\x1b[0m", .{whole_hidden + @intFromBool(sliced)}) catch "";
         regionPrintLine(w, marker);
     }
 }
@@ -2611,7 +2611,7 @@ fn liveQueueSubmit(ed: *Editor, w: ?*std.Io.Writer) bool {
         ttyLock();
         regionPrintLineLocked(ww, f.buffered());
         var sb: [96]u8 = undefined;
-        const st = std.fmt.bufPrint(&sb, "↳ 已排队 {d} 条 · 本轮生效或回合后自动发送", .{queuedCount()}) catch "";
+        const st = std.mem.print(&sb, "↳ 已排队 {d} 条 · 本轮生效或回合后自动发送", .{queuedCount()}) catch "";
         pendingStatusSet(st);
         if (pending_shown) {
             if (termHeight() != region_h) {
@@ -2964,7 +2964,7 @@ const Editor = struct {
     fn csi1(self: *Editor, comptime fmt: []const u8, n: usize) !void {
         if (n == 0) return;
         var b: [16]u8 = undefined;
-        const seq = std.fmt.bufPrint(&b, fmt, .{n}) catch return;
+        const seq = std.mem.print(&b, fmt, .{n}) catch return;
         try self.w.writeAll(seq);
     }
 
@@ -4389,7 +4389,7 @@ test "render windows huge multi-line buffers around the cursor" {
     for (0..30) |i| {
         if (i > 0) try ed.insertBytes("\n");
         var lb: [8]u8 = undefined;
-        const ls = try std.fmt.bufPrint(&lb, "l{d:0>2}", .{i + 1});
+        const ls = try std.mem.print(&lb, "l{d:0>2}", .{i + 1});
         try ed.insertBytes(ls);
     }
     // Walk the cursor to line 20's end: skip 19 newlines from the start.

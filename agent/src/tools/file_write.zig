@@ -54,9 +54,9 @@ test "FileWrite creates deep parent directories automatically" {
     // Fresh depth-3 path that does not exist anywhere.
     const util_time = @import("../util/time.zig");
     var rm_buf: [128]u8 = undefined;
-    const root = try std.fmt.bufPrint(&rm_buf, "/tmp/ziv_fw_test_{d}", .{@as(u32, @truncate(@as(u64, @bitCast(util_time.nowMillis()))))});
+    const root = try std.mem.print(&rm_buf, "/tmp/ziv_fw_test_{d}", .{@as(u32, @truncate(@as(u64, @bitCast(util_time.nowMillis()))))});
     var path_buf: [160]u8 = undefined;
-    const deep = try std.fmt.bufPrint(&path_buf, "{s}/a/b/c/new.zig", .{root});
+    const deep = try std.mem.print(&path_buf, "{s}/a/b/c/new.zig", .{root});
     var obj: std.json.ObjectMap = .empty;
     defer obj.deinit(alloc);
     try obj.put(alloc, "path", .{ .string = deep });

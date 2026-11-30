@@ -92,7 +92,7 @@ pub fn forgetMemory(db: *database.Database, id: [16]u8) void {
 test "vec_dedup: paraphrase detected, distinct not, degrade safe" {
     const alloc = std.testing.allocator;
     var pbuf: [128]u8 = undefined;
-    const db_path = try std.fmt.bufPrint(&pbuf, "/tmp/ziv_vec_test_{d}.db", .{@import("../util/time.zig").nowMillis()});
+    const db_path = try std.mem.print(&pbuf, "/tmp/ziv_vec_test_{d}.db", .{@import("../util/time.zig").nowMillis()});
     // 测试库留在 /tmp（无 Io 实例做清理——残留无害）。
     var db = try database.Database.init(alloc, db_path);
     defer db.deinit();

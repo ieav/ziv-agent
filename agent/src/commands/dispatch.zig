@@ -458,7 +458,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     return .handled;
                 }
                 var pb: [std.fs.max_path_bytes]u8 = undefined;
-                const rel = std.fmt.bufPrint(&pb, "skills/{s}/SKILL.md", .{name}) catch {
+                const rel = std.mem.print(&pb, "skills/{s}/SKILL.md", .{name}) catch {
                     try std.Io.Writer.writeAll(ctx.w, "  路径过长\n\n");
                     try std.Io.File.Writer.flush(ctx.file_writer);
                     return .handled;
@@ -466,7 +466,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 var zb: [std.fs.max_path_bytes]u8 = undefined;
                 const abs = zivroot.sub(&zb, rel);
                 var db: [std.fs.max_path_bytes]u8 = undefined;
-                const rel_dir = std.fmt.bufPrint(&db, "skills/{s}", .{name}) catch "";
+                const rel_dir = std.mem.print(&db, "skills/{s}", .{name}) catch "";
                 if (rel_dir.len > 0) {
                     var db2: [std.fs.max_path_bytes]u8 = undefined;
                     const dir_abs = zivroot.sub(&db2, rel_dir);
@@ -1158,7 +1158,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 var zr2: [std.fs.max_path_bytes]u8 = undefined;
                 std.Io.Dir.cwd().createDirPath(ctx.io, zivroot.sub(&zr2, ".")) catch {};
                 var tp: [4096]u8 = undefined;
-                const template = std.fmt.bufPrint(&tp, "# 计划：{s}\n\n- [ ] （补充步骤；勾选为 [x] 后，system 注入的摘要自动更新）\n", .{plan_arg}) catch "";
+                const template = std.mem.print(&tp, "# 计划：{s}\n\n- [ ] （补充步骤；勾选为 [x] 后，system 注入的摘要自动更新）\n", .{plan_arg}) catch "";
                 if (template.len > 0) {
                     var zr3: [std.fs.max_path_bytes]u8 = undefined;
                 std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = zivroot.sub(&zr3, "plan.md"), .data = template }) catch {
@@ -1407,7 +1407,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             {
                 const steps = skills_mod.loader.countSteps(body);
                 var pb: [96]u8 = undefined;
-                const prev = std.fmt.bufPrint(&pb, "  ▶ skill {s} · {d} 步{s}{s}\n", .{
+                const prev = std.mem.print(&pb, "  ▶ skill {s} · {d} 步{s}{s}\n", .{
                     skill.name,
                     steps,
                     if (skill.tools.len > 0) " · 工具: " else "",

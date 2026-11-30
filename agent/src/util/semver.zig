@@ -51,9 +51,9 @@ pub const Version = struct {
     /// Format as "major.minor.patch".
     pub fn format(self: Version, buf: *[32]u8) []const u8 {
         if (self.pre) |pre| {
-            return std.fmt.bufPrint(buf, "{d}.{d}.{d}-{s}", .{ self.major, self.minor, self.patch, pre }) catch "0.0.0";
+            return std.mem.print(buf, "{d}.{d}.{d}-{s}", .{ self.major, self.minor, self.patch, pre }) catch "0.0.0";
         }
-        return std.fmt.bufPrint(buf, "{d}.{d}.{d}", .{ self.major, self.minor, self.patch }) catch "0.0.0";
+        return std.mem.print(buf, "{d}.{d}.{d}", .{ self.major, self.minor, self.patch }) catch "0.0.0";
     }
 };
 

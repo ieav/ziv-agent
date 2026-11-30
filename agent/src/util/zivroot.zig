@@ -41,7 +41,7 @@ pub fn init(io: std.Io) void {
 
 fn hasZiv(io: std.Io, dir: []const u8) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const p = std.fmt.bufPrint(&buf, "{s}/.ziv", .{dir}) catch return false;
+    const p = std.mem.print(&buf, "{s}/.ziv", .{dir}) catch return false;
     const st = std.Io.Dir.cwd().statFile(io, p, .{}) catch return false;
     return st.kind == .directory;
 }
@@ -54,8 +54,8 @@ pub fn rootDir() []const u8 {
 /// 锚点下的子路径：sub(&buf, "memory.db") → "<root>/.ziv/memory.db"。
 pub fn sub(buf: []u8, rel: []const u8) []const u8 {
     // 未 init（单测/库形态）：按迁移前语义回落 cwd 相对路径。
-    if (root_len == 0) return std.fmt.bufPrint(buf, ".ziv/{s}", .{rel}) catch rel;
-    return std.fmt.bufPrint(buf, "{s}/.ziv/{s}", .{ rootDir(), rel }) catch rel;
+    if (root_len == 0) return std.mem.print(buf, ".ziv/{s}", .{rel}) catch rel;
+    return std.mem.print(buf, "{s}/.ziv/{s}", .{ rootDir(), rel }) catch rel;
 }
 
 test "zivroot: nearest .ziv wins, cwd fallback, sub override" {
@@ -72,7 +72,7 @@ test "zivroot: nearest .ziv wins, cwd fallback, sub override" {
     const saved_len0 = std.process.currentPath(io, &saved_buf) catch return error.TestUnexpectedResult;
     const saved0 = try a.dupe(u8, saved_buf[0..saved_len0]);
     const base = blk: {
-        const p = try std.fmt.bufPrint(&tmp_abs_buf, "/tmp/ziv_zivroot_{d}", .{@import("time.zig").nowMillis()});
+        const p = try std.mem.print(&tmp_abs_buf, "/tmp/ziv_zivroot_{d}", .{@import("time.zig").nowMillis()});
         std.Io.Dir.cwd().createDirPath(io, p) catch return error.TestUnexpectedResult;
         // macOS /tmp 是符号链接——chdir 后 currentPath 拿物理路径，与
         // init() 的解析同口径（否则断言比较 /tmp vs /private/tmp 必炸）。
@@ -87,7 +87,7 @@ test "zivroot: nearest .ziv wins, cwd fallback, sub override" {
         // 测试目录清理：sh -c 递归删（测试代码从简）。
         var argv_buf: [4][]const u8 = .{ "/bin/sh", "-c", undefined, "" };
         var cmd_buf: [std.fs.max_path_bytes + 32]u8 = undefined;
-        argv_buf[2] = std.fmt.bufPrint(&cmd_buf, "rm -rf {s}", .{base}) catch "";
+        argv_buf[2] = std.mem.print(&cmd_buf, "rm -rf {s}", .{base}) catch "";
         if (argv_buf[2].len > 0) {
             _ = std.process.spawn(io, .{ .argv = &argv_buf }) catch {};
         }

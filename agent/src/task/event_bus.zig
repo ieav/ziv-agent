@@ -136,15 +136,15 @@ pub const EventBus = struct {
     /// π-sampled reflection context).
     pub fn describe(ev: Event, buf: []u8) []const u8 {
         return switch (ev.data) {
-            .task_completed => |d| std.fmt.bufPrint(buf, "subagent fan-out completed ({d} jobs)", .{d.jobs}) catch "task_completed",
-            .task_failed => |d| std.fmt.bufPrint(buf, "subagent fan-out partial ({d} ok / {d} failed)", .{ d.ok, d.failed }) catch "task_failed",
-            .memory_updated => |d| std.fmt.bufPrint(buf, "memories stored ({d})", .{d.stored}) catch "memory_updated",
+            .task_completed => |d| std.mem.print(buf, "subagent fan-out completed ({d} jobs)", .{d.jobs}) catch "task_completed",
+            .task_failed => |d| std.mem.print(buf, "subagent fan-out partial ({d} ok / {d} failed)", .{ d.ok, d.failed }) catch "task_failed",
+            .memory_updated => |d| std.mem.print(buf, "memories stored ({d})", .{d.stored}) catch "memory_updated",
             .knowledge_updated => "knowledge graph updated",
-            .reflection_produced => |d| std.fmt.bufPrint(buf, "reflection ({s}, quality {d:.2})", .{ if (d.background) "background llm" else "heuristic", d.quality }) catch "reflection",
-            .error_detected => |d| std.fmt.bufPrint(buf, "tool errors ({d})", .{d.errors}) catch "error_detected",
-            .resource_warning => |d| std.fmt.bufPrint(buf, "runtime warnings ({d})", .{d.failed_checks}) catch "resource_warning",
+            .reflection_produced => |d| std.mem.print(buf, "reflection ({s}, quality {d:.2})", .{ if (d.background) "background llm" else "heuristic", d.quality }) catch "reflection",
+            .error_detected => |d| std.mem.print(buf, "tool errors ({d})", .{d.errors}) catch "error_detected",
+            .resource_warning => |d| std.mem.print(buf, "runtime warnings ({d})", .{d.failed_checks}) catch "resource_warning",
             .user_query_start => "user query started",
-            .user_query_end => |d| std.fmt.bufPrint(buf, "user query ended ({d} tools, {d} errors)", .{ d.tools, d.errors }) catch "user_query_end",
+            .user_query_end => |d| std.mem.print(buf, "user query ended ({d} tools, {d} errors)", .{ d.tools, d.errors }) catch "user_query_end",
             .user_intervention_needed => "user intervention needed",
             .user_concern_raised => "user concern raised",
             .diagnosis_completed => "diagnosis completed",

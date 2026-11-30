@@ -229,13 +229,13 @@ pub const SkillLoader = struct {
             // 技能被静默丢出清单。
             const desc_cap: usize = if (s.when_to_use != null) 240 else 400;
             const line = if (s.when_to_use) |when|
-                std.fmt.bufPrint(&line_buf, "- /{s}: {s} (when: {s})\n", .{
+                std.mem.print(&line_buf, "- /{s}: {s} (when: {s})\n", .{
                     s.name,
                     s.description[0..utf8Cut(s.description, desc_cap)],
                     when[0..utf8Cut(when, 120)],
                 }) catch continue
             else
-                std.fmt.bufPrint(&line_buf, "- /{s}: {s}\n", .{
+                std.mem.print(&line_buf, "- /{s}: {s}\n", .{
                     s.name,
                     s.description[0..utf8Cut(s.description, desc_cap)],
                 }) catch continue;

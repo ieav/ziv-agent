@@ -53,8 +53,8 @@ pub fn setLogFile(io: std.Io, dir_path: []const u8) void {
     // longer `prev_path` content (works only by shared-prefix luck).
     var path_buf: [256]u8 = undefined;
     var prev_buf: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}/ziv.log", .{dir_path}) catch return;
-    const prev_path = std.fmt.bufPrint(&prev_buf, "{s}/ziv.log.prev", .{dir_path}) catch return;
+    const path = std.mem.print(&path_buf, "{s}/ziv.log", .{dir_path}) catch return;
+    const prev_path = std.mem.print(&prev_buf, "{s}/ziv.log.prev", .{dir_path}) catch return;
 
     // Rotate: last session's log becomes .prev (delete stale .prev first).
     d.deleteFile(io, prev_path) catch {};
@@ -63,7 +63,7 @@ pub fn setLogFile(io: std.Io, dir_path: []const u8) void {
     const file = d.createFile(io, path, .{}) catch return;
     log_file = file;
     log_writer_state = std.Io.File.Writer.init(file, io, &log_buf);
-    const stored = std.fmt.bufPrint(&log_file_path, "{s}", .{path}) catch return;
+    const stored = std.mem.print(&log_file_path, "{s}", .{path}) catch return;
     log_file_path_len = stored.len;
 }
 
@@ -128,7 +128,7 @@ pub fn log(comptime level: Level, comptime format: []const u8, args: anytype) vo
             if (file_mutex.tryLock()) {
                 defer file_mutex.unlock();
                 var fbuf: [2048]u8 = undefined;
-                const line = std.fmt.bufPrint(&fbuf, "{s} {d} " ++ format ++ "\n", .{ prefix, ts } ++ args) catch "| <log line too long>\n";
+                const line = std.mem.print(&fbuf, "{s} {d} " ++ format ++ "\n", .{ prefix, ts } ++ args) catch "| <log line too long>\n";
                 lw.interface.writeAll(line) catch {};
                 std.Io.File.Writer.flush(lw) catch {};
             }
@@ -169,9 +169,9 @@ test "file sink records info lines at the default notice level" {
     const io = io_state.io();
 
     var dir_buf: [256]u8 = undefined;
-    const dir = std.fmt.bufPrint(&dir_buf, "{s}/ziv_log_test_{d}", .{ @import("../util/time.zig").tmpRoot(), @import("../util/wincompat.zig").pid() }) catch return;
+    const dir = std.mem.print(&dir_buf, "{s}/ziv_log_test_{d}", .{ @import("../util/time.zig").tmpRoot(), @import("../util/wincompat.zig").pid() }) catch return;
     var path_buf: [256]u8 = undefined;
-    const log_path = std.fmt.bufPrint(&path_buf, "{s}/ziv.log", .{dir}) catch return;
+    const log_path = std.mem.print(&path_buf, "{s}/ziv.log", .{dir}) catch return;
 
     setLogFile(io, dir);
     // Keep the sink from leaking into other tests (fd leak of one open

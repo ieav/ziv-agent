@@ -297,7 +297,7 @@ pub const EpisodicStore = struct {
 
 test "EpisodicStore parameterized round-trip with injection payload" {
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_episodic_param_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_episodic_param_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
 
     var db = try database.Database.init(std.testing.allocator, path);
@@ -342,7 +342,7 @@ test "EpisodicStore parameterized round-trip with injection payload" {
 test "stale query covers the whole store, skips user rows; deleteByIds chunks (2026-11-27)" {
     const alloc = std.testing.allocator;
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_episodic_stale_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_episodic_stale_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
     var db = try database.Database.init(alloc, path);
     defer db.deinit();
@@ -407,7 +407,7 @@ test "stale query covers the whole store, skips user rows; deleteByIds chunks (2
 test "pin survives re-store; in-place update keeps id/access; stale skips pinned; delete/count (2026-11-27 #18/#20)" {
     const alloc = std.testing.allocator;
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "/tmp/ziv_episodic_pin_{d}.db", .{time_mod.nowMillis()}) catch return;
+    const path = std.mem.print(&tmp, "/tmp/ziv_episodic_pin_{d}.db", .{time_mod.nowMillis()}) catch return;
     defer _ = fs_ops.deleteFile(path);
     var db = try database.Database.init(alloc, path);
     defer db.deinit();

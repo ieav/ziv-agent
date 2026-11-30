@@ -260,7 +260,7 @@ fn render(w: *std.Io.Writer, title: []const u8, items: []const []const u8, idx: 
     // (hint rows come and go with the selection — a fixed items.len+2
     // miscounts and smears), clear, redraw.
     var buf: [32]u8 = undefined;
-    const up = std.fmt.bufPrint(&buf, "\x1b[{d}A\x1b[J", .{last_frame_rows}) catch "";
+    const up = std.mem.print(&buf, "\x1b[{d}A\x1b[J", .{last_frame_rows}) catch "";
     try w.writeAll(up);
     try paintFrame(w, title, items, idx);
     last_frame_rows = frameRows(items, idx);

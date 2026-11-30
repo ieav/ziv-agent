@@ -50,7 +50,7 @@ pub fn isAvailable(command: []const u8) bool {
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
         var buf: [std.fs.MAX_PATH_BYTES]u8 = undefined;
-        const full_path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, command }) catch continue;
+        const full_path = std.mem.print(&buf, "{s}/{s}", .{ dir, command }) catch continue;
         std.fs.cwd().access(full_path, .{}) catch continue;
         return true;
     }

@@ -523,7 +523,7 @@ test "foldStaleResults keeps a head of each folded output and stays idempotent (
         const payload = try a.alloc(u8, 2048);
         @memset(payload, 'o');
         var pb: [32]u8 = undefined;
-        const tag = try std.fmt.bufPrint(&pb, "payload-{d}: ", .{i});
+        const tag = try std.mem.print(&pb, "payload-{d}: ", .{i});
         @memcpy(payload[0..tag.len], tag);
         const rb = try a.alloc(llm.ContentBlock, 1);
         rb[0] = .{ .tool_result = .{ .tool_use_id = "t", .content = payload } };
@@ -534,7 +534,7 @@ test "foldStaleResults keeps a head of each folded output and stays idempotent (
     for (history.items[0..2], 0..) |m, k| {
         const c = m.content[0].tool_result.content;
         var tb: [32]u8 = undefined;
-        const tag = try std.fmt.bufPrint(&tb, "payload-{d}: ", .{k});
+        const tag = try std.mem.print(&tb, "payload-{d}: ", .{k});
         try std.testing.expect(std.mem.startsWith(u8, c, tag));
         try std.testing.expect(std.mem.indexOf(u8, c, "[已折叠：原 2048 B，保留前 256 B") != null);
         try std.testing.expect(c.len < 2048);

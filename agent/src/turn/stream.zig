@@ -134,7 +134,7 @@ pub fn printToolCallPreview(w: *std.Io.Writer, alloc: std.mem.Allocator, name: [
     if (toolArgPick(input)) |pick| {
         if (pick.len <= 96 and std.mem.indexOfScalar(u8, pick, '\n') == null) {
             var tb: [192]u8 = undefined;
-            const line_opt: ?[]const u8 = std.fmt.bufPrint(&tb, "  \x1b[36m⏺ {s}\x1b[0m\x1b[2m({s})\x1b[0m\n", .{ name, pick }) catch null;
+            const line_opt: ?[]const u8 = std.mem.print(&tb, "  \x1b[36m⏺ {s}\x1b[0m\x1b[2m({s})\x1b[0m\n", .{ name, pick }) catch null;
             if (line_opt) |line| {
                 lineinput.regionPrintLine(w, line);
                 return;
@@ -142,22 +142,22 @@ pub fn printToolCallPreview(w: *std.Io.Writer, alloc: std.mem.Allocator, name: [
             // Buffer overflow (huge name?) → header+body path below.
         }
         var hb: [96]u8 = undefined;
-        const head = std.fmt.bufPrint(&hb, "  \x1b[36m⏺ {s}\x1b[0m\n", .{name}) catch "";
+        const head = std.mem.print(&hb, "  \x1b[36m⏺ {s}\x1b[0m\n", .{name}) catch "";
         lineinput.regionPrintLine(w, head);
         var rest = pick;
         var shown: usize = 0;
         while (rest.len > 0 and shown < 50) : (shown += 1) {
             const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
             var tb: [4096]u8 = undefined;
-            const line = std.fmt.bufPrint(&tb, "  {s}\n", .{std.mem.trimEnd(u8, rest[0..nl], " \t\r")}) catch
-                std.fmt.bufPrint(&tb, "  …(单行超 4KiB)\n", .{}) catch "";
+            const line = std.mem.print(&tb, "  {s}\n", .{std.mem.trimEnd(u8, rest[0..nl], " \t\r")}) catch
+                std.mem.print(&tb, "  …(单行超 4KiB)\n", .{}) catch "";
             lineinput.regionPrintLine(w, line);
             rest = if (nl < rest.len) rest[nl + 1 ..] else "";
         }
         const total = std.mem.count(u8, pick, "\n") + @intFromBool(pick.len > 0 and pick[pick.len - 1] != '\n');
         if (shown < total) {
             var mb: [96]u8 = undefined;
-            const marker: ?[]const u8 = std.fmt.bufPrint(&mb, "  \x1b[2m…参数过长已截断（{d}/{d} 行）\x1b[0m\n", .{ shown, total }) catch null;
+            const marker: ?[]const u8 = std.mem.print(&mb, "  \x1b[2m…参数过长已截断（{d}/{d} 行）\x1b[0m\n", .{ shown, total }) catch null;
             if (marker) |line| {
                 lineinput.regionPrintLine(w, line);
             }
@@ -165,7 +165,7 @@ pub fn printToolCallPreview(w: *std.Io.Writer, alloc: std.mem.Allocator, name: [
         return;
     }
     var tb: [256]u8 = undefined;
-    const line = std.fmt.bufPrint(&tb, "  ⏺ \x1b[1m{s}\x1b[0m{s}\n", .{ name, toolArgSummary(alloc, name, input) }) catch "";
+    const line = std.mem.print(&tb, "  ⏺ \x1b[1m{s}\x1b[0m{s}\n", .{ name, toolArgSummary(alloc, name, input) }) catch "";
     lineinput.regionPrintLine(w, line);
 }
 
@@ -297,12 +297,12 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
             const ts = task_store.global();
             var task_seg: [40]u8 = undefined;
             const tseg: []const u8 = if (ts.count() > 0)
-                std.fmt.bufPrint(&task_seg, " · 任务 {d}/{d}", .{ ts.completedCount(), ts.count() }) catch ""
+                std.mem.print(&task_seg, " · 任务 {d}/{d}", .{ ts.completedCount(), ts.count() }) catch ""
             else
                 "";
             var sb: [128]u8 = undefined;
             const st = if (queued > 0)
-                std.fmt.bufPrint(&sb, "⏳ 第{d}轮 {d}.{d}s · 累计 {d}.{d}s{s} · Esc 中断 · Enter 排队 · 已排队 {d} 条", .{
+                std.mem.print(&sb, "⏳ 第{d}轮 {d}.{d}s · 累计 {d}.{d}s{s} · Esc 中断 · Enter 排队 · 已排队 {d} 条", .{
                     turn_clock.roundsDone() + 1,
                     @divTrunc(round_ms, 1000),
                     @mod(@divTrunc(round_ms, 100), 10),
@@ -312,7 +312,7 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
                     queued,
                 }) catch "⏳ 等待响应 · Esc 中断 · Enter 排队"
             else
-                std.fmt.bufPrint(&sb, "⏳ 第{d}轮 {d}.{d}s · 累计 {d}.{d}s{s} · Esc 中断 · Enter 排队", .{
+                std.mem.print(&sb, "⏳ 第{d}轮 {d}.{d}s · 累计 {d}.{d}s{s} · Esc 中断 · Enter 排队", .{
                     turn_clock.roundsDone() + 1,
                     @divTrunc(round_ms, 1000),
                     @mod(@divTrunc(round_ms, 100), 10),

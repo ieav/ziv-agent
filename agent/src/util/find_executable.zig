@@ -56,7 +56,7 @@ pub fn commandExists(name: []const u8) bool {
         if (dir.len == 0) continue;
         for (exe_suffixes) |sfx| {
             var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const full_path = std.fmt.bufPrint(&buf, "{s}/{s}{s}", .{ dir, name, sfx }) catch continue;
+            const full_path = std.mem.print(&buf, "{s}/{s}{s}", .{ dir, name, sfx }) catch continue;
             cwd.access(io, full_path, .{}) catch continue;
             return true;
         }

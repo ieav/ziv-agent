@@ -1068,7 +1068,7 @@ fn applyLlmExtraction(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.Knowl
     counts.unattempted_windows = out.unattempted_windows;
     if (counts.stored > 0) {
         var note_buf: [48]u8 = undefined;
-        const note = if (counts.merged > 0) std.fmt.bufPrint(&note_buf, "; {d} updated in place", .{counts.merged}) catch "" else "";
+        const note = if (counts.merged > 0) std.mem.print(&note_buf, "; {d} updated in place", .{counts.merged}) catch "" else "";
         var skip_buf: [96]u8 = undefined;
         var left_buf: [96]u8 = undefined;
         var fail_buf: [64]u8 = undefined;
@@ -1120,20 +1120,20 @@ fn storeLlmFact(mem: *memory_mod.MemorySystem, idx: *FactIndex, f: extraction_mo
 /// 库写不进时说成"没有找到可入库的事实"）。
 fn writeFailureNote(n: usize, buf: []u8) []const u8 {
     if (n == 0) return "";
-    return std.fmt.bufPrint(buf, "；{d} 条没写进记忆库（库只读或被占用）", .{n}) catch "";
+    return std.mem.print(buf, "；{d} 条没写进记忆库（库只读或被占用）", .{n}) catch "";
 }
 
 /// 回复里"没有可用内容"的窗数——那几段对话的事实没提出来，如实带上。
 fn skippedWindowsNote(n: usize, buf: []u8) []const u8 {
     if (n == 0) return "";
-    return std.fmt.bufPrint(buf, "；{d} 窗没有可用内容，那部分对话的事实未提取", .{n}) catch "";
+    return std.mem.print(buf, "；{d} 窗没有可用内容，那部分对话的事实未提取", .{n}) catch "";
 }
 
 /// 没来得及请求的窗数（同步档死线 / 中途出错）——那几段对话的事实没提出来。
 /// 与"没有可用内容"分开说：一个是模型没给，一个是没问（第五轮复审 Y-1）。
 fn unattemptedWindowsNote(n: usize, buf: []u8) []const u8 {
     if (n == 0) return "";
-    return std.fmt.bufPrint(buf, "；{d} 窗没来得及提取（死线 / 出错），那部分对话的事实未提取", .{n}) catch "";
+    return std.mem.print(buf, "；{d} 窗没来得及提取（死线 / 出错），那部分对话的事实未提取", .{n}) catch "";
 }
 
 /// 同步档落库（extractSessionMemoriesBounded 的两处共用）。同步档没有存档
@@ -1264,7 +1264,7 @@ fn storeCandidates(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.Knowledg
     if (stored > 0) {
         var note_buf: [48]u8 = undefined;
         var fail_buf: [64]u8 = undefined;
-        const note = if (merged > 0) std.fmt.bufPrint(&note_buf, " ({d} updated in place)", .{merged}) catch "" else "";
+        const note = if (merged > 0) std.mem.print(&note_buf, " ({d} updated in place)", .{merged}) catch "" else "";
         try w.print("  Saved {d} memories for future sessions.{s}{s}\n", .{ stored, note, writeFailureNote(counts.write_failed, &fail_buf) });
         if (bus) |b| b.emit(.{ .memory_updated = .{ .stored = @intCast(@min(stored, 255)) } });
     } else if (merged > 0) {
@@ -2043,7 +2043,7 @@ pub fn deferSessionExtraction(alloc: std.mem.Allocator, io: std.Io, history: []c
         return .failed;
     };
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&name_buf, "{s}/{d}.txt", .{ pendingDir(&pd_buf), nextArchiveStem(io, pendingDir(&pd_buf), util_time.nowMillis()) }) catch return .failed;
+    const path = std.mem.print(&name_buf, "{s}/{d}.txt", .{ pendingDir(&pd_buf), nextArchiveStem(io, pendingDir(&pd_buf), util_time.nowMillis()) }) catch return .failed;
     const body = alloc.print("{s}", .{tr}) catch return .failed;
     defer alloc.free(body);
     // 原子落盘(2026-11-22 RCA 场景 6 收尾):退出瞬间崩溃在 truncate+写
@@ -2054,7 +2054,7 @@ pub fn deferSessionExtraction(alloc: std.mem.Allocator, io: std.Io, history: []c
     };
     if (note == .keyword_done) {
         var kw_buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (std.fmt.bufPrint(&kw_buf, "{s}.kw", .{path[0 .. path.len - ".txt".len]})) |kw| {
+        if (std.mem.print(&kw_buf, "{s}.kw", .{path[0 .. path.len - ".txt".len]})) |kw| {
             std.Io.Dir.cwd().writeFile(io, .{ .sub_path = kw, .data = "1" }) catch {};
         } else |_| {}
     }
@@ -2090,7 +2090,7 @@ fn nextArchiveStem(io: std.Io, dir_path: []const u8, now: i64) i64 {
     var nb: [PENDING_NAME_MAX + 16]u8 = undefined;
     var tries: usize = 0;
     while (tries < 1000) : (tries += 1) {
-        const name = std.fmt.bufPrint(&nb, "{d}.txt", .{stem}) catch break;
+        const name = std.mem.print(&nb, "{d}.txt", .{stem}) catch break;
         if (!pendingFileExists(dir, io, name)) break;
         stem += 1;
     }
@@ -2174,12 +2174,12 @@ fn displacePendingArchives(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.
                 if (st.count >= WRITE_RETRY_DELAYS_MS.len) {
                     deletePendingSidecars(dir, io, stem, &.{ ".txt" });
                     deletePendingSidecars(dir, io, stem, &PENDING_SIDECARS);
-                    const line = std.fmt.bufPrint(&msg, "  \x1b[2m[较早会话的转录存档已被挤出上限——{s}；这几条最终没能写入记忆库，已放弃]\x1b[0m\n", .{fallbackOutcome(f, &outcome_buf)}) catch return;
+                    const line = std.mem.print(&msg, "  \x1b[2m[较早会话的转录存档已被挤出上限——{s}；这几条最终没能写入记忆库，已放弃]\x1b[0m\n", .{fallbackOutcome(f, &outcome_buf)}) catch return;
                     if (w) |ww| std.Io.Writer.writeAll(ww, line) catch {};
                     return;
                 }
                 if (!writePendingRetry(dir, io, wf_name, st.count + 1, &WRITE_RETRY_DELAYS_MS)) notePendingLocalWrite(false);
-                const line = std.fmt.bufPrint(&msg, "  \x1b[2m[较早会话的转录存档超出上限，但记忆库暂时写不进——{s}；存档保留，下次退出再试]\x1b[0m\n", .{fallbackOutcome(f, &outcome_buf)}) catch return;
+                const line = std.mem.print(&msg, "  \x1b[2m[较早会话的转录存档超出上限，但记忆库暂时写不进——{s}；存档保留，下次退出再试]\x1b[0m\n", .{fallbackOutcome(f, &outcome_buf)}) catch return;
                 if (w) |ww| std.Io.Writer.writeAll(ww, line) catch {};
                 return;
             }
@@ -2193,7 +2193,7 @@ fn displacePendingArchives(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.
             fallbackOutcome(f, &outcome_buf)
         else
             "转录读不出或兜底没能完成，没法兜底";
-        const line = std.fmt.bufPrint(&msg, "  \x1b[2m[较早会话的转录存档已被挤出上限——{s}]\x1b[0m\n", .{outcome}) catch continue;
+        const line = std.mem.print(&msg, "  \x1b[2m[较早会话的转录存档已被挤出上限——{s}]\x1b[0m\n", .{outcome}) catch continue;
         std.Io.Writer.writeAll(ww, line) catch {};
     }
 }
@@ -2213,7 +2213,7 @@ fn pendingDisplacable(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, ste
 /// （见 spawnPendingExtraction）；放不进缓冲时记一条日志再返回 null——这条
 /// 路径静默失败过一次（暂缓文件写不出，表现为"每个进程重试 3 次后暂停"）。
 fn sidecarName(buf: []u8, stem: []const u8, ext: []const u8) ?[]const u8 {
-    return std.fmt.bufPrint(buf, "{s}{s}", .{ stem, ext }) catch {
+    return std.mem.print(buf, "{s}{s}", .{ stem, ext }) catch {
         logger.warning("pending extraction: archive stem too long to record its state ({d} bytes): {s}", .{ stem.len, stem });
         return null;
     };
@@ -2223,7 +2223,7 @@ fn sidecarName(buf: []u8, stem: []const u8, ext: []const u8) ?[]const u8 {
 /// 之间要么读到旧的全部、要么读到新的全部（第三轮复审 N4）。返回是否写成。
 fn writePendingFile(dir: std.Io.Dir, io: std.Io, name: []const u8, data: []const u8) bool {
     var tb: [PENDING_NAME_MAX + 16]u8 = undefined;
-    const tmp = std.fmt.bufPrint(&tb, ".{s}.tmp", .{name}) catch return false;
+    const tmp = std.mem.print(&tb, ".{s}.tmp", .{name}) catch return false;
     dir.writeFile(io, .{ .sub_path = tmp, .data = data }) catch return false;
     dir.rename(tmp, dir, name, io) catch {
         dir.deleteFile(io, tmp) catch {};
@@ -2245,9 +2245,9 @@ fn deletePendingSidecars(dir: std.Io.Dir, io: std.Io, stem: []const u8, exts: []
         // 临时文件名另用一个缓冲：n 是 b 的切片，往 b 里写会让它变味。两种命名
         // 都清：状态文件是 `.<name>.tmp`（writePendingFile），存档 / 回复是
         // `<name>.tmp`（fs_ops.writeFileAtomic）——崩溃留下的残片一并带走。
-        const tmp = std.fmt.bufPrint(&tb, ".{s}.tmp", .{n}) catch continue;
+        const tmp = std.mem.print(&tb, ".{s}.tmp", .{n}) catch continue;
         dir.deleteFile(io, tmp) catch {};
-        const tmp2 = std.fmt.bufPrint(&tb, "{s}.tmp", .{n}) catch continue;
+        const tmp2 = std.mem.print(&tb, "{s}.tmp", .{n}) catch continue;
         dir.deleteFile(io, tmp2) catch {};
     }
 }
@@ -2267,7 +2267,7 @@ fn readPendingCounter(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, nam
 /// 写一个计数文件。返回是否写成功——调用方要把失败记成本地写失败。
 fn writePendingCounter(dir: std.Io.Dir, io: std.Io, name: []const u8, n: u64) bool {
     var buf: [24]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{d}", .{n}) catch return false;
+    const s = std.mem.print(&buf, "{d}", .{n}) catch return false;
     return writePendingFile(dir, io, name, s);
 }
 
@@ -2294,7 +2294,7 @@ fn readPendingRetry(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, name:
 fn writePendingRetry(dir: std.Io.Dir, io: std.Io, name: []const u8, count: u64, delays: []const i64) bool {
     if (count == 0 or count > delays.len) return false;
     var buf: [48]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{d} {d}", .{ count, util_time.nowMillis() + delays[count - 1] }) catch return false;
+    const s = std.mem.print(&buf, "{d} {d}", .{ count, util_time.nowMillis() + delays[count - 1] }) catch return false;
     return writePendingFile(dir, io, name, s);
 }
 
@@ -2555,7 +2555,7 @@ fn pendingWorker(ctx: *PendingWorkerCtx) void {
     defer ctx.cfg.deinit(alloc);
     const io2 = io_state.io();
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const body = std.Io.Dir.cwd().readFileAlloc(io2, std.fmt.bufPrint(&path_buf, "{s}.txt", .{ctx.base}) catch return, alloc, .limited(PENDING_FILE_LIMIT)) catch {
+    const body = std.Io.Dir.cwd().readFileAlloc(io2, std.mem.print(&path_buf, "{s}.txt", .{ctx.base}) catch return, alloc, .limited(PENDING_FILE_LIMIT)) catch {
         // 读不出存档本身（被挤出 / 磁盘问题）：不必计数，留待主线程
         // 下轮发现没有 .txt 自然结束。
         return;
@@ -2587,7 +2587,7 @@ fn pendingWorker(ctx: *PendingWorkerCtx) void {
     }
     const attempt_name = sidecarName(&b, ctx.stem, ".attempt") orelse "";
     var start_buf: [24]u8 = undefined;
-    const attempt_written = attempt_name.len > 0 and writePendingFile(dir, io2, attempt_name, std.fmt.bufPrint(&start_buf, "{d}", .{util_time.nowMillis()}) catch "");
+    const attempt_written = attempt_name.len > 0 and writePendingFile(dir, io2, attempt_name, std.mem.print(&start_buf, "{d}", .{util_time.nowMillis()}) catch "");
     defer if (attempt_written) deletePendingSidecars(dir, io2, ctx.stem, &.{".attempt"});
 
     // 逐窗提取（续批 #19）：后台线程，不等界面，所以不设死线。
@@ -2609,7 +2609,7 @@ fn pendingWorker(ctx: *PendingWorkerCtx) void {
     // 回复落不了盘（目录被删 / 磁盘满）：与传输失败同样暂缓——否则每轮
     // 循环都重付一次完整的模型调用。这本身就是一次本地写失败（第三轮复审
     // N3：暂缓文件写得出来也照样计，"每进程最多白付 3 次"才成立）。
-    @import("../util/fs_ops.zig").writeFileAtomic(io2, std.fmt.bufPrint(&path_buf, "{s}.reply", .{ctx.base}) catch return, reply_text, alloc) catch {
+    @import("../util/fs_ops.zig").writeFileAtomic(io2, std.mem.print(&path_buf, "{s}.reply", .{ctx.base}) catch return, reply_text, alloc) catch {
         _ = notePendingDeferred(dir, io2, alloc, ctx.stem);
         notePendingLocalWrite(false);
         return;
@@ -2635,14 +2635,14 @@ const GiveUpReason = enum {
 /// 复审 I1）。
 fn fallbackOutcome(f: ApplyCounts, buf: []u8) []const u8 {
     if (f.stored > 0) {
-        if (f.write_failed > 0) return std.fmt.bufPrint(buf, "已改用关键词兜底入库 {d} 条，另 {d} 条没写进记忆库（库只读或被占用）", .{ f.stored, f.write_failed }) catch "已改用关键词兜底";
-        return std.fmt.bufPrint(buf, "已改用关键词兜底入库 {d} 条", .{f.stored}) catch "已改用关键词兜底";
+        if (f.write_failed > 0) return std.mem.print(buf, "已改用关键词兜底入库 {d} 条，另 {d} 条没写进记忆库（库只读或被占用）", .{ f.stored, f.write_failed }) catch "已改用关键词兜底";
+        return std.mem.print(buf, "已改用关键词兜底入库 {d} 条", .{f.stored}) catch "已改用关键词兜底";
     }
     if (f.merged > 0) {
-        if (f.write_failed > 0) return std.fmt.bufPrint(buf, "关键词兜底没有发现新事实（{d} 条已在库里），另 {d} 条没写进记忆库", .{ f.merged, f.write_failed }) catch "关键词兜底没有发现新事实";
-        return std.fmt.bufPrint(buf, "关键词兜底没有发现新事实（{d} 条已在库里）", .{f.merged}) catch "关键词兜底没有发现新事实";
+        if (f.write_failed > 0) return std.mem.print(buf, "关键词兜底没有发现新事实（{d} 条已在库里），另 {d} 条没写进记忆库", .{ f.merged, f.write_failed }) catch "关键词兜底没有发现新事实";
+        return std.mem.print(buf, "关键词兜底没有发现新事实（{d} 条已在库里）", .{f.merged}) catch "关键词兜底没有发现新事实";
     }
-    if (f.write_failed > 0) return std.fmt.bufPrint(buf, "关键词兜底找到 {d} 条，但都没写进记忆库（库只读或被占用）", .{f.write_failed}) catch "关键词兜底的结果没写进记忆库";
+    if (f.write_failed > 0) return std.mem.print(buf, "关键词兜底找到 {d} 条，但都没写进记忆库（库只读或被占用）", .{f.write_failed}) catch "关键词兜底的结果没写进记忆库";
     return "关键词兜底没有找到可入库的事实";
 }
 
@@ -2678,7 +2678,7 @@ fn giveUpPending(
         // .fails 由 worker 侧的空回复与主线程侧的解析失败共用，放弃原因只记得
         // 最后一振是从哪个入口记的——所以措辞对两种都成立（第五轮复审 nit）。
         .unusable_reply => "连续 3 次拿到没法用的回复（空回复）",
-        .transport => std.fmt.bufPrint(&why_buf, "网关 / 传输连续 {d} 次失败或中途被打断（已按 1 分钟到 8 小时退避重试）", .{RETRY_DELAYS_MS.len + 1}) catch "网关 / 传输反复失败",
+        .transport => std.mem.print(&why_buf, "网关 / 传输连续 {d} 次失败或中途被打断（已按 1 分钟到 8 小时退避重试）", .{RETRY_DELAYS_MS.len + 1}) catch "网关 / 传输反复失败",
         .unparseable => "连续 3 次拿到没法用的回复（解析失败 / 空回复）",
     };
     var outcome_buf: [160]u8 = undefined;
@@ -2691,12 +2691,12 @@ fn giveUpPending(
             if (st.count >= WRITE_RETRY_DELAYS_MS.len) {
                 deletePendingSidecars(dir, io, stem, &.{".txt"});
                 deletePendingSidecars(dir, io, stem, &PENDING_SIDECARS);
-                const line = std.fmt.bufPrint(&msg, "  \x1b[2m[上次会话的记忆提取{s}——{s}；这几条最终没能写入记忆库，已放弃]\x1b[0m\n", .{ why, fallbackOutcome(f, &outcome_buf) }) catch return;
+                const line = std.mem.print(&msg, "  \x1b[2m[上次会话的记忆提取{s}——{s}；这几条最终没能写入记忆库，已放弃]\x1b[0m\n", .{ why, fallbackOutcome(f, &outcome_buf) }) catch return;
                 if (w) |ww| std.Io.Writer.writeAll(ww, line) catch {};
                 return;
             }
             if (!writePendingRetry(dir, io, wf_name, st.count + 1, &WRITE_RETRY_DELAYS_MS)) notePendingLocalWrite(false);
-            const line = std.fmt.bufPrint(&msg, "  \x1b[2m[上次会话的记忆提取{s}——{s}；存档保留，记忆库恢复后重试]\x1b[0m\n", .{ why, fallbackOutcome(f, &outcome_buf) }) catch return;
+            const line = std.mem.print(&msg, "  \x1b[2m[上次会话的记忆提取{s}——{s}；存档保留，记忆库恢复后重试]\x1b[0m\n", .{ why, fallbackOutcome(f, &outcome_buf) }) catch return;
             if (w) |ww| std.Io.Writer.writeAll(ww, line) catch {};
             return;
         }
@@ -2709,7 +2709,7 @@ fn giveUpPending(
         fallbackOutcome(f, &outcome_buf)
     else
         "转录读不出或兜底没能完成，存档已放弃";
-    const line = std.fmt.bufPrint(&msg, "  \x1b[2m[上次会话的记忆提取{s}——{s}]\x1b[0m\n", .{ why, outcome }) catch return;
+    const line = std.mem.print(&msg, "  \x1b[2m[上次会话的记忆提取{s}——{s}]\x1b[0m\n", .{ why, outcome }) catch return;
     if (w) |ww| std.Io.Writer.writeAll(ww, line) catch {};
 }
 
@@ -2913,7 +2913,7 @@ fn ingestPendingReply(
         var left_buf: [96]u8 = undefined;
         var msg: [320]u8 = undefined;
         const stored = counts.stored + counts.merged > 0;
-        const line = std.fmt.bufPrint(&msg, "  \x1b[2m[上次会话的记忆提取{s}{s}{s}]\x1b[0m\n", .{
+        const line = std.mem.print(&msg, "  \x1b[2m[上次会话的记忆提取{s}{s}{s}]\x1b[0m\n", .{
             if (stored) "已完成并入库" else "完成——本次没有需要入库的新事实",
             skippedWindowsNote(counts.skipped_windows, &skip_buf),
             unattemptedWindowsNote(counts.unattempted_windows, &left_buf),
@@ -3426,7 +3426,7 @@ pub fn runReflection(
     const insights: []const u8 = reflection.insights;
 
     var name_buf: [64]u8 = undefined;
-    const name = std.fmt.bufPrint(&name_buf, "reflection q={d} tools={d}", .{ window_queries.items.len, window_tools.* }) catch "reflection";
+    const name = std.mem.print(&name_buf, "reflection q={d} tools={d}", .{ window_queries.items.len, window_tools.* }) catch "reflection";
     if (reflectionIsDuplicate(mem, insights)) {
         // Keep the print + the LLM dispatch (both already happened above);
         // only the STORE is gated — repeated identical windows must not
@@ -3676,12 +3676,12 @@ fn hexId(id: [16]u8, out: *[32]u8) []const u8 {
 fn ageLabel(buf: []u8, ms: i64) []const u8 {
     if (ms < 60_000) return "now";
     const mins = @divTrunc(ms, 60_000);
-    if (mins < 60) return std.fmt.bufPrint(buf, "{d}m", .{mins}) catch "?";
+    if (mins < 60) return std.mem.print(buf, "{d}m", .{mins}) catch "?";
     const hours = @divTrunc(mins, 60);
-    if (hours < 24) return std.fmt.bufPrint(buf, "{d}h", .{hours}) catch "?";
+    if (hours < 24) return std.mem.print(buf, "{d}h", .{hours}) catch "?";
     const days = @divTrunc(hours, 24);
-    if (days < 30) return std.fmt.bufPrint(buf, "{d}d", .{days}) catch "?";
-    return std.fmt.bufPrint(buf, "{d}mo", .{@divTrunc(days, 30)}) catch "?";
+    if (days < 30) return std.mem.print(buf, "{d}d", .{days}) catch "?";
+    return std.mem.print(buf, "{d}mo", .{@divTrunc(days, 30)}) catch "?";
 }
 
 /// 单行、最多 `max_bytes` 字节（UTF-8 边界回退）——列表里一眼能扫完。
@@ -3813,7 +3813,7 @@ pub fn runResearch(topic: []const u8, alloc: std.mem.Allocator, io: std.Io, w: *
     if (result.top_solutions.len > 0) {
         const sol = result.top_solutions[result.recommendation_index];
         var buf: [700]u8 = undefined;
-        const summary = std.fmt.bufPrint(&buf, "[research:{s}] {s} — {s} ({s})", .{ topic, sol.name, sol.description, sol.source }) catch null;
+        const summary = std.mem.print(&buf, "[research:{s}] {s} — {s} ({s})", .{ topic, sol.name, sol.description, sol.source }) catch null;
         if (summary) |s| {
             if (mem) |m| {
                 const now = util_time.nowMillis();
@@ -3991,7 +3991,7 @@ pub fn runDiagnose(
             // 根因照常报告，只是不入库。
             if (injected_count == 0 and rc.phase == .memory_retrieval) return;
             var buf: [512]u8 = undefined;
-            const summary = std.fmt.bufPrint(&buf, "诊断「{s}」根因: {s}", .{ concern, rc.description }) catch null;
+            const summary = std.mem.print(&buf, "诊断「{s}」根因: {s}", .{ concern, rc.description }) catch null;
             if (summary) |s| {
                 const now = util_time.nowMillis();
                 m.store(.{
@@ -4100,7 +4100,7 @@ test "reflection inbox drains, prints, and empties (T3.2 wiring)" {
     // the full last mile: push → drain stores a .feedback row, prints the
     // arrival, and a second drain is a no-op.
     var tmp: [256]u8 = undefined;
-    const path = std.fmt.bufPrint(&tmp, "{s}/ziv_reflect_drain_{d}.db", .{ util_time.tmpRoot(), util_time.nowMillis() }) catch return;
+    const path = std.mem.print(&tmp, "{s}/ziv_reflect_drain_{d}.db", .{ util_time.tmpRoot(), util_time.nowMillis() }) catch return;
     defer _ = fs_ops.deleteFile(path);
     var db = try database_mod.Database.init(allocator, path);
     defer db.deinit();
@@ -4244,7 +4244,7 @@ test "extraction transcript drops system/harness frames and truncates tool bodie
 test "decay sweep waits for injection, prunes 38.2% of stale non-user rows, touch renews (2026-11-27 #7)" {
     const alloc = std.testing.allocator;
     var pbuf: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&pbuf, "{s}/ziv_decay_{d}.db", .{ util_time.tmpRoot(), util_time.nowMillis() });
+    const path = try std.mem.print(&pbuf, "{s}/ziv_decay_{d}.db", .{ util_time.tmpRoot(), util_time.nowMillis() });
     defer _ = fs_ops.deleteFile(path);
     var db = try database_mod.Database.init(alloc, path);
     defer db.deinit();
@@ -4324,7 +4324,7 @@ test "decay sweep waits for injection, prunes 38.2% of stale non-user rows, touc
 test "retrieveRelated returns topical memories as tail text and renews the hits (2026-11-27 #10)" {
     const alloc = std.testing.allocator;
     var pbuf: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&pbuf, "{s}/ziv_related_{d}.db", .{ util_time.tmpRoot(), util_time.nowMillis() });
+    const path = try std.mem.print(&pbuf, "{s}/ziv_related_{d}.db", .{ util_time.tmpRoot(), util_time.nowMillis() });
     defer _ = fs_ops.deleteFile(path);
     var db = try database_mod.Database.init(alloc, path);
     defer db.deinit();
@@ -4380,7 +4380,7 @@ test "session end: with a model only the transcript is archived; without one the
     const saved = try alloc.dupe(u8, saved_buf[0..saved_len]);
     defer alloc.free(saved);
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const scratch = try std.fmt.bufPrint(&dir_buf, "{s}/ziv_sessend_{d}", .{ util_time.tmpRoot(), util_time.nowMillis() });
+    const scratch = try std.mem.print(&dir_buf, "{s}/ziv_sessend_{d}", .{ util_time.tmpRoot(), util_time.nowMillis() });
     try std.Io.Dir.cwd().createDirPath(io, scratch);
     defer {
         std.process.setCurrentPath(io, saved) catch {};
@@ -4391,7 +4391,7 @@ test "session end: with a model only the transcript is archived; without one the
     zivroot.init(io);
 
     var pbuf: [256]u8 = undefined;
-    const path = try std.fmt.bufPrint(&pbuf, "{s}/mem.db", .{scratch});
+    const path = try std.mem.print(&pbuf, "{s}/mem.db", .{scratch});
     var db = try database_mod.Database.init(alloc, path);
     defer db.deinit();
     try db.runMigrations();
@@ -5222,14 +5222,14 @@ const PENDING_NEW_STEM = "1700000000001";
 fn pendingPut(io: std.Io, name: []const u8, data: []const u8) !void {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ pendingDir(&dir_buf), name });
+    const path = try std.mem.print(&path_buf, "{s}/{s}", .{ pendingDir(&dir_buf), name });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
 
 fn pendingRead(alloc: std.mem.Allocator, io: std.Io, name: []const u8) ![]u8 {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ pendingDir(&dir_buf), name });
+    const path = try std.mem.print(&path_buf, "{s}/{s}", .{ pendingDir(&dir_buf), name });
     return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4096));
 }
 
@@ -5264,7 +5264,7 @@ fn pendingListing(alloc: std.mem.Allocator, io: std.Io) ![]u8 {
 }
 
 fn pendingStemName(stem: []const u8, ext: []const u8, buf: []u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{s}{s}", .{ stem, ext }) catch unreachable;
+    return std.mem.print(buf, "{s}{s}", .{ stem, ext }) catch unreachable;
 }
 
 test "pending collect: an unparseable reply is dropped so the model is asked again; the third strike falls back to keywords (复审 K-2 / N-c)" {
@@ -5392,7 +5392,7 @@ test "pending collect: write failures back off, stay bounded and end with an hon
     // "下次可试"拨到过去。
     var round: usize = 1;
     while (round <= WRITE_RETRY_DELAYS_MS.len) : (round += 1) {
-        if (round > 1) try pendingPut(io, wf, try std.fmt.bufPrint(&b, "{d} 0", .{round - 1}));
+        if (round > 1) try pendingPut(io, wf, try std.mem.print(&b, "{d} 0", .{round - 1}));
         fx.aw.writer.end = 0;
         collectPendingExtraction(&fx.mem, null, null, &fx.aw.writer, alloc, io);
         {
@@ -5402,7 +5402,7 @@ test "pending collect: write failures back off, stay bounded and end with an hon
         }
         const fc = try pendingRead(alloc, io, wf);
         defer alloc.free(fc);
-        const want: []const u8 = try std.fmt.bufPrint(&b, "{d} ", .{round});
+        const want: []const u8 = try std.mem.print(&b, "{d} ", .{round});
         try std.testing.expect(std.mem.startsWith(u8, fc, want));
         const out = try fx.seen(alloc);
         defer alloc.free(out);
@@ -5410,17 +5410,17 @@ test "pending collect: write failures back off, stay bounded and end with an hon
         try std.testing.expect(std.mem.indexOf(u8, out, "没写进记忆库") != null); // 如实说有几条没进去
     }
     // 退避期内不碰这一份：计数不变、不再重复写库。
-    try pendingPut(io, wf, try std.fmt.bufPrint(&b, "{d} {d}", .{ WRITE_RETRY_DELAYS_MS.len, util_time.nowMillis() + 3_600_000 }));
+    try pendingPut(io, wf, try std.mem.print(&b, "{d} {d}", .{ WRITE_RETRY_DELAYS_MS.len, util_time.nowMillis() + 3_600_000 }));
     fx.aw.writer.end = 0;
     collectPendingExtraction(&fx.mem, null, null, &fx.aw.writer, alloc, io);
     {
         const fc = try pendingRead(alloc, io, wf);
         defer alloc.free(fc);
         // 文件还在、内容没变（仍是上面写进去的"<轮次> <未来时间>"）。
-        try std.testing.expect(std.mem.startsWith(u8, fc, try std.fmt.bufPrint(&b, "{d} ", .{WRITE_RETRY_DELAYS_MS.len})));
+        try std.testing.expect(std.mem.startsWith(u8, fc, try std.mem.print(&b, "{d} ", .{WRITE_RETRY_DELAYS_MS.len})));
     }
     // 走完退避表：放弃这几条，已入库的保留（这里一条都没入库），如实提示。
-    try pendingPut(io, wf, try std.fmt.bufPrint(&b, "{d} 0", .{WRITE_RETRY_DELAYS_MS.len}));
+    try pendingPut(io, wf, try std.mem.print(&b, "{d} 0", .{WRITE_RETRY_DELAYS_MS.len}));
     fx.aw.writer.end = 0;
     collectPendingExtraction(&fx.mem, null, null, &fx.aw.writer, alloc, io);
     {
@@ -5460,7 +5460,7 @@ test "pending eligibility: a reply awaiting ingest, a gave-up marker and an unex
     // 按旧 → 新提（第五轮复审 I-2：回复按会话先后产生，入库"后处理者胜"才对）。
     try std.testing.expectEqualStrings("1700000000001.txt", pickPendingArchive(dir, io, alloc, &pick_buf).?);
     // 最旧的 …001 在暂缓期（上次网关失败后排到了 60 秒后）→ 往新的方向选 …002。
-    try pendingPut(io, "1700000000001.retry", try std.fmt.bufPrint(&b, "1 {d}", .{util_time.nowMillis() + 60_000}));
+    try pendingPut(io, "1700000000001.retry", try std.mem.print(&b, "1 {d}", .{util_time.nowMillis() + 60_000}));
     try std.testing.expectEqualStrings("1700000000002.txt", pickPendingArchive(dir, io, alloc, &pick_buf).?);
     // …002 的 .reply 还没入库（不重提）→ 选 …003。
     try pendingPut(io, "1700000000002.reply", "{}");
@@ -5510,7 +5510,7 @@ test "pending worker notes: transport failures back off without striking and giv
         try std.testing.expect(std.mem.indexOf(u8, files, PENDING_OLD_STEM ++ ".retry") != null);
     }
     // 退避表走到头又失败 → 放弃：写标记（记原因）、清暂缓、.txt 留给主线程兜底。
-    try pendingPut(io, PENDING_OLD_STEM ++ ".retry", try std.fmt.bufPrint(&b, "{d} 0", .{RETRY_DELAYS_MS.len}));
+    try pendingPut(io, PENDING_OLD_STEM ++ ".retry", try std.mem.print(&b, "{d} 0", .{RETRY_DELAYS_MS.len}));
     try std.testing.expect(notePendingDeferred(dir, io, alloc, PENDING_OLD_STEM));
     {
         const files = try pendingListing(alloc, io);
@@ -6117,7 +6117,7 @@ test "giving up keeps the archive while the store is unwritable, and says so (�
     // 退避期内不再碰；走完退避表才真的放弃。
     var round: usize = 2;
     while (round <= WRITE_RETRY_DELAYS_MS.len) : (round += 1) {
-        try pendingPut(io, wf, try std.fmt.bufPrint(&b, "{d} 0", .{round - 1}));
+        try pendingPut(io, wf, try std.mem.print(&b, "{d} 0", .{round - 1}));
         fx.aw.writer.end = 0;
         collectPendingExtraction(&fx.mem, null, null, &fx.aw.writer, alloc, io);
     }
@@ -6126,7 +6126,7 @@ test "giving up keeps the archive while the store is unwritable, and says so (�
         defer alloc.free(files);
         try std.testing.expect(std.mem.indexOf(u8, files, PENDING_OLD_STEM ++ ".txt") != null);
     }
-    try pendingPut(io, wf, try std.fmt.bufPrint(&b, "{d} 0", .{WRITE_RETRY_DELAYS_MS.len}));
+    try pendingPut(io, wf, try std.mem.print(&b, "{d} 0", .{WRITE_RETRY_DELAYS_MS.len}));
     fx.aw.writer.end = 0;
     collectPendingExtraction(&fx.mem, null, null, &fx.aw.writer, alloc, io);
     {
@@ -6254,13 +6254,13 @@ test "pending order and housekeeping: oldest actionable first, no orphan left, a
 
     // I-5：.attempt 还新鲜 = 有 worker 在飞，不重提；放旧了才算被打断。
     try pendingPut(io, PENDING_OLD_STEM ++ ".txt", PENDING_TRANSCRIPT);
-    try pendingPut(io, PENDING_OLD_STEM ++ ".attempt", try std.fmt.bufPrint(&b, "{d}", .{util_time.nowMillis()}));
+    try pendingPut(io, PENDING_OLD_STEM ++ ".attempt", try std.mem.print(&b, "{d}", .{util_time.nowMillis()}));
     {
         var pdb: [std.fs.max_path_bytes]u8 = undefined;
         var dir = try std.Io.Dir.cwd().openDir(io, pendingDir(&pdb), PENDING_OPEN);
         var name_buf: [PENDING_NAME_MAX]u8 = undefined;
         try std.testing.expect(pickPendingArchive(dir, io, alloc, &name_buf) == null);
-        try pendingPut(io, PENDING_OLD_STEM ++ ".attempt", try std.fmt.bufPrint(&b, "{d}", .{util_time.nowMillis() - ATTEMPT_STALE_MS - 1000}));
+        try pendingPut(io, PENDING_OLD_STEM ++ ".attempt", try std.mem.print(&b, "{d}", .{util_time.nowMillis() - ATTEMPT_STALE_MS - 1000}));
         try std.testing.expectEqualStrings(PENDING_OLD_STEM ++ ".txt", pickPendingArchive(dir, io, alloc, &name_buf).?);
         dir.close(io);
     }
@@ -6269,7 +6269,7 @@ test "pending order and housekeeping: oldest actionable first, no orphan left, a
     {
         var i: usize = 4;
         while (i < 4 + PENDING_SCAN + 6) : (i += 1) {
-            try pendingPut(io, try std.fmt.bufPrint(&b, "17000000000{d:0>2}.txt", .{i}), PENDING_TRANSCRIPT);
+            try pendingPut(io, try std.mem.print(&b, "17000000000{d:0>2}.txt", .{i}), PENDING_TRANSCRIPT);
         }
         var pdb2: [std.fs.max_path_bytes]u8 = undefined;
         var dir = try std.Io.Dir.cwd().openDir(io, pendingDir(&pdb2), PENDING_OPEN);
@@ -6351,7 +6351,7 @@ test "transcript blocks: bracketed lines inside a message do not cut it short (�
 fn pendingDelete(io: std.Io, name: []const u8) !void {
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ pendingDir(&dir_buf), name });
+    const path = try std.mem.print(&path_buf, "{s}/{s}", .{ pendingDir(&dir_buf), name });
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
 }
 
@@ -6384,7 +6384,7 @@ test "pending worker: an attempt left behind by a process that quit mid-extracti
     // 留在目录里。此前不留任何痕迹，每次启动都白付一整份提取，跨进程无上限。
     // 走真的 spawn → 分离线程 → worker：标记已经放旧 → 算一次没完成的尝试，按
     // 传输失败退避；这一次不再付模型调用。
-    try pendingPut(io, PENDING_OLD_STEM ++ ".attempt", try std.fmt.bufPrint(&b, "{d}", .{util_time.nowMillis() - ATTEMPT_STALE_MS - 1000}));
+    try pendingPut(io, PENDING_OLD_STEM ++ ".attempt", try std.mem.print(&b, "{d}", .{util_time.nowMillis() - ATTEMPT_STALE_MS - 1000}));
     try std.testing.expect(!pending_worker_busy.load(.acquire));
     const calls0 = pending_llm_calls.load(.monotonic);
     spawnPendingExtraction(mkCfg(walloc), walloc, io); // 接管 cfg
@@ -6407,7 +6407,7 @@ test "pending worker: an attempt left behind by a process that quit mid-extracti
 
     // 标记还新鲜（另一个进程的 worker 在飞）：选档时直接跳过，不起 worker。
     try pendingPut(io, PENDING_NEW_STEM ++ ".txt", PENDING_TRANSCRIPT);
-    try pendingPut(io, PENDING_NEW_STEM ++ ".attempt", try std.fmt.bufPrint(&b, "{d}", .{util_time.nowMillis()}));
+    try pendingPut(io, PENDING_NEW_STEM ++ ".attempt", try std.mem.print(&b, "{d}", .{util_time.nowMillis()}));
     try pendingDelete(io, PENDING_OLD_STEM ++ ".retry"); // 让 OLD 恢复可提，证明挡住 NEW 的只是 .attempt
     spawnPendingExtraction(mkCfg(walloc), walloc, io); // 两份：OLD 可提 → 起 worker
     waited = 0;
@@ -6448,7 +6448,7 @@ test "displacement keeps the archive while the store is unwritable and gives up 
     defer fx.close();
     var b: [64]u8 = undefined;
     for (0..9) |i| {
-        try pendingPut(io, try std.fmt.bufPrint(&b, "170000000000{d}.txt", .{i}), PENDING_TRANSCRIPT);
+        try pendingPut(io, try std.mem.print(&b, "170000000000{d}.txt", .{i}), PENDING_TRANSCRIPT);
     }
     try fx.tdb.db.exec("PRAGMA query_only = ON");
     defer fx.tdb.db.exec("PRAGMA query_only = OFF") catch {};
@@ -6459,7 +6459,7 @@ test "displacement keeps the archive while the store is unwritable and gives up 
     // 上一轮到这一轮之间隔着退避表里的时间：每轮之前把"下次可试"拨到过去。
     var round: usize = 1;
     while (round <= WRITE_RETRY_DELAYS_MS.len) : (round += 1) {
-        if (round > 1) try pendingPut(io, wf, try std.fmt.bufPrint(&b, "{d} 0", .{round - 1}));
+        if (round > 1) try pendingPut(io, wf, try std.mem.print(&b, "{d} 0", .{round - 1}));
         fx.aw.writer.end = 0;
         displacePendingArchives(&fx.mem, null, null, &fx.aw.writer, alloc, io);
         {
@@ -6470,7 +6470,7 @@ test "displacement keeps the archive while the store is unwritable and gives up 
         }
         const fc = try pendingRead(alloc, io, wf);
         defer alloc.free(fc);
-        try std.testing.expect(std.mem.startsWith(u8, fc, try std.fmt.bufPrint(&b, "{d} ", .{round})));
+        try std.testing.expect(std.mem.startsWith(u8, fc, try std.mem.print(&b, "{d} ", .{round})));
         const st = parseRetryState(fc) orelse return error.TestUnexpectedResult;
         try std.testing.expect(st.not_before > util_time.nowMillis()); // 下一次可试排在了未来
         const out = try fx.seen(alloc);
@@ -6496,7 +6496,7 @@ test "displacement keeps the archive while the store is unwritable and gives up 
         try std.testing.expectEqual(@as(usize, 0), again.len);
     }
     // 库一直没恢复：退避表走完（时间上也走完）才真的放弃，提示说清楚。
-    try pendingPut(io, wf, try std.fmt.bufPrint(&b, "{d} 0", .{WRITE_RETRY_DELAYS_MS.len}));
+    try pendingPut(io, wf, try std.mem.print(&b, "{d} 0", .{WRITE_RETRY_DELAYS_MS.len}));
     fx.aw.writer.end = 0;
     displacePendingArchives(&fx.mem, null, null, &fx.aw.writer, alloc, io);
     {
@@ -6564,7 +6564,7 @@ test "when the give-up marker cannot be written nothing is deleted (第四轮 I-
     // 放弃时旧的写失败轮次一并清掉：新的关键词兜底从第 1 轮重新数（N13）——
     // 否则新的 .gaveup 会被一个还在退避期里的旧 .wfails 白白压住。
     try pendingPut(io, PENDING_NEW_STEM ++ ".txt", PENDING_TRANSCRIPT);
-    try pendingPut(io, PENDING_NEW_STEM ++ ".wfails", try std.fmt.bufPrint(&pdb, "4 {d}", .{util_time.nowMillis() + 3_600_000}));
+    try pendingPut(io, PENDING_NEW_STEM ++ ".wfails", try std.mem.print(&pdb, "4 {d}", .{util_time.nowMillis() + 3_600_000}));
     try std.testing.expect(markPendingGaveUp(dir, io, PENDING_NEW_STEM, .transport));
     {
         const files = try pendingListing(alloc, io);
@@ -6717,7 +6717,7 @@ test "orphan sidecars without an archive are swept by collect; anchored ones sta
     // 两个进程竞态留下的：没有 .txt 做锚的附带文件，没人会再读。
     for ([_][]const u8{ ".retry", ".fails", ".wfails", ".attempt", ".kw" }) |ext| {
         var b: [64]u8 = undefined;
-        try pendingPut(io, try std.fmt.bufPrint(&b, "1700000000005{s}", .{ext}), "1 0");
+        try pendingPut(io, try std.mem.print(&b, "1700000000005{s}", .{ext}), "1 0");
     }
     // 有存档做锚的不动。
     try pendingPut(io, "1700000000006.txt", PENDING_TRANSCRIPT);
@@ -6746,7 +6746,7 @@ test "a new archive's stem stays monotonic after a clock rollback and never coll
     try std.testing.expectEqual(now, nextArchiveStem(io, pendingDir(&dir_buf), now));
     // 时钟回拨：已有存档的 stem 比 now 还大——新存档必须排在它之后，否则它
     // 会被当成最旧的，同一次退出就被挤掉、入库也排到最后。
-    const future = try std.fmt.bufPrint(&b, "{d}.txt", .{now + 3_600_000});
+    const future = try std.mem.print(&b, "{d}.txt", .{now + 3_600_000});
     try pendingPut(io, future, PENDING_TRANSCRIPT);
     try std.testing.expectEqual(now + 3_600_001, nextArchiveStem(io, pendingDir(&dir_buf), now));
     // 正常情况下撞名（两个进程同一毫秒退出）：往后挪一位。
@@ -6754,7 +6754,7 @@ test "a new archive's stem stays monotonic after a clock rollback and never coll
         var dir = try std.Io.Dir.cwd().openDir(io, pendingDir(&dir_buf), PENDING_OPEN);
         defer dir.close(io);
         try dir.deleteFile(io, future);
-        try pendingPut(io, try std.fmt.bufPrint(&b, "{d}.txt", .{now}), PENDING_TRANSCRIPT);
+        try pendingPut(io, try std.mem.print(&b, "{d}.txt", .{now}), PENDING_TRANSCRIPT);
     }
     try std.testing.expectEqual(now + 1, nextArchiveStem(io, pendingDir(&dir_buf), now));
 }
@@ -6798,7 +6798,7 @@ test "when the round counter cannot be written the reply stays and the notice sa
     // .wfails 的位置被一个目录占着：写不进去（rename 到目录上失败）、也读不出。
     var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.bufPrint(&path_buf, "{s}/{s}.wfails", .{ pendingDir(&dir_buf), PENDING_OLD_STEM }));
+    try std.Io.Dir.cwd().createDirPath(io, try std.mem.print(&path_buf, "{s}/{s}.wfails", .{ pendingDir(&dir_buf), PENDING_OLD_STEM }));
     // 库只读：每条事实都写不进。
     try fx.tdb.db.exec("PRAGMA query_only = ON");
     defer fx.tdb.db.exec("PRAGMA query_only = OFF") catch {};
@@ -6868,12 +6868,12 @@ test "markers with future timestamps never wedge an archive (第四轮 N2)" {
     const now = util_time.nowMillis();
 
     // 尝试标记来自未来（时钟被拨回去过）：不算在飞——否则这份存档既不可提也不可挤。
-    try pendingPut(io, PENDING_OLD_STEM ++ ".attempt", try std.fmt.bufPrint(&b, "{d}", .{now + 3_600_000}));
+    try pendingPut(io, PENDING_OLD_STEM ++ ".attempt", try std.mem.print(&b, "{d}", .{now + 3_600_000}));
     try std.testing.expect(pickPendingArchive(dir, io, alloc, &name_buf) != null);
     // 退避时间在 24 小时以内：压得住；更远的只能是时钟错了，不压。
-    try pendingPut(io, PENDING_OLD_STEM ++ ".retry", try std.fmt.bufPrint(&b, "1 {d}", .{now + 3_600_000}));
+    try pendingPut(io, PENDING_OLD_STEM ++ ".retry", try std.mem.print(&b, "1 {d}", .{now + 3_600_000}));
     try std.testing.expect(pickPendingArchive(dir, io, alloc, &name_buf) == null);
-    try pendingPut(io, PENDING_OLD_STEM ++ ".retry", try std.fmt.bufPrint(&b, "1 {d}", .{now + 48 * 3_600_000}));
+    try pendingPut(io, PENDING_OLD_STEM ++ ".retry", try std.mem.print(&b, "1 {d}", .{now + 48 * 3_600_000}));
     try std.testing.expect(pickPendingArchive(dir, io, alloc, &name_buf) != null);
 
     try std.testing.expect(attemptIsFresh(now, now));
