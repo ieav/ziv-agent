@@ -84,7 +84,7 @@ pub fn findInsensitive(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u
 }
 
 fn joinPath(alloc: std.mem.Allocator, dir: []const u8, name: []const u8) ?[]u8 {
-    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, name }) catch null;
+    return alloc.print("{s}/{s}", .{ dir, name }) catch null;
 }
 
 /// Read one rules file into a budgeted Layer. Null when absent/unreadable.
@@ -94,7 +94,7 @@ fn loadLayer(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?Layer {
     const est = tokens_mod.estimateTokens(raw);
     if (est > RULES_BUDGET_TOKENS) {
         const cut = subagent.utf8TokenCut(raw, RULES_BUDGET_TOKENS);
-        const text = std.fmt.allocPrint(alloc, "{s}\n\n（截断：{s} 全文约 {d} tokens，超出 {d} 预算——请精简或拆分）\n", .{ cut, path, est, RULES_BUDGET_TOKENS }) catch return null;
+        const text = alloc.print("{s}\n\n（截断：{s} 全文约 {d} tokens，超出 {d} 预算——请精简或拆分）\n", .{ cut, path, est, RULES_BUDGET_TOKENS }) catch return null;
         return .{ .path = alloc.dupe(u8, path) catch return null, .text = text, .full_tokens = est, .truncated = true };
     }
     return .{
@@ -384,11 +384,11 @@ test "findInsensitive matches any case" {
     const io = io_state.io();
 
     const ts: u32 = @truncate(@as(u64, @bitCast(time_mod.nowMillis())));
-    const base = try std.fmt.allocPrint(a, "{s}/ziv_rules_ci_{d}", .{ time_mod.tmpRoot(), ts });
+    const base = try a.print("{s}/ziv_rules_ci_{d}", .{ time_mod.tmpRoot(), ts });
     std.Io.Dir.cwd().createDirPath(io, base) catch unreachable;
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
     // Uppercase on disk, lowercase needle.
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/ZIV.MD", .{base}), .data = "x" }) catch unreachable;
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/ZIV.MD", .{base}), .data = "x" }) catch unreachable;
     const hit = findInsensitive(a, io, base, "ziv.md") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("ZIV.MD", hit);
     try std.testing.expect(findInsensitive(a, io, base, "agents.md") == null);
@@ -418,8 +418,8 @@ test "syncExternal refreshes the fence but keeps the user section" {
 
     // Project root with a marker-fenced ziv.md + an AGENTS.md.
     const ts: u32 = @truncate(@as(u64, @bitCast(time_mod.nowMillis())));
-    const base = try std.fmt.allocPrint(a, "{s}/ziv_rules_sync_{d}", .{ time_mod.tmpRoot(), ts });
-    std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.ziv", .{base})) catch unreachable;
+    const base = try a.print("{s}/ziv_rules_sync_{d}", .{ time_mod.tmpRoot(), ts });
+    std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/.ziv", .{base})) catch unreachable;
     var saved_buf: [std.fs.max_path_bytes]u8 = undefined;
     const saved_len0 = std.process.currentPath(io, &saved_buf) catch return error.TestUnexpectedResult;
     const saved0 = try a.dupe(u8, saved_buf[0..saved_len0]);

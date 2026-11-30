@@ -134,7 +134,7 @@ fn errFromNode(node: c.TSNode, missing: bool) SyntaxError {
 /// 「确信正确就继续」防止模型在误报上空转烧回合。
 pub fn formatWarning(alloc: std.mem.Allocator, path: []const u8, e: *const SyntaxError) ?[]u8 {
     const short = std.fs.path.basename(path);
-    return std.fmt.allocPrint(alloc, "\n[语法检查] ⚠ {s}:{d}:{d} {s}（tree-sitter）。若该行确为合法语法（新语言特性可能是语法器盲区）可忽略，否则请修复", .{
+    return alloc.print("\n[语法检查] ⚠ {s}:{d}:{d} {s}（tree-sitter）。若该行确为合法语法（新语言特性可能是语法器盲区）可忽略，否则请修复", .{
         short, e.line, e.col, e.detailText(),
     }) catch null;
 }

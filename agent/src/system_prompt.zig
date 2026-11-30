@@ -95,7 +95,7 @@ pub fn buildSystemPrompt(allocator: std.mem.Allocator, custom: ?[]const u8, styl
     if (custom) |c| {
         // 自定义提示：风格段追加其后，不覆盖用户内容。
         base = if (concise) blk: {
-            const j = try std.fmt.allocPrint(allocator, "{s}{s}", .{ c, concise_append });
+            const j = try allocator.print("{s}{s}", .{ c, concise_append });
             joined = j;
             break :blk j;
         } else c;

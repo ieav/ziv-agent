@@ -29,7 +29,7 @@ pub fn findExecutable(allocator: std.mem.Allocator, name: []const u8) !?[]u8 {
             const full_path = if (sfx.len == 0)
                 try allocator.dupe(u8, joined)
             else
-                try std.fmt.allocPrint(allocator, "{s}{s}", .{ joined, sfx });
+                try allocator.print("{s}{s}", .{ joined, sfx });
             errdefer allocator.free(full_path);
 
             cwd.access(io, full_path, .{}) catch {

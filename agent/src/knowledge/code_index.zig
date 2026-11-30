@@ -103,7 +103,7 @@ fn matchExpr(alloc: std.mem.Allocator, pattern: []const u8) ?[]u8 {
     // Skip patterns with embedded quotes (rare in code search; avoid
     // escaping bugs entirely).
     if (std.mem.indexOfScalar(u8, pattern, '"') != null) return null;
-    return std.fmt.allocPrint(alloc, "\"{s}\"", .{pattern}) catch null;
+    return alloc.print("\"{s}\"", .{pattern}) catch null;
 }
 
 /// Deposit a successful full read. `contents` is the RAW file text.
@@ -125,7 +125,7 @@ pub fn upsertInto(alloc: std.mem.Allocator, db: *database_mod.Database, path: []
     const qpath = database_mod.Database.quoteString(a, path) catch return;
     // Fresh entry already indexed? Skip (idempotent upserts from repeats).
     {
-        const sql = std.fmt.allocPrint(a, "SELECT mtime_ns, size FROM code_files WHERE path = {s}", .{qpath}) catch return;
+        const sql = a.print("SELECT mtime_ns, size FROM code_files WHERE path = {s}", .{qpath}) catch return;
         var st = database_mod.Statement.prepare(a, db, sql) catch return;
         defer st.finalize();
         if (st.step() catch false) {
@@ -138,14 +138,14 @@ pub fn upsertInto(alloc: std.mem.Allocator, db: *database_mod.Database, path: []
     db.exec("BEGIN") catch return;
     var ok = true;
     {
-        const del1 = std.fmt.allocPrint(a, "DELETE FROM code_files WHERE path = {s}", .{qpath}) catch blk: {
+        const del1 = a.print("DELETE FROM code_files WHERE path = {s}", .{qpath}) catch blk: {
             ok = false;
             break :blk "";
         };
         if (ok) db.exec(del1) catch {
             ok = false;
         };
-        const del2 = std.fmt.allocPrint(a, "DELETE FROM code_lines WHERE path = {s}", .{qpath}) catch blk: {
+        const del2 = a.print("DELETE FROM code_lines WHERE path = {s}", .{qpath}) catch blk: {
             ok = false;
             break :blk "";
         };
@@ -163,7 +163,7 @@ pub fn upsertInto(alloc: std.mem.Allocator, db: *database_mod.Database, path: []
                 ok = false;
                 break;
             };
-            const ins = std.fmt.allocPrint(a, "INSERT INTO code_lines (body, path, lineno) VALUES ({s}, {s}, {d})", .{ qline, qpath, lineno }) catch {
+            const ins = a.print("INSERT INTO code_lines (body, path, lineno) VALUES ({s}, {s}, {d})", .{ qline, qpath, lineno }) catch {
                 ok = false;
                 break;
             };
@@ -173,7 +173,7 @@ pub fn upsertInto(alloc: std.mem.Allocator, db: *database_mod.Database, path: []
             };
         }
         if (ok) {
-            const insf = std.fmt.allocPrint(a, "INSERT INTO code_files (path, mtime_ns, size, line_count) VALUES ({s}, {d}, {d}, {d})", .{ qpath, mtime_ns, @as(i64, @intCast(size)), lineno }) catch blk: {
+            const insf = a.print("INSERT INTO code_files (path, mtime_ns, size, line_count) VALUES ({s}, {d}, {d}, {d})", .{ qpath, mtime_ns, @as(i64, @intCast(size)), lineno }) catch blk: {
                 ok = false;
                 break :blk "";
             };
@@ -217,7 +217,7 @@ pub fn queryFrom(alloc: std.mem.Allocator, io: std.Io, db: *database_mod.Databas
     }
     var stats = QueryStats{};
 
-    const sql = std.fmt.allocPrint(a,
+    const sql = a.print(
         // NOTE: the FTS5 table must NOT be aliased — `l MATCH ...` fails to
         // prepare on this sqlite build (bisected live); the bare table name
         // is the only working MATCH LHS here.
@@ -255,7 +255,7 @@ pub fn queryFrom(alloc: std.mem.Allocator, io: std.Io, db: *database_mod.Databas
 /// LIKE prefix with % suffix; "./src" and "src" both work.
 fn tryPrefix(a: std.mem.Allocator, prefix: []const u8) []const u8 {
     const trimmed = std.mem.trimEnd(u8, std.mem.trimStart(u8, prefix, "."), "/");
-    return std.fmt.allocPrint(a, "{s}%", .{trimmed}) catch "%";
+    return a.print("{s}%", .{trimmed}) catch "%";
 }
 
 fn freshOnDisk(io: std.Io, path: []const u8, mtime_ns: i64, size: i64) bool {

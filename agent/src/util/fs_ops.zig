@@ -129,7 +129,7 @@ test "ensureDir" {
 /// 不同,本函数接受调用方 io——调用点均在持 io 的路径上,省线程起停。
 /// 写败/rename 败原样上抛,残留 .tmp 尽力清理。
 pub fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8, alloc: std.mem.Allocator) !void {
-    const tmp = try std.fmt.allocPrint(alloc, "{s}.tmp", .{path});
+    const tmp = try alloc.print("{s}.tmp", .{path});
     defer alloc.free(tmp);
     std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{
         .sub_path = tmp,

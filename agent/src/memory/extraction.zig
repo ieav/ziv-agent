@@ -239,7 +239,7 @@ test "keyword extraction cuts an over-long sentence at a UTF-8 boundary" {
     const long_tail = try std.testing.allocator.alloc(u8, unit.len * reps);
     defer std.testing.allocator.free(long_tail);
     for (0..reps) |k| @memcpy(long_tail[k * unit.len ..][0..unit.len], unit);
-    const msg = try std.fmt.allocPrint(std.testing.allocator, "开头一句。{s}这里有一个 error 需要注意{s}。结尾一句。", .{ long_tail, long_tail });
+    const msg = try std.testing.allocator.print("开头一句。{s}这里有一个 error 需要注意{s}。结尾一句。", .{ long_tail, long_tail });
     defer std.testing.allocator.free(msg);
     const facts = try engine.extractFromMessage("user", msg);
     defer freeFacts(facts);

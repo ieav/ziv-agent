@@ -132,9 +132,9 @@ pub const ReflectionEngine = struct {
             else
                 0;
             const txt = if (window_start_ms > 0)
-                try std.fmt.allocPrint(self.allocator, "工具真实失败率 {d}%（窗口：近 {d} 轮 / 约 {d} 分钟，{d} 次失败；超时击杀与用户取消已剔除）。建议回看失败工具的输出定位具体原因。", .{ pct, recent_queries.len, span_min, recent_errors })
+                try self.allocator.print("工具真实失败率 {d}%（窗口：近 {d} 轮 / 约 {d} 分钟，{d} 次失败；超时击杀与用户取消已剔除）。建议回看失败工具的输出定位具体原因。", .{ pct, recent_queries.len, span_min, recent_errors })
             else
-                try std.fmt.allocPrint(self.allocator, "工具真实失败率 {d}%（窗口：本会话近 {d} 轮，{d} 次失败；超时击杀与用户取消已剔除）。建议回看失败工具的输出定位具体原因。", .{ pct, recent_queries.len, recent_errors });
+                try self.allocator.print("工具真实失败率 {d}%（窗口：本会话近 {d} 轮，{d} 次失败；超时击杀与用户取消已剔除）。建议回看失败工具的输出定位具体原因。", .{ pct, recent_queries.len, recent_errors });
             defer self.allocator.free(txt);
             try insights_buf.appendSlice(self.allocator, txt);
             actionable = true;

@@ -106,7 +106,7 @@ fn toolArgSummary(alloc: std.mem.Allocator, tool: []const u8, input: std.json.Va
         if (pick.len <= 2) return ""; // "{}"
     }
     const s = summarize(alloc, pick) catch return "";
-    return std.fmt.allocPrint(alloc, "({s})", .{s}) catch "";
+    return alloc.print("({s})", .{s}) catch "";
 }
 
 /// The "interesting" string arg for a call preview (command/path/pattern/

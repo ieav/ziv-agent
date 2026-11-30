@@ -255,7 +255,7 @@ fn runDispatch(
     var reg = runtime_registry.RuntimeRegistry.init(alloc);
     defer reg.deinit();
 
-    const base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{port});
+    const base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{port});
     defer alloc.free(base_url);
     var conc = concurrency;
     var ctx = agent_dispatch.DispatchCtx{
@@ -406,7 +406,7 @@ test "hybrid compact E2E: mock gateway summarizes, layout is three-tier" {
     var settings = config_mod.Settings{};
     settings.default_model = "gpt-mock-e2e"; // gpt- prefix → openai backend
     settings.api_keys.openai = "test-key";
-    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{port});
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{port});
     var switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer switcher.deinit();
 
@@ -533,7 +533,7 @@ fn runReflectionWithMockGate(
     var settings = config_mod.Settings{};
     settings.default_model = "gpt-mock-e2e";
     settings.api_keys.openai = "test-key";
-    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{port});
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{port});
     var switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer switcher.deinit();
     const prov = try switcher.getProvider();
@@ -609,7 +609,7 @@ test "bounded exit extraction: stalled gateway falls back within deadline" {
     var settings = config_mod.Settings{};
     settings.default_model = "gpt-mock-e2e";
     settings.api_keys.openai = "test-key";
-    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{port});
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{port});
     var switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer switcher.deinit();
 
@@ -685,7 +685,7 @@ test "summary breaker E2E: 3 failed summaries trip, success after cooldown reset
     var settings = config_mod.Settings{};
     settings.default_model = "gpt-mock-e2e";
     settings.api_keys.openai = "test-key";
-    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{fail_port});
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{fail_port});
     var switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer switcher.deinit();
 
@@ -752,7 +752,7 @@ test "summary breaker E2E: 3 failed summaries trip, success after cooldown reset
     const ok_port = ok_server.port;
     defer ok_server.running.store(false, .release);
 
-    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{ok_port});
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{ok_port});
     var ok_switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer ok_switcher.deinit();
 
@@ -796,7 +796,7 @@ test "bounded exit extraction: a worker that finishes after the deadline is reap
     var settings = config_mod.Settings{};
     settings.default_model = "gpt-mock-e2e";
     settings.api_keys.openai = "test-key";
-    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{server.port});
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
     var switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer switcher.deinit();
 
@@ -901,7 +901,7 @@ test "summary truncation E2E: a length-capped summary is retried with a larger c
     var settings = config_mod.Settings{};
     settings.default_model = "gpt-mock-e2e";
     settings.api_keys.openai = "test-key";
-    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{server.port});
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
     var switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer switcher.deinit();
 
@@ -952,7 +952,7 @@ test "summary truncation E2E: a summary that stays cut never replaces the histor
     var settings = config_mod.Settings{};
     settings.default_model = "gpt-mock-e2e";
     settings.api_keys.openai = "test-key";
-    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{server.port});
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
     var switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer switcher.deinit();
 
@@ -1017,7 +1017,7 @@ test "model switcher: retire/park cycle over pooled connections doesn't crash" {
     var settings = config_mod.Settings{};
     settings.default_model = "gpt-switch-a";
     settings.api_keys.openai = "test-key";
-    settings.api_keys.openai_base_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/v1", .{port});
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{port});
     var switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer switcher.deinit();
 

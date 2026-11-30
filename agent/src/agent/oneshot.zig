@@ -72,7 +72,7 @@ pub fn run(
         if (rules_mod.buildBlockText(alloc, &rstate)) |rextra| {
             defer alloc.free(rextra);
             if (sys_prompt) |sp| {
-                if (std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ sp, rextra })) |joined| {
+                if (alloc.print("{s}\n\n{s}", .{ sp, rextra })) |joined| {
                     sys_prompt = joined;
                     alloc.free(sp);
                 } else |_| {}

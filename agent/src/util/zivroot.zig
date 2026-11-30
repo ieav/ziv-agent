@@ -92,13 +92,13 @@ test "zivroot: nearest .ziv wins, cwd fallback, sub override" {
             _ = std.process.spawn(io, .{ .argv = &argv_buf }) catch {};
         }
     }
-    const root = try std.fmt.allocPrint(a, "{s}/proj", .{base});
-    const sub1 = try std.fmt.allocPrint(a, "{s}/sub", .{root});
-    const deep = try std.fmt.allocPrint(a, "{s}/deep", .{sub1});
+    const root = try a.print("{s}/proj", .{base});
+    const sub1 = try a.print("{s}/sub", .{root});
+    const deep = try a.print("{s}/deep", .{sub1});
     for ([_][]const u8{ root, sub1, deep }) |d| {
         std.Io.Dir.cwd().createDirPath(io, d) catch {};
     }
-    std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.ziv", .{root})) catch {};
+    std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/.ziv", .{root})) catch {};
 
     // 场景 1：cwd=deep → 锚到 proj（继承）。
     {
@@ -112,7 +112,7 @@ test "zivroot: nearest .ziv wins, cwd fallback, sub override" {
         try std.testing.expect(inherited);
     }
     // 场景 2：sub 自建 .ziv → 最近者胜（本地覆盖）。
-    std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/.ziv", .{sub1})) catch {};
+    std.Io.Dir.cwd().createDirPath(io, try a.print("{s}/.ziv", .{sub1})) catch {};
     {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const saved_len = std.process.currentPath(io, &cwd_buf) catch 0;

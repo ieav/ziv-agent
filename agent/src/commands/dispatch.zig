@@ -472,7 +472,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     const dir_abs = zivroot.sub(&db2, rel_dir);
                     std.Io.Dir.cwd().createDirPath(ctx.io, dir_abs) catch {};
                 }
-                const tmpl = std.fmt.allocPrint(allocator,
+                const tmpl = allocator.print(
                     \\---
                     \\name: {s}
                     \\description: 一句话说明这个技能做什么（必填——无它模型无法判断何时使用）
@@ -1305,7 +1305,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     defer labels.deinit(allocator);
                     for (list) |s2| {
                         const when = util_time.formatIso(allocator, s2.started_at) catch " ?";
-                        const line = std.fmt.allocPrint(allocator, "#{d} · {s} · {d} 轮 · {s}{s}", .{
+                        const line = allocator.print("#{d} · {s} · {d} 轮 · {s}{s}", .{
                             s2.id,
                             when,
                             s2.rounds,
@@ -1438,7 +1438,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // 只许清单内工具（空声明 = 不设限，老 skill 兼容）。arm 必须在
             // 全部可失败操作之后：中途失败 return 会绕过回合尾的 disarm，
             // 门就跨回合残留（下回合普通工具被误拒）。
-            const msg = std.fmt.allocPrint(allocator, "[Skill: {s}]\n{s}\n\nTask: {s}", .{
+            const msg = allocator.print("[Skill: {s}]\n{s}\n\nTask: {s}", .{
                 skill.name,
                 expanded,
                 if (task.len > 0) task else "follow the skill instructions",
@@ -1506,7 +1506,7 @@ fn runBgTasksMenu(w: *std.Io.Writer, r: *std.Io.Reader, file_writer: *std.Io.Fil
         defer alloc.free(items);
         for (snap, 0..) |s, i| {
             const state = if (s.running) "● 运行中" else if (s.signaled) "✗ 被杀" else "✓ 完成";
-            items[i] = std.fmt.allocPrint(alloc, "[#{d} {s} {d}s] {s}", .{ s.id, state, @divTrunc(s.elapsed_ms, 1000), truncFor(s.command, 44) }) catch continue;
+            items[i] = alloc.print("[#{d} {s} {d}s] {s}", .{ s.id, state, @divTrunc(s.elapsed_ms, 1000), truncFor(s.command, 44) }) catch continue;
         }
         items[snap.len] = "返回";
         defer for (items[0..snap.len]) |it| alloc.free(@constCast(it));

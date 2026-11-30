@@ -74,7 +74,7 @@ pub const SkillLoader = struct {
     }
 
     fn addProblem(self: *Self, dir_name: []const u8, comptime fmt: []const u8, args: anytype) void {
-        const reason = std.fmt.allocPrint(self.allocator, fmt, args) catch return;
+        const reason = self.allocator.print(fmt, args) catch return;
         const dir = self.allocator.dupe(u8, dir_name) catch {
             self.allocator.free(reason);
             return;
@@ -149,7 +149,7 @@ pub const SkillLoader = struct {
             const entry_opt = it.next(self.io) catch null;
             const entry = entry_opt orelse break;
             if (entry.kind != .directory) continue;
-            const skill_md = std.fmt.allocPrint(self.allocator, "{s}/{s}/SKILL.md", .{ root, entry.name }) catch continue;
+            const skill_md = self.allocator.print("{s}/{s}/SKILL.md", .{ root, entry.name }) catch continue;
             defer self.allocator.free(skill_md);
             const text = std.Io.Dir.cwd().readFileAlloc(self.io, skill_md, self.allocator, .limited(256 * 1024)) catch |e| {
                 if (env_mod.get("ZIV_SKILL_DEBUG") != null) std.debug.print("[skill] read fail {s}: {}\n", .{ skill_md, e });
@@ -354,19 +354,19 @@ test "SkillLoader discovers and dedupes by name (project wins)" {
     const io = io_state.io();
 
     // 0.17 has no Dir.realpath; use a unique absolute fixture dir instead.
-    const root = try std.fmt.allocPrint(std.testing.allocator, "{s}/ziv_skill_fixture_{d}", .{ time_mod.tmpRoot(), wincompat.pid() });
+    const root = try std.testing.allocator.print("{s}/ziv_skill_fixture_{d}", .{ time_mod.tmpRoot(), wincompat.pid() });
     defer std.testing.allocator.free(root);
     std.Io.Dir.cwd().createDirPath(io, root) catch {};
 
     // user skill
     {
-        const d = try std.fmt.allocPrint(std.testing.allocator, "{s}/skills/user-skill", .{root});
+        const d = try std.testing.allocator.print("{s}/skills/user-skill", .{root});
         defer std.testing.allocator.free(d);
-        const skills_dir = try std.fmt.allocPrint(std.testing.allocator, "{s}/skills", .{root});
+        const skills_dir = try std.testing.allocator.print("{s}/skills", .{root});
         defer std.testing.allocator.free(skills_dir);
         std.Io.Dir.createDirAbsolute(io, skills_dir, .default_dir) catch {};
         std.Io.Dir.createDirAbsolute(io, d, .default_dir) catch {};
-        const p = try std.fmt.allocPrint(std.testing.allocator, "{s}/skills/user-skill/SKILL.md", .{root});
+        const p = try std.testing.allocator.print("{s}/skills/user-skill/SKILL.md", .{root});
         defer std.testing.allocator.free(p);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = "---\nname: greet\ndescription: Say hi politely\n---\nBody: say hi.\n" });
     }
@@ -379,7 +379,7 @@ test "SkillLoader discovers and dedupes by name (project wins)" {
     defer std.Io.Dir.cwd().deleteDir(io, ".ziv/skills/proj-skill") catch {};
     defer std.Io.Dir.cwd().deleteDir(io, ".ziv/skills") catch {};
 
-    const user_root = try std.fmt.allocPrint(std.testing.allocator, "{s}/skills", .{root});
+    const user_root = try std.testing.allocator.print("{s}/skills", .{root});
     defer std.testing.allocator.free(user_root);
 
     var loader = SkillLoader.init(std.testing.allocator, io);
@@ -400,7 +400,7 @@ test "SkillLoader discovers and dedupes by name (project wins)" {
     try std.testing.expect(std.mem.indexOf(u8, manifest, "/greet:") != null);
 
     // fixture cleanup (recursive-by-hand: only what we created)
-    const rm = try std.fmt.allocPrint(std.testing.allocator, "{s}/user-skill/SKILL.md", .{user_root});
+    const rm = try std.testing.allocator.print("{s}/user-skill/SKILL.md", .{user_root});
     defer std.testing.allocator.free(rm);
     std.Io.Dir.deleteFileAbsolute(io, rm) catch {};
 }
@@ -489,13 +489,13 @@ test "reload drops stale skills and surfaces problems" {
     defer io_state.deinit();
     const io = io_state.io();
     const ts: u32 = @truncate(@as(u64, @bitCast(@import("../util/time.zig").nowMillis())));
-    const base = std.fmt.allocPrint(a, "{s}/ziv_skill_reload_{d}", .{ time_mod.tmpRoot(), ts }) catch unreachable;
-    const good_dir = std.fmt.allocPrint(a, "{s}/good", .{base}) catch unreachable;
-    const bad_dir = std.fmt.allocPrint(a, "{s}/bad", .{base}) catch unreachable;
+    const base = a.print("{s}/ziv_skill_reload_{d}", .{ time_mod.tmpRoot(), ts }) catch unreachable;
+    const good_dir = a.print("{s}/good", .{base}) catch unreachable;
+    const bad_dir = a.print("{s}/bad", .{base}) catch unreachable;
     std.Io.Dir.cwd().createDirPath(io, good_dir) catch unreachable;
     std.Io.Dir.cwd().createDirPath(io, bad_dir) catch unreachable;
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = std.fmt.allocPrint(a, "{s}/SKILL.md", .{good_dir}) catch unreachable, .data = "---\nname: good\ndescription: works\n---\n- step" }) catch unreachable;
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = std.fmt.allocPrint(a, "{s}/SKILL.md", .{bad_dir}) catch unreachable, .data = "---\nname: bad\ndescription:\n---\n- step" }) catch unreachable;
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = a.print("{s}/SKILL.md", .{good_dir}) catch unreachable, .data = "---\nname: good\ndescription: works\n---\n- step" }) catch unreachable;
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = a.print("{s}/SKILL.md", .{bad_dir}) catch unreachable, .data = "---\nname: bad\ndescription:\n---\n- step" }) catch unreachable;
     defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
 
     var loader = SkillLoader.init(std.testing.allocator, io);
@@ -504,7 +504,7 @@ test "reload drops stale skills and surfaces problems" {
     // Empty project root OUTSIDE base (a subdir of base would itself be
     // scanned as a pack without SKILL.md — found live): without this
     // override the test would also scan the HOST's real .ziv/skills.
-    const empty_root = std.fmt.allocPrint(a, "{s}_empty", .{base}) catch unreachable;
+    const empty_root = a.print("{s}_empty", .{base}) catch unreachable;
     std.Io.Dir.cwd().createDirPath(io, empty_root) catch unreachable;
     defer std.Io.Dir.cwd().deleteTree(io, empty_root) catch {};
     loader.project_dir_override = empty_root;

@@ -62,7 +62,7 @@ pub fn create(allocator: std.mem.Allocator, path: []const u8) !*LockFile {
 
 test "LockFile acquire/release" {
     const alloc = std.testing.allocator;
-    const path = try std.fmt.allocPrint(alloc, "{s}/ziv_test_lock", .{time_mod.tmpRoot()});
+    const path = try alloc.print("{s}/ziv_test_lock", .{time_mod.tmpRoot()});
     defer alloc.free(path);
     var lock = LockFile{
         .path = path,

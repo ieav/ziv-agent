@@ -549,7 +549,7 @@ pub const OllamaProvider = struct {
                 else => break :blk std.json.Value{ .object = .empty },
             }
         };
-        const id = std.fmt.allocPrint(a, "ot_{d}", .{seq}) catch return null;
+        const id = a.print("ot_{d}", .{seq}) catch return null;
         return .{ .id = id, .name = name.string, .input = input };
     }
 

@@ -25,7 +25,7 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, _: std.Io) anyer
         defer alloc.free(snap);
         // 格式化结果直接作为输出返回（修复批 C1：此前 ok(allocPrint) 再 dupe
         // 一份，REPL 的进程级分配器下前者永不释放）。
-        return .{ .output = try std.fmt.allocPrint(alloc, "Session notes ({d} bytes):\n{s}", .{ snap.len, snap }) };
+        return .{ .output = try alloc.print("Session notes ({d} bytes):\n{s}", .{ snap.len, snap }) };
     }
     if (std.mem.eql(u8, action, "clear")) {
         notes.clear();
@@ -41,12 +41,12 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, _: std.Io) anyer
             // 修复批 C7：区分"这一条太长"与"便签满了"——同一句报文里数字
             // 自相矛盾（存 1 字节也报 full 0/4096）。
             const msg: []const u8 = if (text.len > notes.NOTES_CAP)
-                try std.fmt.allocPrint(alloc, "SessionNotes: this text alone is {d} bytes — over the {d}-byte notes cap. Shorten it or keep only the essentials.", .{ text.len, notes.NOTES_CAP })
+                try alloc.print("SessionNotes: this text alone is {d} bytes — over the {d}-byte notes cap. Shorten it or keep only the essentials.", .{ text.len, notes.NOTES_CAP })
             else
-                try std.fmt.allocPrint(alloc, "SessionNotes: the notes are full ({d}/{d} bytes). Use action 'set' to replace them with a condensed version.", .{ result.len, notes.NOTES_CAP });
+                try alloc.print("SessionNotes: the notes are full ({d}/{d} bytes). Use action 'set' to replace them with a condensed version.", .{ result.len, notes.NOTES_CAP });
             return .{ .output = msg, .is_error = true };
         }
-        return .{ .output = try std.fmt.allocPrint(alloc, "Session notes {s} ({d} bytes kept). They are shown back to you on every turn and survive context compaction.", .{ if (is_set) @as([]const u8, "replaced") else "updated", result.len }) };
+        return .{ .output = try alloc.print("Session notes {s} ({d} bytes kept). They are shown back to you on every turn and survive context compaction.", .{ if (is_set) @as([]const u8, "replaced") else "updated", result.len }) };
     }
     return .{ .output = try alloc.dupe(u8, "SessionNotes: unknown action — use append | set | read | clear."), .is_error = true };
 }
@@ -92,7 +92,7 @@ test "SessionNotes: append default, read, set, clear, and rejects" {
     // 单条超限：报"这条太长"，不是"便签满了 0/4096"（C7）。
     const huge = a.alloc(u8, notes.NOTES_CAP + 1) catch return error.TestUnexpectedResult;
     @memset(huge, 'n');
-    const json = std.fmt.allocPrint(a, "{{\"action\":\"set\",\"text\":\"{s}\"}}", .{huge}) catch return error.TestUnexpectedResult;
+    const json = a.print("{{\"action\":\"set\",\"text\":\"{s}\"}}", .{huge}) catch return error.TestUnexpectedResult;
     r = try call(a, json);
     try std.testing.expect(r.is_error);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "alone is") != null);

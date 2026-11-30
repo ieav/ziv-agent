@@ -1353,7 +1353,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 if (swap_needed) {
                     // A trailing user message needs an explicit "reference,
                     // not a new request" frame so the model doesn't answer it.
-                    const wrapped = std.fmt.allocPrint(allocator, "{s}{s}", .{ code_context_wrap_prefix, raw }) catch null;
+                    const wrapped = allocator.print("{s}{s}", .{ code_context_wrap_prefix, raw }) catch null;
                     if (wrapped) |wtxt| {
                         if (code_block) |cb| allocator.free(cb);
                         code_block = wtxt;
@@ -1374,11 +1374,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             const has_list = read_list != null;
             const combined: ?[]u8 = blk: {
                 if (code_part.len > 0 and has_list) {
-                    break :blk std.fmt.allocPrint(allocator, "{s}\nRecently read files (re-read with FileRead offset/limit to recall — repeats are cached):\n{s}", .{ code_part, read_list.? }) catch null;
+                    break :blk allocator.print("{s}\nRecently read files (re-read with FileRead offset/limit to recall — repeats are cached):\n{s}", .{ code_part, read_list.? }) catch null;
                 } else if (code_part.len > 0) {
                     break :blk allocator.dupe(u8, code_part) catch null;
                 } else if (has_list) {
-                    break :blk std.fmt.allocPrint(allocator, "Reference context for the current session — not a new request.\nRecently read files (re-read with FileRead offset/limit to recall — repeats are cached):\n{s}", .{read_list.?}) catch null;
+                    break :blk allocator.print("Reference context for the current session — not a new request.\nRecently read files (re-read with FileRead offset/limit to recall — repeats are cached):\n{s}", .{read_list.?}) catch null;
                 }
                 break :blk null;
             };
@@ -1393,7 +1393,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             if (related_part.len > 0) {
                 const base: []const u8 = full orelse "";
                 const lead: []const u8 = if (base.len > 0) "\n" else "";
-                if (std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ base, lead, related_part })) |joined| {
+                if (allocator.print("{s}{s}{s}", .{ base, lead, related_part })) |joined| {
                     if (full) |old| allocator.free(old);
                     full = joined;
                 } else |_| {}
@@ -1630,7 +1630,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             defer if (iter_tail) |t| allocator.free(t);
             if (session_notes_mod.overlayText(allocator)) |fresh_notes| {
                 if (overlay_text) |ot| {
-                    if (std.fmt.allocPrint(allocator, "{s}\n{s}", .{ ot, fresh_notes })) |joined| {
+                    if (allocator.print("{s}\n{s}", .{ ot, fresh_notes })) |joined| {
                         iter_tail = joined;
                         allocator.free(fresh_notes);
                     } else |_| {

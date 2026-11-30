@@ -37,7 +37,7 @@ pub const McpConfig = struct {
         const env_mod = @import("../util/env.zig");
         const home = env_mod.homeDir() orelse return error.NoHome;
         _ = self;
-        return std.fmt.allocPrint(std.heap.page_allocator, "{s}/.config/ziv/mcp.json", .{home});
+        return std.heap.page_allocator.print("{s}/.config/ziv/mcp.json", .{home});
     }
 
     pub fn load(self: *Self) void {

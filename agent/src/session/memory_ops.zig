@@ -1900,7 +1900,7 @@ fn collectCandidates(
 pub fn sessionNotesForExtraction(alloc: std.mem.Allocator) ?[]u8 {
     const notes = session_notes.snapshot(alloc) orelse return null;
     defer alloc.free(notes);
-    return std.fmt.allocPrint(alloc, "[assistant notes — the decisions, confirmed facts and next steps the assistant kept for this session]\n{s}\n", .{notes}) catch null;
+    return alloc.print("[assistant notes — the decisions, confirmed facts and next steps the assistant kept for this session]\n{s}\n", .{notes}) catch null;
 }
 
 /// 每回合的按问题检索（2026-11-27 记忆修复批次 #10）：全库 → 与当前消息的
@@ -2044,7 +2044,7 @@ pub fn deferSessionExtraction(alloc: std.mem.Allocator, io: std.Io, history: []c
     };
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.fmt.bufPrint(&name_buf, "{s}/{d}.txt", .{ pendingDir(&pd_buf), nextArchiveStem(io, pendingDir(&pd_buf), util_time.nowMillis()) }) catch return .failed;
-    const body = std.fmt.allocPrint(alloc, "{s}", .{tr}) catch return .failed;
+    const body = alloc.print("{s}", .{tr}) catch return .failed;
     defer alloc.free(body);
     // 原子落盘(2026-11-22 RCA 场景 6 收尾):退出瞬间崩溃在 truncate+写
     // 中间会留下半截转录,补提解析失败白占 fails 重试配额。
@@ -2514,7 +2514,7 @@ pub fn spawnPendingExtraction(cfg: BackgroundLlmConfig, alloc: std.mem.Allocator
     // **不带目录的文件名主干**：worker 侧的附带文件名（.fails / .retry /
     // .gaveup）写进固定大小的小缓冲，带上目录就放不下（复审 K-3 落地时踩过：
     // 暂缓文件静默写不出，单测传的是裸 stem 没发现，端到端才现形）。
-    const base = std.fmt.allocPrint(alloc, "{s}/{s}", .{ pendingDir(&pdir_buf), nw[0 .. nw.len - ".txt".len] }) catch {
+    const base = alloc.print("{s}/{s}", .{ pendingDir(&pdir_buf), nw[0 .. nw.len - ".txt".len] }) catch {
         deinit_cfg(cfg, alloc);
         return;
     };
@@ -4476,7 +4476,7 @@ const TestDb = struct {
     path: []u8,
 
     fn open(alloc: std.mem.Allocator, tag: []const u8) !@This() {
-        const path = try std.fmt.allocPrint(alloc, "{s}/ziv_memops_{s}_{d}.db", .{ util_time.tmpRoot(), tag, util_time.nowMillis() });
+        const path = try alloc.print("{s}/ziv_memops_{s}_{d}.db", .{ util_time.tmpRoot(), tag, util_time.nowMillis() });
         errdefer alloc.free(path);
         var db = try database_mod.Database.init(alloc, path);
         errdefer db.deinit();
@@ -5163,7 +5163,7 @@ const PendingFixture = struct {
         const saved_len = try std.process.currentPath(io, &saved_buf);
         const saved = try alloc.dupe(u8, saved_buf[0..saved_len]);
         errdefer alloc.free(saved);
-        const scratch = try std.fmt.allocPrint(alloc, "{s}/ziv_pending_{s}_{d}", .{ util_time.tmpRoot(), tag, util_time.nowMillis() });
+        const scratch = try alloc.print("{s}/ziv_pending_{s}_{d}", .{ util_time.tmpRoot(), tag, util_time.nowMillis() });
         errdefer alloc.free(scratch);
         try std.Io.Dir.cwd().createDirPath(io, scratch);
         errdefer std.Io.Dir.cwd().deleteTree(io, scratch) catch {};

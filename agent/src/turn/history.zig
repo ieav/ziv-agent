@@ -1177,7 +1177,7 @@ test "compactHistoryImpl repairs tool pairing after the phi cut" {
         q[0] = .{ .text = try alloc.dupe(u8, "question") };
         try history.append(alloc, .{ .role = .user, .content = q, .timestamp = 0 });
 
-        const id = try std.fmt.allocPrint(alloc, "call_{d}", .{i});
+        const id = try alloc.print("call_{d}", .{i});
         const tu = try alloc.alloc(llm.ContentBlock, 1);
         tu[0] = .{ .tool_use = .{ .id = id, .name = try alloc.dupe(u8, "Bash"), .input = .null } };
         try history.append(alloc, .{ .role = .assistant, .content = tu, .timestamp = 0 });

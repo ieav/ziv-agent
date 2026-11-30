@@ -44,10 +44,10 @@ pub fn execute(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: std.jso
     // 后移，跨回合按 n 续读可能静默读到别的输出）。
     const rec = if (id_field) |id|
         log.recallableByHandle(id) orelse
-            return fail(try std.fmt.allocPrint(alloc, "ToolRecall: no tool call with id \"{s}\" in this session — call list=true to see the current ids.", .{id}))
+            return fail(try alloc.print("ToolRecall: no tool call with id \"{s}\" in this session — call list=true to see the current ids.", .{id}))
     else
         log.recallableAt(@intCast(@max(n_field.?, 1))) orelse
-            return fail(try std.fmt.allocPrint(alloc, "ToolRecall: no tool call #{d} — this session has {d} recallable call(s).", .{ @max(n_field.?, 1), total }));
+            return fail(try alloc.print("ToolRecall: no tool call #{d} — this session has {d} recallable call(s).", .{ @max(n_field.?, 1), total }));
 
     const body = rec.output;
     var start: usize = @intCast(@max(registry.getIntField(input, "offset") orelse 0, 0));
@@ -68,7 +68,7 @@ pub fn execute(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: std.jso
     else
         body[start..end];
     const more: []const u8 = if (remaining > 0)
-        try std.fmt.allocPrint(alloc, "\n[… more: {d} bytes — pass offset={d}]\n", .{ remaining, end })
+        try alloc.print("\n[… more: {d} bytes — pass offset={d}]\n", .{ remaining, end })
     else
         "";
     defer if (more.len > 0) alloc.free(more);
@@ -76,7 +76,7 @@ pub fn execute(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: std.jso
     // 自己的 op_id（每条记录唯一）——不是 provider 的 tool_use_id（复审
     // I-1：Ollama 每个回合都从 ot_0 重新编号，拿它当稳定句柄会静默取错）。
     var hbuf: [op_log.OperationLog.RECALL_ID_HEX]u8 = undefined;
-    return .{ .output = try std.fmt.allocPrint(alloc, "[ToolRecall id={s} · {s} · bytes {d}–{d} of {d}]\n{s}{s}", .{
+    return .{ .output = try alloc.print("[ToolRecall id={s} · {s} · bytes {d}–{d} of {d}]\n{s}{s}", .{
         op_log.OperationLog.recallHandle(rec, &hbuf), rec.tool_name, start, end, body.len, body_text, more,
     }) };
 }
@@ -161,10 +161,10 @@ test "ToolRecall: list, read by n, page with offset, reject unknown n" {
     try std.testing.expect(!std.mem.eql(u8, h_bash, h_grep));
 
     // 按句柄取：跨回合不漂移；句柄优先于 n。
-    r = try call(alloc, a, &log, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{h_bash}));
+    r = try call(alloc, a, &log, try a.print("{{\"id\":\"{s}\"}}", .{h_bash}));
     try std.testing.expect(std.mem.startsWith(u8, r.output, "[ToolRecall id="));
     try std.testing.expect(std.mem.indexOf(u8, r.output, " · Bash · bytes 0–12000 of 50000]\nSTART") != null);
-    r = try call(alloc, a, &log, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"n\":2}}", .{h_bash}));
+    r = try call(alloc, a, &log, try a.print("{{\"id\":\"{s}\",\"n\":2}}", .{h_bash}));
     try std.testing.expect(std.mem.indexOf(u8, r.output, " · Bash ·") != null);
     r = try call(alloc, a, &log, "{\"id\":\"call_nope\"}");
     try std.testing.expect(r.is_error);
@@ -172,7 +172,7 @@ test "ToolRecall: list, read by n, page with offset, reject unknown n" {
 
     // 第 2 近：短输出整份返回；头行里的句柄与列表一致。
     r = try call(alloc, a, &log, "{\"n\":2}");
-    const head = try std.fmt.allocPrint(a, "[ToolRecall id={s} · Grep · bytes 0–12 of 12]", .{h_grep});
+    const head = try a.print("[ToolRecall id={s} · Grep · bytes 0–12 of 12]", .{h_grep});
     try std.testing.expect(std.mem.startsWith(u8, r.output, head));
     try std.testing.expect(std.mem.indexOf(u8, r.output, "hit: 1 match") != null);
     try std.testing.expect(std.mem.indexOf(u8, r.output, "more") == null);
@@ -188,10 +188,10 @@ test "ToolRecall: list, read by n, page with offset, reject unknown n" {
     try std.testing.expect(std.mem.indexOf(u8, r.output, "bytes 40000–50000 of 50000") != null);
     try std.testing.expect(std.mem.endsWith(u8, r.output, "END!!"));
     // offset 越过末尾：有解释，不是空页（B9）。
-    r = try call(alloc, a, &log, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"offset\":999}}", .{h_grep}));
+    r = try call(alloc, a, &log, try a.print("{{\"id\":\"{s}\",\"offset\":999}}", .{h_grep}));
     try std.testing.expect(std.mem.indexOf(u8, r.output, "past the end") != null);
     // limit ≤ 0 不再被夹成 1（B9）：下限 256。
-    r = try call(alloc, a, &log, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"limit\":0}}", .{h_grep}));
+    r = try call(alloc, a, &log, try a.print("{{\"id\":\"{s}\",\"limit\":0}}", .{h_grep}));
     try std.testing.expect(std.mem.indexOf(u8, r.output, "hit: 1 match") != null);
 
     // 多字节：12000 字节的切口回退到 UTF-8 边界，返回的那一页是合法 UTF-8。
@@ -284,10 +284,10 @@ test "ToolRecall handles are log-owned: identical provider ids still resolve to 
     const h_first = r.output[second_id .. second_id + op_log.OperationLog.RECALL_ID_HEX];
     try std.testing.expect(!std.mem.eql(u8, h_first, h_second));
     // 两次调用的 provider id 相同——按句柄取必须各归各。
-    const r1 = try call(&log, a, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{h_first}));
+    const r1 = try call(&log, a, try a.print("{{\"id\":\"{s}\"}}", .{h_first}));
     try std.testing.expect(std.mem.indexOf(u8, r1.output, "FIRST-TURN-OUTPUT") != null);
     try std.testing.expect(std.mem.indexOf(u8, r1.output, "SECOND-TURN-OUTPUT") == null);
-    const r2 = try call(&log, a, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{h_second}));
+    const r2 = try call(&log, a, try a.print("{{\"id\":\"{s}\"}}", .{h_second}));
     try std.testing.expect(std.mem.indexOf(u8, r2.output, "SECOND-TURN-OUTPUT") != null);
     // provider 的 id 不是句柄：按它取报错，而不是静默取到其中一次。
     const r3 = try call(&log, a, "{\"id\":\"ot_0\"}");
@@ -324,7 +324,7 @@ test "ToolRecall pages back to a UTF-8 boundary at the START offset too (B9)" {
         }
     }.run;
 
-    const r = try call(&log, a, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"offset\":5,\"limit\":600}}", .{handle}));
+    const r = try call(&log, a, try a.print("{{\"id\":\"{s}\",\"offset\":5,\"limit\":600}}", .{handle}));
     const ps = (std.mem.indexOf(u8, r.output, "]\n") orelse return error.TestUnexpectedResult) + 2;
     const pe = std.mem.indexOfPos(u8, r.output, ps, "\n[… more") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, r.output, "bytes 4–") != null);
@@ -333,7 +333,7 @@ test "ToolRecall pages back to a UTF-8 boundary at the START offset too (B9)" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(r.output[ps..pe]));
 
     // 对照：offset=7 本来就在字符边界上，页首就是"中a中"。
-    const r2 = try call(&log, a, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"offset\":7,\"limit\":600}}", .{handle}));
+    const r2 = try call(&log, a, try a.print("{{\"id\":\"{s}\",\"offset\":7,\"limit\":600}}", .{handle}));
     try std.testing.expect(std.mem.indexOf(u8, r2.output, "bytes 7–") != null);
     const ps2 = (std.mem.indexOf(u8, r2.output, "]\n") orelse return error.TestUnexpectedResult) + 2;
     try std.testing.expectEqualSlices(u8, body[7 .. 7 + 21], r2.output[ps2 .. ps2 + 21]);

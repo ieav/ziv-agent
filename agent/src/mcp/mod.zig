@@ -129,7 +129,7 @@ test "MCP HTTP transport: initialize, tools/list, tools/call" {
     defer io_state.deinit();
     const io = io_state.io();
 
-    const url = try std.fmt.allocPrint(std.testing.allocator, "http://127.0.0.1:{s}/mcp", .{port_str});
+    const url = try std.testing.allocator.print("http://127.0.0.1:{s}/mcp", .{port_str});
     defer std.testing.allocator.free(url);
 
     const t = try http.HttpTransport.spawn(std.testing.allocator, io, url);

@@ -333,7 +333,7 @@ pub fn executeWithCtx(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: 
     // 这个坑从"理论"变"现实"）——拼一行提示让它分批。
     if (tasks.items.len > n) {
         const dropped = tasks.items.len - n;
-        const note = std.fmt.allocPrint(alloc, "{s}\n(超出单次上限 {d}：后 {d} 个任务未执行——请分批派发)\n", .{ tr.output, MAX_SUBAGENTS, dropped }) catch return tr;
+        const note = alloc.print("{s}\n(超出单次上限 {d}：后 {d} 个任务未执行——请分批派发)\n", .{ tr.output, MAX_SUBAGENTS, dropped }) catch return tr;
         alloc.free(tr.output);
         return registry.ToolResult{ .output = note };
     }

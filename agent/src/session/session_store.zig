@@ -90,7 +90,7 @@ pub const SessionStore = struct {
         defer self.alloc.free(qcwd);
         const qmodel = database_mod.Database.quoteString(self.alloc, model) catch return error.SessionSqlFailed;
         defer self.alloc.free(qmodel);
-        const q = std.fmt.allocPrint(self.alloc,
+        const q = self.alloc.print(
             "INSERT INTO ziv_sessions (started_at, cwd, model, permission_mode) VALUES ({d}, {s}, {s}, '{s}')",
             .{ util_time.nowMillis(), qcwd, qmodel, @tagName(mode) },
         ) catch return error.SessionSqlFailed;
@@ -122,7 +122,7 @@ pub const SessionStore = struct {
         // is rare; the write amplification is fine). /undo's ghost rows
         // (reverted turns haunting the next resume) vanish with it.
         if (history.len < self.persisted) {
-            const del = std.fmt.allocPrint(self.alloc, "DELETE FROM ziv_session_messages WHERE session_id={d}", .{self.session_id}) catch return;
+            const del = self.alloc.print("DELETE FROM ziv_session_messages WHERE session_id={d}", .{self.session_id}) catch return;
             defer self.alloc.free(del);
             self.db.exec("BEGIN") catch return;
             self.db.exec(del) catch {
@@ -149,7 +149,7 @@ pub const SessionStore = struct {
                 break;
             };
             defer self.alloc.free(qjson);
-            const q = std.fmt.allocPrint(self.alloc,
+            const q = self.alloc.print(
                 "INSERT OR REPLACE INTO ziv_session_messages (session_id, seq, role, content_json, ts) VALUES ({d}, {d}, '{s}', {s}, {d})",
                 .{ self.session_id, seq, role, qjson, msg.timestamp },
             ) catch {
@@ -172,7 +172,7 @@ pub const SessionStore = struct {
                     const head = b.text[0..cut];
                     const qhead = database_mod.Database.quoteString(self.alloc, head) catch break;
                     defer self.alloc.free(qhead);
-                    const uq = std.fmt.allocPrint(self.alloc,
+                    const uq = self.alloc.print(
                         "UPDATE ziv_sessions SET first_line={s} WHERE id={d} AND first_line IS NULL",
                         .{ qhead, self.session_id },
                     ) catch break;
@@ -207,7 +207,7 @@ pub const SessionStore = struct {
     pub fn markExit(self: *SessionStore, clean: bool) void {
         if (self.exit_marked) return;
         self.exit_marked = true;
-        const q = std.fmt.allocPrint(self.alloc,
+        const q = self.alloc.print(
             "UPDATE ziv_sessions SET ended_at={d}, clean_exit={d} WHERE id={d}",
             .{ util_time.nowMillis(), @as(u8, if (clean) 1 else 0), self.session_id },
         ) catch return;
@@ -225,7 +225,7 @@ pub const SessionStore = struct {
         // The startup row the user abandoned by resuming: if nothing ever
         // flushed into it, DELETE it — a perpetual "#N · 0 轮 · (无消息)"
         // entry in every later listing is pure noise.
-        const cleanup = std.fmt.allocPrint(self.alloc,
+        const cleanup = self.alloc.print(
             "DELETE FROM ziv_sessions WHERE id={d} AND NOT EXISTS " ++
                 "(SELECT 1 FROM ziv_session_messages WHERE session_id={d})",
             .{ self.session_id, self.session_id },
@@ -237,7 +237,7 @@ pub const SessionStore = struct {
         self.session_id = session_id;
         self.persisted = persisted;
         self.exit_marked = false;
-        const q = std.fmt.allocPrint(self.alloc,
+        const q = self.alloc.print(
             "UPDATE ziv_sessions SET ended_at=NULL, clean_exit=0 WHERE id={d}",
             .{session_id},
         ) catch return;
@@ -278,7 +278,7 @@ pub fn listRecent(alloc: std.mem.Allocator, db: *database_mod.Database, limit: u
         for (out.items) |*s| freeInfo(alloc, s.*);
         out.deinit(alloc);
     }
-    const sql = try std.fmt.allocPrint(alloc,
+    const sql = try alloc.print(
         "SELECT s.id, s.started_at, s.ended_at, s.clean_exit, s.model, s.permission_mode, s.first_line, " ++
             "(SELECT COUNT(*) FROM ziv_session_messages m WHERE m.session_id=s.id) AS rounds " ++
             "FROM ziv_sessions s ORDER BY s.id DESC LIMIT {d}",
@@ -362,7 +362,7 @@ pub fn loadMessages(alloc: std.mem.Allocator, db: *database_mod.Database, sessio
     }
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const sql = try std.fmt.allocPrint(alloc,
+    const sql = try alloc.print(
         "SELECT role, content_json FROM ziv_session_messages WHERE session_id={d} ORDER BY seq",
         .{session_id},
     );
@@ -381,7 +381,7 @@ pub fn loadMessages(alloc: std.mem.Allocator, db: *database_mod.Database, sessio
 pub fn metaOf(alloc: std.mem.Allocator, db: *database_mod.Database, session_id: i64) !SessionMeta {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const sql = try std.fmt.allocPrint(alloc, "SELECT model, permission_mode FROM ziv_sessions WHERE id={d}", .{session_id});
+    const sql = try alloc.print("SELECT model, permission_mode FROM ziv_sessions WHERE id={d}", .{session_id});
     defer alloc.free(sql);
     var st = try database_mod.Statement.prepare(arena.allocator(), db, sql);
     defer st.finalize();

@@ -131,7 +131,7 @@ const headless_system_prompt =
 pub fn run(cfg: SubagentConfig) SubagentResult {
     var err_buf: ?[]u8 = null;
     const res = runInner(cfg) catch |e| blk: {
-        err_buf = std.fmt.allocPrint(cfg.alloc, "subagent failed: {s}", .{@errorName(e)}) catch null;
+        err_buf = cfg.alloc.print("subagent failed: {s}", .{@errorName(e)}) catch null;
         break :blk SubagentResult{ .summary = err_buf.?, .turns_used = 0, .tool_calls = 0, .err = true };
     };
     if (err_buf != null) return res; // summary already the error text
@@ -272,7 +272,7 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
             }
             tool_calls += 1;
             const out = executeWhitelisted(cfg, tu) catch |e| blk: {
-                break :blk std.fmt.allocPrint(alloc, "tool error: {s}", .{@errorName(e)}) catch "tool error";
+                break :blk alloc.print("tool error: {s}", .{@errorName(e)}) catch "tool error";
             };
             // fix #5（2026-11-15）：与主循环同一顶帽+截断标记。子代理的
             // 工具结果原先全文进历史——FileRead 一个大文件就让下一轮
@@ -292,7 +292,7 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
     // 「进行到这里」，不再是凭空蒸发。write 型 dispatch 的文件改动已落
     // 盘，这份兜底摘要是主 agent 核对产出的唯一线索。
     if (last_text) |lt| {
-        const summary = try std.fmt.allocPrint(alloc, "(turn limit reached: {d} turns, {d} tool calls — last output below, work may be incomplete)\n{s}", .{ cfg.max_turns, tool_calls, lt });
+        const summary = try alloc.print("(turn limit reached: {d} turns, {d} tool calls — last output below, work may be incomplete)\n{s}", .{ cfg.max_turns, tool_calls, lt });
         return .{ .summary = summary, .turns_used = cfg.max_turns, .tool_calls = tool_calls, .tokens_in = tokens_in, .tokens_out = tokens_out };
     }
     return .{ .summary = try alloc.dupe(u8, "(turn limit reached: no assistant text produced — work incomplete, nothing to report)"), .turns_used = cfg.max_turns, .tool_calls = tool_calls, .tokens_in = tokens_in, .tokens_out = tokens_out };
@@ -382,7 +382,7 @@ fn foldStaleResults(messages: []llm.Message, alloc: std.mem.Allocator, keep_resu
                     const body = b.tool_result.content;
                     var head = @min(body.len, FOLD_HEAD);
                     while (head > 0 and head < body.len and (body[head] & 0xC0) == 0x80) head -= 1;
-                    const marker = std.fmt.allocPrint(alloc, "{s}\n[已折叠：原 {d} B，保留前 {d} B — 需要全文请重新调用相应工具]", .{ body[0..head], body.len, head }) catch {
+                    const marker = alloc.print("{s}\n[已折叠：原 {d} B，保留前 {d} B — 需要全文请重新调用相应工具]", .{ body[0..head], body.len, head }) catch {
                         nb[bi] = b;
                         bi += 1;
                         continue;
@@ -583,9 +583,9 @@ fn executeWhitelisted(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) ![]u8 
         .allow => {},
         .ask => |a| {
             const why = if (cfg.perm_ctx != null) "non-interactive" else "subagents are read-only";
-            return std.fmt.allocPrint(alloc, "permission denied ({s}): {s}", .{ why, a.message });
+            return alloc.print("permission denied ({s}): {s}", .{ why, a.message });
         },
-        .deny => |d| return std.fmt.allocPrint(alloc, "permission denied: {s}", .{d.message}),
+        .deny => |d| return alloc.print("permission denied: {s}", .{d.message}),
     }
     // M6 Hooks：与 REPL 同一条纪律（权限 → Pre → 执行 → Post）——钩子对
     // 子代理/oneshot 的工具调用同样生效（全局配置，回合边界换装）。

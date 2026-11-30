@@ -74,7 +74,7 @@ pub fn start(
 ) !u32 {
     ensureCleanup();
     const id = next_id.fetchAdd(1, .monotonic);
-    const path = try std.fmt.allocPrint(alloc, ".ziv/tasks/{d}.log", .{id});
+    const path = try alloc.print(".ziv/tasks/{d}.log", .{id});
     errdefer alloc.free(path);
 
     const t = try alloc.create(Task);

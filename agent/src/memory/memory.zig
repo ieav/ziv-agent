@@ -226,7 +226,7 @@ pub const MemorySystem = struct {
 };
 
 fn openTestDb(alloc: std.mem.Allocator, tag: []const u8) !struct { db: database.Database, path: []u8 } {
-    const path = try std.fmt.allocPrint(alloc, "/tmp/ziv_memsys_{s}_{d}.db", .{ tag, time_mod.nowMillis() });
+    const path = try alloc.print("/tmp/ziv_memsys_{s}_{d}.db", .{ tag, time_mod.nowMillis() });
     errdefer alloc.free(path);
     var db = try database.Database.init(alloc, path);
     errdefer db.deinit();

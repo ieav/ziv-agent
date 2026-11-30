@@ -95,7 +95,7 @@ pub const McpSession = struct {
         errdefer t.close(io);
         defer handshake_done.store(true, .release);
 
-        const init_params = try std.fmt.allocPrint(self.allocator, "{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"ziv\",\"version\":\"{s}\"}}}}", .{ mod.protocol_version, version_mod.version });
+        const init_params = try self.allocator.print("{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"ziv\",\"version\":\"{s}\"}}}}", .{ mod.protocol_version, version_mod.version });
         defer self.allocator.free(init_params);
         const init_id = try t.sendRequest(io, "initialize", init_params);
 
@@ -137,7 +137,7 @@ pub const McpSession = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
 
-        const init_params = try std.fmt.allocPrint(arena.allocator(), "{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"ziv\",\"version\":\"{s}\"}}}}", .{ mod.protocol_version, version_mod.version });
+        const init_params = try arena.allocator().print("{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"ziv\",\"version\":\"{s}\"}}}}", .{ mod.protocol_version, version_mod.version });
         const init_reply = (try t.roundTrip(arena.allocator(), "initialize", init_params)) orelse return error.HandshakeFailed;
         if (init_reply.err != null) return error.HandshakeFailed;
         const a = self.allocator;
@@ -248,9 +248,9 @@ pub const McpSession = struct {
         self.call_mutex.lockUncancelable(io);
         defer self.call_mutex.unlock(io);
         const params = if (args_json) |args|
-            try std.fmt.allocPrint(arena, "{{\"name\":\"{s}\",\"arguments\":{s}}}", .{ tool, args })
+            try arena.print("{{\"name\":\"{s}\",\"arguments\":{s}}}", .{ tool, args })
         else
-            try std.fmt.allocPrint(arena, "{{\"name\":\"{s}\"}}", .{tool});
+            try arena.print("{{\"name\":\"{s}\"}}", .{tool});
         const reply = switch (self.transport orelse return error.NotConnected) {
             .http => |t| (try t.roundTrip(arena, "tools/call", params)) orelse return error.CallFailed,
             .stdio => |t| blk: {
@@ -272,7 +272,7 @@ pub const McpSession = struct {
             },
         };
         if (reply.err) |e| {
-            return .{ .text = try std.fmt.allocPrint(arena, "MCP error {d}: {s}", .{ e.code, e.message }), .is_error = true };
+            return .{ .text = try arena.print("MCP error {d}: {s}", .{ e.code, e.message }), .is_error = true };
         }
         const res = reply.result orelse return error.CallFailed;
         if (res != .object) return error.CallFailed;
@@ -361,10 +361,10 @@ pub fn bridgeSessionTools(
     /// RO-hint 工具按只读放行,plan 模式可用)。
     trust_readonly_hint: bool,
 ) !void {
-    const prefix = try std.fmt.allocPrint(reg.allocator, "mcp__{s}__", .{session.name});
+    const prefix = try reg.allocator.print("mcp__{s}__", .{session.name});
     defer reg.allocator.free(prefix);
     for (session.tool_names.items, session.tool_defs.items) |tool_name, meta| {
-        const full = try std.fmt.allocPrint(reg.allocator, "{s}{s}", .{ prefix, tool_name });
+        const full = try reg.allocator.print("{s}{s}", .{ prefix, tool_name });
         defer reg.allocator.free(full);
 
         const tc = try session.allocator.create(McpSession.TrampolineCtx);
@@ -381,7 +381,7 @@ pub fn bridgeSessionTools(
 }
 
 pub fn unbridgeSessionTools(session: *McpSession, reg: *runtime_registry.RuntimeRegistry) void {
-    const prefix = std.fmt.allocPrint(reg.allocator, "mcp__{s}__", .{session.name}) catch return;
+    const prefix = reg.allocator.print("mcp__{s}__", .{session.name}) catch return;
     defer reg.allocator.free(prefix);
     _ = reg.removeByPrefix(prefix);
 }
@@ -406,7 +406,7 @@ fn trampoline(
     defer arena.deinit();
     const res = tc.session.callTool(io, arena.allocator(), tc.tool_name, args) catch |err| {
         return registry.ToolResult{
-            .output = try std.fmt.allocPrint(allocator, "MCP call failed: {s}", .{@errorName(err)}),
+            .output = try allocator.print("MCP call failed: {s}", .{@errorName(err)}),
             .is_error = true,
         };
     };

@@ -92,7 +92,7 @@ pub fn overlayText(alloc: std.mem.Allocator) ?[]u8 {
     lock();
     defer unlock();
     if (notes.items.len == 0) return null;
-    return std.fmt.allocPrint(alloc, "{s}{s}", .{ OVERLAY_HEADER, notes.items }) catch null;
+    return alloc.print("{s}{s}", .{ OVERLAY_HEADER, notes.items }) catch null;
 }
 
 /// 测试隔离：清空并复位全局状态。

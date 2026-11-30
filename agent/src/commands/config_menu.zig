@@ -254,7 +254,7 @@ fn configPickModel(w: *std.Io.Writer, r: *std.Io.Reader, file_writer: *std.Io.Fi
     var labels: [llm.KNOWN_MODELS.len + 2][]const u8 = undefined;
     for (&llm.KNOWN_MODELS, 0..) |entry, i| {
         const marker: []const u8 = if (std.mem.eql(u8, entry.name, switcher.settings.default_model)) " ●" else "";
-        labels[i] = try std.fmt.allocPrint(alloc, "{s:<20} {s}{s}", .{ entry.name, entry.description, marker });
+        labels[i] = try alloc.print("{s:<20} {s}{s}", .{ entry.name, entry.description, marker });
     }
     labels[llm.KNOWN_MODELS.len] = "自定义…（手动输入）";
     labels[llm.KNOWN_MODELS.len + 1] = "取消";
@@ -589,7 +589,7 @@ pub fn runModelPicker(w: *std.Io.Writer, r: *std.Io.Reader, file_writer: *std.Io
     var labels: [llm.KNOWN_MODELS.len + 3][]const u8 = undefined;
     for (&llm.KNOWN_MODELS, 0..) |entry, i| {
         const marker: []const u8 = if (std.mem.eql(u8, entry.name, switcher.modelName())) " ●" else "";
-        labels[i] = try std.fmt.allocPrint(std.heap.smp_allocator, "{s:<20} {s}{s}", .{ entry.name, entry.description, marker });
+        labels[i] = try std.heap.smp_allocator.print("{s:<20} {s}{s}", .{ entry.name, entry.description, marker });
     }
     labels[llm.KNOWN_MODELS.len] = "自定义…（输入模型名，兼容网关可用）";
     // 网关发现的唯一入口（设计 §2.4）：从 API Keys 保存流程迁来——配置

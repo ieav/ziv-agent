@@ -306,7 +306,7 @@ pub const ClaudeStreamState = struct {
                     std.json.Value{ .object = .empty }
             else
                 std.json.Value{ .object = .empty };
-            const id = if (acc.id.len > 0) acc.id else try std.fmt.allocPrint(a, "toolu_{d}", .{acc.index});
+            const id = if (acc.id.len > 0) acc.id else try a.print("toolu_{d}", .{acc.index});
             try cb(ctx, .{ .tool_call = .{ .id = id, .name = acc.name, .input = input } });
             return;
         }

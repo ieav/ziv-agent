@@ -4445,7 +4445,7 @@ test "expandPasted replaces markers with the full stored paste" {
     slots[1] = .{ .data = data1, .lines = 1 };
     var m0: [3]u8 = undefined;
     var m1: [3]u8 = undefined;
-    const line = try std.fmt.allocPrint(alloc, "before {s} mid {s} after", .{ markerBytes(0, &m0), markerBytes(1, &m1) });
+    const line = try alloc.print("before {s} mid {s} after", .{ markerBytes(0, &m0), markerBytes(1, &m1) });
     defer alloc.free(line);
     const exp = (try expandPasted(alloc, line, &slots)).?;
     defer alloc.free(exp);
@@ -4491,7 +4491,7 @@ test "pasteBody folds a big paste into a marker + slot" {
         if (i > 0) try body.append(alloc, '\n');
         try body.appendSlice(alloc, "row");
     }
-    const stream = try std.fmt.allocPrint(alloc, "{s}\x1b[201~", .{body.items});
+    const stream = try alloc.print("{s}\x1b[201~", .{body.items});
     defer alloc.free(stream);
     var reader = std.Io.Reader.fixed(stream);
     const buf = try alloc.alloc(u8, 64);
@@ -5342,7 +5342,7 @@ test "readLine e2e: big paste folds to a pill, submit expands it back" {
         if (i > 0) try blob.append(alloc, '\n');
         try blob.appendSlice(alloc, "paste line");
     }
-    const input = try std.fmt.allocPrint(alloc, "\x1b[200~{s}\x1b[201~\r", .{blob.items});
+    const input = try alloc.print("\x1b[200~{s}\x1b[201~\r", .{blob.items});
     defer alloc.free(input);
 
     var rig = try ReadRig.init(alloc, input);

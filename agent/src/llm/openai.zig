@@ -222,9 +222,9 @@ pub const OpenAIProvider = struct {
             // this kill mislabelled.
             const elapsed = @as(f64, @floatFromInt(time_mod.nowMillis() - stream_t0)) / 1000.0;
             const detail = if (wd.idleKilled())
-                std.fmt.allocPrint(self.allocator, "openai stream: killed by ziv idle watchdog — stream went silent past the deadline (HTTP {d}, received {d} bytes over {d:.1}s, model {s})", .{ @backingInt(response.head.status), received_bytes, elapsed, self.config.model }) catch null
+                self.allocator.print("openai stream: killed by ziv idle watchdog — stream went silent past the deadline (HTTP {d}, received {d} bytes over {d:.1}s, model {s})", .{ @backingInt(response.head.status), received_bytes, elapsed, self.config.model }) catch null
             else
-                std.fmt.allocPrint(self.allocator, "openai stream: transport error: {s} (HTTP {d}, received {d} bytes over {d:.1}s, model {s})", .{ @errorName(e), @backingInt(response.head.status), received_bytes, elapsed, self.config.model }) catch null;
+                self.allocator.print("openai stream: transport error: {s} (HTTP {d}, received {d} bytes over {d:.1}s, model {s})", .{ @errorName(e), @backingInt(response.head.status), received_bytes, elapsed, self.config.model }) catch null;
             if (detail) |d| {
                 provider.setErrorDetailIfEmpty("{s}", .{d});
                 self.allocator.free(d);
@@ -512,9 +512,9 @@ pub const OpenAIProvider = struct {
                     // the tool result round-trip stays keyed.
                     const id: []const u8 = blk: {
                         const idv = tc.object.get("id") orelse
-                            break :blk try std.fmt.allocPrint(arena.allocator(), "call_{d}", .{tc_i});
+                            break :blk try arena.allocator().print("call_{d}", .{tc_i});
                         if (idv != .string or idv.string.len == 0)
-                            break :blk try std.fmt.allocPrint(arena.allocator(), "call_{d}", .{tc_i});
+                            break :blk try arena.allocator().print("call_{d}", .{tc_i});
                         break :blk idv.string;
                     };
                     const input: std.json.Value = blk: {
@@ -755,7 +755,7 @@ pub const OpenAIProvider = struct {
                 const id = if (acc.id.items.len > 0)
                     try a.dupe(u8, acc.id.items)
                 else
-                    try std.fmt.allocPrint(a, "call_{d}", .{i});
+                    try a.print("call_{d}", .{i});
                 const input: std.json.Value = blk: {
                     const args = acc.arguments.items;
                     if (args.len == 0) break :blk std.json.Value{ .object = .empty };

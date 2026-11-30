@@ -92,7 +92,7 @@ pub fn preToolUse(alloc: std.mem.Allocator, io: std.Io, tool_name: []const u8, i
             continue;
         }
         if (run.code == 2) {
-            const msg = std.fmt.allocPrint(alloc, "blocked by PreToolUse hook ({s}): {s}", .{ entry.command, run.stderr }) catch
+            const msg = alloc.print("blocked by PreToolUse hook ({s}): {s}", .{ entry.command, run.stderr }) catch
                 return null; // OOM：放行比误阻断安全
             return msg;
         }

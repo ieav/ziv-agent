@@ -250,7 +250,7 @@ test "freeRecord releases every owned string; a real /rewind clamps the recall f
     // tool_use_id 是此前 /rewind 漏掉的两个）。
     // FileHistoryState.init 直接持有传入的字符串（deinit 会释放它）——
     // 必须给堆分配的。
-    const ckpt_dir = try std.fmt.allocPrint(alloc, "/tmp/ziv_rewind_clamp_{d}", .{time_mod.nowMillis()});
+    const ckpt_dir = try alloc.print("/tmp/ziv_rewind_clamp_{d}", .{time_mod.nowMillis()});
     var fhist = @import("file_history.zig").FileHistoryState.init(alloc, ckpt_dir);
     defer std.Io.Dir.cwd().deleteTree(io, ckpt_dir) catch {};
     defer fhist.deinit(); // 释放 ckpt_dir（后进先出：先删目录再释放路径）

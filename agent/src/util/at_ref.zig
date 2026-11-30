@@ -186,7 +186,7 @@ test "T7.1 renderRefs: missing file degrades to note, no refs → null" {
     @memset(big, 'x');
     std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = big_path, .data = big }) catch return error.TestSetup;
     defer std.Io.Dir.cwd().deleteFile(io, big_path) catch {};
-    const big_ref = try std.fmt.allocPrint(alloc, "see @{s}", .{big_path});
+    const big_ref = try alloc.print("see @{s}", .{big_path});
     defer alloc.free(big_ref);
     const frame2 = renderRefs(alloc, io, big_ref) orelse return error.NoFrame;
     defer alloc.free(frame2);

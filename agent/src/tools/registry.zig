@@ -293,9 +293,9 @@ pub fn capToolOutputForHistory(alloc: std.mem.Allocator, raw: []const u8, recall
     while (cut > 0 and (raw[cut] & 0xC0) == 0x80) cut -= 1;
     var marker: []u8 = undefined;
     if (recall_tool_name) |tn| {
-        marker = try std.fmt.allocPrint(alloc, "\n[输出已截断：显示前 {d}/{d} 字节。FileRead 请传 offset/limit 分页续读；Bash/Grep 请收窄输出范围；本会话可用 {s} 按 id 取回全文]", .{ cut, raw.len, tn });
+        marker = try alloc.print("\n[输出已截断：显示前 {d}/{d} 字节。FileRead 请传 offset/limit 分页续读；Bash/Grep 请收窄输出范围；本会话可用 {s} 按 id 取回全文]", .{ cut, raw.len, tn });
     } else {
-        marker = try std.fmt.allocPrint(alloc, "\n[输出已截断：显示前 {d}/{d} 字节。FileRead 请传 offset/limit 分页续读；Bash/Grep 请收窄输出范围后重试]", .{ cut, raw.len });
+        marker = try alloc.print("\n[输出已截断：显示前 {d}/{d} 字节。FileRead 请传 offset/limit 分页续读；Bash/Grep 请收窄输出范围后重试]", .{ cut, raw.len });
     }
     defer alloc.free(marker);
     return std.mem.concat(alloc, u8, &.{ raw[0..cut], marker });
@@ -836,7 +836,7 @@ test "capToolOutputForHistory: under cap passes through, over cap cuts with mark
     // Size report: shown bytes are the pre-marker body length (the UTF-8-
     // backed-off cut), which is also where the marker starts.
     const marker_start = std.mem.lastIndexOf(u8, capped, "\n[输出已截断").?;
-    const shown_fmt = try std.fmt.allocPrint(alloc, "显示前 {d}/{d} 字节", .{ marker_start, fat.len });
+    const shown_fmt = try alloc.print("显示前 {d}/{d} 字节", .{ marker_start, fat.len });
     defer alloc.free(shown_fmt);
     try std.testing.expect(std.mem.indexOf(u8, capped, shown_fmt) != null);
     // Valid UTF-8 up to the marker start (the cut body must not end mid-rune).
