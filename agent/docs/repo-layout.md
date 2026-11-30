@@ -47,7 +47,7 @@
 
 | 路径 | 说明 | git |
 |---|---|---|
-| `.playwright-mcp/` | Playwright MCP 插件的一次页面快照（2026-10-27 的 yml） | **跟踪** |
+| ~~`.playwright-mcp/`~~ | Playwright MCP 插件的一次页面快照（2026-10-27 的 yml）——2026-12-01 已删除（P42），目录已加忽略规则 | 忽略 |
 | `data/` | 空目录 | 未跟踪（git 不收空目录） |
 | `ziv_stderr.log` | 一次 `ziv -p` 因 MissingApiKey 失败的 stderr 残留 | 忽略 |
 | `.DS_Store` | macOS Finder 元数据 | 忽略 |

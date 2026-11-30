@@ -11,7 +11,7 @@
 > **v0.9.4 — 工具面增量：ScheduleWakeup / plan_approve / `@` 引用 / 通知随行注入 + 生命周期钩子 + 三批审查修复**；
 > **v0.9.5 — /model 参数零校验双事故修复（flag / 空白 / 超长拒绝 + 未知名警示；0.9.4 曾覆盖重打同号，此号起版本与内容一一对应）**；
 > **v0.9.6 — /mode 带参直切（/mode 与 /model 冲突根修）+ pty S25/S26 端到端锁定**。
-> **v0.9.6 之后（main 领先，未发版）— toolkit 工具对接层（现成工具经 MCP stdio 接入，ziv 侧零改动）、plan 模式契约每回合注入、记忆修复批次 memory-fix（写入止血 / 首条消息注入 / 按问题检索 / 遗忘续期 / 事实查重 / 分窗提取 / `/memory` 子命令 / 用户层，五轮复审再修；详见 docs/memory-fix-plan.md）、traces 逐出保留 500、MCP readOnlyHint 信任开关、`std.fmt.allocPrint` 二次清零**。
+> **v0.9.6 之后（main 领先，未发版）— toolkit 工具对接层（现成工具经 MCP stdio 接入，ziv 侧零改动）、plan 模式契约每回合注入、记忆修复批次 memory-fix（写入止血 / 首条消息注入 / 按问题检索 / 遗忘续期 / 事实查重 / 分窗提取 / `/memory` 子命令 / 用户层，五轮复审再修；详见 docs/memory-fix-plan.md）、traces 逐出保留 500、MCP readOnlyHint 信任开关、`std.fmt.allocPrint` / `std.fmt.bufPrint` 两个 0.17 弃用 API 清零（→ `Allocator.print` / `std.mem.print`）**。
 
 ---
 
@@ -82,7 +82,7 @@ scp -r dist/ziv-vX.Y.Z user@server:             # 分发后在目标机 ./instal
 |------|------|------|
 | `ziv-<target>` ×5 | 裸二进制 | aarch64/x86_64 × macOS/linux-musl + x86_64-windows-gnu（`ziv.exe`）（Linux 版为静态 ELF，无运行时依赖），scp + chmod 直接执行 |
 | `ziv-$V-<target>.tar.gz` ×4 | tar.gz | 解压即用，等同裸二进制（Windows 不打 tar.gz） |
-| `ziv-x86_64-windows-gnu.zip` | zip | `ziv.exe` + `install.ps1`（用户级装到 `%LOCALAPPDATA%\Programs\ziv`，见 §10） |
+| `ziv-$V-x86_64-windows-gnu.zip` | zip | `ziv.exe` + `install.ps1`（用户级装到 `%LOCALAPPDATA%\Programs\ziv`，见 §10） |
 | `ziv-$V-macos.pkg` | **macOS 安装包** | universal（arm64+x86_64 合一），安装到 `/usr/local/bin/ziv`，收据入 `/var/db/receipts`，可用 `pkgutil` 卸载 |
 | `ziv_$V-1_amd64.deb` / `ziv_$V-1_arm64.deb` | **Linux 安装包** | 静态无依赖；需构建机装有 `dpkg-deb`（`brew install dpkg`），缺失时自动跳过 |
 | `install.sh` | 离线安装器 | 自动识别平台，从本目录选对应二进制装到 `<prefix>/bin`（默认 /usr/local，无写权限自动回退 ~/.local）；`uninstall` 子命令可卸载；tmp+mv 原子替换，旧版运行中也可安全覆盖升级 |
@@ -925,7 +925,7 @@ const provider = ollama.toProvider();
 
 | 主题 | 行为 |
 |------|------|
-| 安装 | `ziv-x86_64-windows-gnu.zip` 解压后运行 `install.ps1`（用户级装到 `%LOCALAPPDATA%\Programs\ziv` 并加 PATH，免管理员；`-Uninstall` 卸载）。**默认执行策略会拦脚本**：`powershell -ExecutionPolicy Bypass -File .\install.ps1` |
+| 安装 | `ziv-v<版本>-x86_64-windows-gnu.zip` 解压后运行 `install.ps1`（用户级装到 `%LOCALAPPDATA%\Programs\ziv` 并加 PATH，免管理员；`-Uninstall` 卸载）。**默认执行策略会拦脚本**：`powershell -ExecutionPolicy Bypass -File .\install.ps1` |
 | 目录 | 全局配置 `%APPDATA%\ziv\`（settings.json / mcp.json / skills / ziv.md）；项目数据仍在工作目录 `.ziv\` |
 | Shell 工具 | PowerShell（`-NoProfile -NonInteractive`）；进程治理 = Job Object（杀树语义等价 posix kill(-pgid)）；PowerShell 转义（`'`→`''`） |
 | 终端 | UTF-8 代码页自动设置（CP65001）；kitty 键盘协议/粘贴折叠/CSI 与 macOS/Linux 同一套字节流逻辑；Ctrl-C 双击退出（1 秒窗口）同 |

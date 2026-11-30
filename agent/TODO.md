@@ -48,7 +48,7 @@
   2. 数组重复语法 `[_]T{v} ** n` 移除 → `@splat`（file_history / phi_condense ×2 / pi_ring / memoize 共 5 处）。
   build / test 3/3 / REPL 冒烟全过。
 - **同日收尾 (2026-10-26)**: `zig fmt` 0.17 已执行（91 文件重排，并自动升级 `@intFromEnum/@enumFromInt` → `@backingInt/@fromBackingInt` 共 12 处，零残留）；版本字符串修正（main.zig banner → v0.3.0、`/version` 改为动态取 `builtin.zig_version_string`、USAGE.md 环境表 → Zig 0.17.0，删除"版本号不一致"已知问题条目）；ZLS 经 zvm 升级至 0.17.0（zls 0.17.0 发布于 2026-10-19，已适配 zig 0.17）。
-- **剩余遗留**: `std.fmt.allocPrint`（65 处）0.17 弃用、0.18 移除 → 需迁移至 `Allocator.print`，建议 0.18 发布前一次性处理。**（✅ P20 首次清零；2026-12-01 复查发现回流至 135 处，已二次清零，见 P42）**
+- **剩余遗留**: `std.fmt.allocPrint`（65 处）0.17 弃用、0.18 移除 → 需迁移至 `Allocator.print`，建议 0.18 发布前一次性处理。**（✅ P20 首次清零；2026-12-01 复查发现回流至 135 处，已二次清零，见 P42；同类债 `std.fmt.bufPrint` 217 处此前从未登记，同日清零，见 P43）**
 
 ### P12: 测试套件从未真正运行（重大发现）+ T1.1 episodic 参数化
 - **状态**: ✅ 已完成 (2026-10-26)
@@ -514,3 +514,13 @@
 - **顺带清理**：已完全合并（0 ahead、工作区干净）的 `tui-event-loop`、`worktree-memory-fix` 分支与 `.claude/worktrees/memory-fix` worktree（270 MB，主要是 .zig-cache）删除
 - **结果**：单测 564（559 pass / 5 skip / 0 fail，与检查前基线一致）；pty **34/34 ALL GREEN**（迁移后的 Debug 二进制）；toolkit Python 测试 37 + 13 全过（本批未动）；`git ls-files -i -c --exclude-standard` 为空；`std.fmt.allocPrint` 在 src 中 0 处
 - **登记**：zage 的 13 MB 与 .ziv/memory.db 仍在历史对象里（不 filter-repo 不瘦）；36 个文件的既有 fmt 漂移按用户裁定保留；发版/版本号未动——main 领先 v0.9.6 共 21 个提交（含 memory-fix 大批次），待发版流程；P41 的真实验证缺口（Linux / Windows 实跑、真模型行为）沿袭未动
+
+## P43（2026-12-01）P42 复审后的补做：bufPrint 清零 + 两处文档遗留
+
+**背景**：对 P42 四笔提交做 /code-review-skill 复查。改动代码的逻辑闭环成立——Zig 0.17 的 `std.fmt.allocPrint` 函数体就是 `return gpa.print(fmt, args)`，迁移只是去掉转发层；135 对改动行独立重建，rest-of-args 逐字节一致；受影响的 SQL / HTTP 请求体 / 存档路径 / 工具输出各链在 pty S7/S8、S10/S11、S16、S17、S28–S34 上都有场景跑到。复查同时查出同类债与两处遗留，本批补做：
+
+- **`std.fmt.bufPrint` 217 处 / 41 文件 → `std.mem.print`（b56bb93）**：0.17 标注 Deprecated in favor of mem.print（`std/fmt.zig:599`），同样是一行转发、错误集是别名（`BufPrintError = mem.PrintError`），此前从未登记（P11 / P20 只追踪过 allocPrint）。纯重命名——逐行校验每一改动行与原行只差这一个 token；fmt 漂移 36 → 36 无新增。至此 `std.fmt.{allocPrint,bufPrint}` 在 src 中均为 0 处，0.18 前置的两项清完
+- **P42 漏掉的 `docs/repo-layout.md:50`**：杂物表仍写 `.playwright-mcp/` **跟踪**——该快照已删、目录已忽略，改为"已删除 / 忽略"
+- **zip 文件名**：USAGE §2.1 表行与 §10 安装行的 `ziv-x86_64-windows-gnu.zip` 实际带版本号（`ziv-$VERSION-x86_64-windows-gnu.zip`，`release.sh:206`），两处对齐；USAGE 头部"未发版"行补 bufPrint 一项
+- **结果**：单测 564（559 pass / 5 skip / 0 fail）；pty **34/34 ALL GREEN**（bufPrint 迁移后的 Debug 二进制）；main 领先 v0.9.6 共 23 个提交（含本提交）
+- **登记（沿袭，未动）**：取消跟踪根 `.ziv/memory.db` 后新克隆不再自带根 `.ziv/`——ziv 在仓库子目录启动会就近建锚（本机根与 `agent/` 两个 `.ziv/` 都在，不受影响；要新克隆也锚在根需显式加一个可跟踪的锚点）；ziv.md 与 CLAUDE.md 的同步仍靠手动 `/agents sync`，生成时不记来源指纹、没有漂移提示；测试声明 565（562 命名 + 3 匿名块）vs 收集 564，有 1 条在 macOS 上未被收集——检查前基线即如此，不是平台条件编译、也没有孤儿文件，未定位
