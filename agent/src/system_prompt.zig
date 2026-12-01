@@ -102,23 +102,26 @@ pub fn buildSystemPrompt(allocator: std.mem.Allocator, custom: ?[]const u8, styl
     } else {
         base = if (concise) prompt_head ++ communication_concise ++ prompt_tail else default_system_prompt;
     }
+    // Day precision only (Claude Code parity): a minute-level timestamp in
+    // the system prompt invalidated the gateway prefix cache across
+    // sessions from this line onward (memory block + rules follow it).
+    // The date is frozen per session anyway (prompt built at startup).
     const dt = time_mod.localDateTime(time_mod.nowMillis());
-    return allocator.print("{s}\n\nCurrent local date and time: {s}, {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}. Answer date/time questions from this directly without calling tools.", .{
+    return allocator.print("{s}\n\nCurrent local date: {s}, {d:0>4}-{d:0>2}-{d:0>2}. Answer date questions from this directly without calling tools; the time of day is not known to you.", .{
         base,
         weekday_names[dt.weekday],
         dt.year,
         dt.month,
         dt.day,
-        dt.hour,
-        dt.minute,
     });
 }
 
-test "buildSystemPrompt embeds current date" {
+test "buildSystemPrompt embeds current date (day precision, no clock)" {
     const alloc = std.testing.allocator;
     const p = try buildSystemPrompt(alloc, null, "default");
     defer alloc.free(p);
-    try std.testing.expect(std.mem.indexOf(u8, p, "Current local date and time") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p, "Current local date: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p, "Current local date and time") == null); // no HH:MM
     try std.testing.expect(std.mem.indexOf(u8, p, "202") != null); // this decade
     try std.testing.expect(std.mem.indexOf(u8, p, "without calling tools") != null);
 }
