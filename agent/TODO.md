@@ -537,4 +537,38 @@
 - **pty 套件**：`quit_and_wait` 容忍子进程已退出——S26 自己的 Ctrl-C（清草稿）+ 套件的 Ctrl-C 落在 1 s 双击窗口内直接退出；此前靠退出慢（等 cron tick ~1 s）恰好还能写入 `/quit`，退出变快后 pty 先关、写 `/quit` 报 EIO。S26 实为套件依赖了旧慢路径
 - **结果**：单测 **569（564 pass / 5 skip / 0 fail**；基线 564 + 5）；pty **35/35 ALL GREEN**（新增 S35）；退出等待、工具批次、后台完成三项实测达标
 - **合理、不动**：工具 schema 12 KB / 21 个（与 CC 同量级，描述瘦身要真模型 A/B）；Bash 批次串行（非并发安全，设计内）
-- **登记（未动）**：每任务 5–7 次 LLM 往返是模型行为，现状需真模型基准（3 任务 × 1 次，约 20 次调用）才能判，等授权；"读操作也批量"的提示词同理；tree-sitter 里程碑 2（大文件先给符号目录，省掉"猜 offset 重读"）是 P6 既定计划；bg_tasks 子孙占管道时 waiter 的 `join` 可能永久阻塞（代码走读判断，未复现，S13 用例不覆盖）；`/memory` 多次调用间访问计数递增（×2 → ×4），是否列表即续期待核实
+- **登记（未动）**：每任务 5–7 次 LLM 往返是模型行为，现状需真模型基准（3 任务 × 1 次，约 20 次调用）才能判，等授权；"读操作也批量"的提示词同理；tree-sitter 里程碑 2（大文件先给符号目录，省掉"猜 offset 重读"）是 P6 既定计划；bg_tasks 子孙占管道与 `/memory` 续期两条疑点、测试声明与收集差 1 条——**已实证分析并整理成待办，见 P45（待做）**
+
+## P45（2026-12-01 登记待办）P44 三处疑点的实证结论与修复方案 —— ⬜ 待做（用户裁定：先记下，晚点处理，现在不动）
+
+**背景**：P44 收尾时登记了三处"走读判断 / 待核实 / 未定位"的疑点。2026-12-01 逐一**实证**（pty 复现 + 直接运行测试二进制按名比对），结论与方案如下。**本节只是待办记录，代码未动。**
+
+### A. bg_tasks：子孙占管道时任务永远不完成 —— 真缺陷，已复现
+
+- **现象**（pty 实测，当前二进制）：后台任务 `sleep 4 & echo hi`——shell 立刻 `exit 0`，但 `/run BgTask {"action":"status"}` 显示 `[#1] running` 直到 `sleep 4` 死（~5.5 s）才变 `exit 0`；`sleep 60 & echo hi` 8 s 内一直 running。换成永不退出的持有者（`setsid` 守护进程之类）就是**永远 running**：输出不落盘、`done` 不置位、完成通知（`bg_done` 附件）不发。ziv 退出时 `killAll` 能清掉整组，无孤儿
+- **根因**（`tools/bg_tasks.zig`）：`waiter` 在 `waitpid` 后只等泵 EOF（上一批加的 `pumps_alive` 早退只管"两泵都已 EOF"的快路径），随后 `join` 两根泵；泵的循环 `pollFd(fd, 200)` 在"管道写端仍被持有、无数据"时永远返回 0，而它唯一另一个退出条件 `t.done` 要到 join **之后**才置位——是永远读不到真的死检查。注释写的"子孙占管道时强停"在代码里并不存在
+- **对照**：前台 bash 早有成熟机制（`tools/bash.zig:215-233`）：shell 收割后若读线程未 EOF → `wincompat.killGroup(pid)` 让持有者死掉（EOF）→ 等 `PIPE_EOF_GRACE_MS`=1000 → 仍未 EOF 则置 `reader.stop` 强制读线程退出 → join → 结果标注 `pipe_forced`。单测 "bash does not wait for an in-group pipe holder outliving the shell" + pty S5 锁定
+- **方案**（照搬前台口径）：`Task` 加 `pump_stop: std.atomic.Value(bool)`；`pump()` 的 `n != 1` 分支把死的 `t.done` 检查换成 `t.done or t.pump_stop`；`waiter` 在 `waitpid` 后若 `pumps_alive > 0` → `killGroup(t.pid)`（ESRCH 无害）→ 等 `pumps_alive` 归零、上限 `PUMP_GRACE_MS` → 仍 >0 则 `pump_stop = true`、`pipe_forced = true` → join（泵 ≤200 ms 内退出，join 有界）；落盘时 `pipe_forced` 为真在日志尾追加 `[ziv: 子后代在进程退出后仍占着输出管道，读端已分离]`，`exit_code` 仍取 shell 的 wait status
+- **语义决策（需你知晓）**：后台任务**不**支持"把守护进程留在后台继续跑"——与前台一致（P34 用户已裁定"杀整组"），否则任务永远不完成。`./server &` 这类需求走真正的终端，不是 ziv 的后台槽
+- **测试**：单测 "a backgrounded in-group pipe holder does not delay completion"——`sh -c 'sleep 30 & echo hi'` 经 `start()`，轮询 `snapshot()` 到 `!running`，断言 < 3 s、`exit_code == 0`、`pgrep -f '^sleep 30$'` 为空（照抄前台那条的探针），`forget(id)` 回收槽；pty 新增 S36（3 s 内 `[#1] exit 0` 且无孤儿）；既有 bg 单测与 S13 不变
+
+### B. `/memory` 续期疑点 —— 不是 bug，更正登记
+
+- **实测**（pty，11 条库的副本）：`/memory list` ×2、`show`、`search dist`、`/stats`、再 `list`——所有条目 `×0` 不动、年龄 `17d` 不变。代码里 `runMemoryCommand` 没有任何 touch 调用；touch 只在 `repl.injectMemoryBlock`（首条消息注入）、`memory_ops.retrieveRelated`（每回合检索命中）与清理任务
+- **上次 ×2 → ×4 的真相**：我在 pty/管道里发 `/memory forget X` 时 shell 把它拆成了 `/memory`、`forget`、`X` **三行**，后两行作为**消息**发送 → 触发注入与检索 → 续期。那是设计内的"注入即续期"，不是列表续期
+- **待办（文档）**：USAGE §5.8 控制面补一句"list / show / search 只读，不续期；续期只发生在模型侧注入与检索命中"；操作教训：带参数的命令必须整行作为一个参数发送（`printf '%s\n' "/memory forget X"`）
+
+### C. 测试声明 vs 收集差 1 条 —— 已定位
+
+- **方法**：直接运行测试二进制（非 TTY 下 runner 逐条打印 `N/569 <模块路径>.test.<名>…OK`，stderr 串扰的行按 `N/569 …` 前缀截取名），得到全部 569 条执行名；与逐文件声明的 570 条按名比对
+- **结论**：差的是 **`src/skills/mod.zig` 的匿名 `test { _ = loader; }`**——`main.zig` 的聚合块列了 `skills/loader.zig` / `gate.zig` 却没列 `skills/mod.zig`（`mcp/mod.zig` 列了，所以 `mcp.mod.test_0` 在跑）。该块本身是冗余的（loader 的测试已直接收集），所以没有测试逻辑丢失，只是计数对不上
+- **方案**：聚合块加一行 `_ = @import("skills/mod.zig");`（与 `mcp/mod.zig` 同列），声明数与收集数回到相等；聚合块注释写明不变量"每个含 test 的文件都要在此列出，否则该文件的测试静默不跑（P13 教训）"
+- （此前的 565 vs 564 口径有误：我数声明时用的是 `^\s*test\s+"` 命名正则 + 3 个匿名块 = 565，而当时执行数已是 564 + 新增 5 = 569 对 570；差额一直是这一条）
+
+### 提交分组（做的时候）
+
+1. bg_tasks 管道持有者（`bg_tasks.zig` + 单测 + pty S36）2. 测试聚合补齐（`main.zig` 一行 + 注释）3. 文档（本节转"已完成"、USAGE 两处）
+
+### 验证（做的时候）
+
+`zig build test` 0 fail 且执行数 = 声明数（571 = 571 含新增）；pty 36/36；`sleep 30 & echo hi` 后台任务 3 s 内 `exit 0`、ziv 退出后 `pgrep -f '^sleep 30$'` 为空
