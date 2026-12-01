@@ -470,9 +470,21 @@ def s9_error_selector():
             z.clear_buf()
             z.send("\x1b")
             z.read_until("probe the dead gateway", 5)
+            # Failed LLM attempts enter the trace (2026-12-01 效率检查): the
+            # dead-gateway turn must leave llm_generation steps whose `why`
+            # is "error: …" — before, retries/timeouts were invisible and
+            # /trace showed three empty steps for a 17.7 s stall.
+            import glob as _glob
+            traces = sorted(_glob.glob(os.path.join(z.dir, ".ziv", "traces", "*.jsonl")))
+            if not traces:
+                raise Fail("no trace file written for the failed turn")
+            with open(traces[-1], encoding="utf-8", errors="replace") as tf:
+                tbody = tf.read()
+            if '"phase":"llm_generation"' not in tbody or '"why":"error:' not in tbody:
+                raise Fail("failed LLM attempts missing from the trace (expected 'error:' steps)")
             z.drain(0.5)
             quit_and_wait(z)
-            return "auto backoff ×2 + one-line red label + Esc takeback ✓"
+            return "auto backoff ×2 + one-line red label + Esc takeback + failed attempts traced ✓"
         finally:
             z.close()
     finally:
@@ -2659,7 +2671,17 @@ def s35_midturn_slash_cmd():
         out = z.read_until("Messages:", 10)
         if "History tokens:" not in out:
             raise Fail("/stats did not execute after the turn")
-        return "mid-turn '/stats' skipped the model, ran as a command after the turn; plain message still injected ✓"
+        # Generation steps carry the token account + TTFT (2026-12-01) so
+        # /trace can answer "where did the time go" on its own.
+        import glob as _glob
+        traces = sorted(_glob.glob(os.path.join(z.dir, ".ziv", "traces", "*.jsonl")))
+        if not traces:
+            raise Fail("no trace file written for the turn")
+        with open(traces[-1], encoding="utf-8", errors="replace") as tf:
+            tbody = tf.read()
+        if "ttft " not in tbody or "/ cached " not in tbody:
+            raise Fail("llm_generation steps lack the token/TTFT account")
+        return "mid-turn '/stats' skipped the model, ran as a command after the turn; plain message still injected; steps carry tokens+ttft ✓"
     finally:
         gate.set()
         quit_and_wait(z)

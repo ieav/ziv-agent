@@ -109,6 +109,10 @@ pub const ReplCtx = struct {
     total_input_tokens: *u64,
     total_output_tokens: *u64,
     total_cached_tokens: *u64,
+    /// Time-to-first-token 累计（ms）、样本数与最近值（/stats 一行）。
+    ttft_sum_ms: *u64,
+    ttft_samples: *u32,
+    ttft_last_ms: *i64,
     /// 诊断实测包（2026-11-10）：与 /stats 同源的原子量与累计量。
     monitor: *runtime_monitor.RuntimeMonitor,
     live_llm_calls: *std.atomic.Value(u32),
@@ -1186,6 +1190,10 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             if (ctx.total_input_tokens.* > 0) {
                 const hit_pct = ctx.total_cached_tokens.* * 100 / ctx.total_input_tokens.*;
                 try std.Io.Writer.print(ctx.w, "  Cache: {d}/{d} tokens hit ({d}%) — prefix caching\n", .{ ctx.total_cached_tokens.*, ctx.total_input_tokens.*, hit_pct });
+            }
+            // TTFT：感知延迟的大头（网关 + 模型首字节）；流式成功响应才计。
+            if (ctx.ttft_samples.* > 0) {
+                try std.Io.Writer.print(ctx.w, "  TTFT: avg {d}ms · last {d}ms (time to first token, {d} samples)\n", .{ ctx.ttft_sum_ms.* / ctx.ttft_samples.*, ctx.ttft_last_ms.*, ctx.ttft_samples.* });
             }
             try std.Io.Writer.print(ctx.w, "  Mode: {s} | Model: {s} ({s}) | Tier: {s}\n", .{
                 auth.modeLabel(ctx.current_mode.*),

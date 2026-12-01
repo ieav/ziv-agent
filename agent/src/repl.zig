@@ -739,6 +739,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     var total_input_tokens: u64 = 0;
     var total_cached_tokens: u64 = 0; // M3.1：网关前缀缓存命中累计（/stats）
     var total_output_tokens: u64 = 0;
+    // Time-to-first-token（2026-12-01 效率观测）：每个流式成功响应记一次，
+    // /stats 显示均值与最近值——感知延迟的大头就在这里。
+    var ttft_sum_ms: u64 = 0;
+    var ttft_samples: u32 = 0;
+    var ttft_last_ms: i64 = -1;
 
     // ──── Reflection window (M4: periodic self-review) ────
     var reflector = reflection_mod.ReflectionEngine.init(allocator);
@@ -1186,6 +1191,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .total_input_tokens = &total_input_tokens,
         .total_output_tokens = &total_output_tokens,
         .total_cached_tokens = &total_cached_tokens,
+        .ttft_sum_ms = &ttft_sum_ms,
+        .ttft_samples = &ttft_samples,
+        .ttft_last_ms = &ttft_last_ms,
         .monitor = &monitor,
         .live_llm_calls = &live_llm_calls,
         .live_llm_429s = &live_llm_429s,
@@ -1663,6 +1671,19 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // Esc/Ctrl-C fails the pump's idle wait cross-thread.
                 .cancel_flag = null, // set by streamComplete's StreamJob
             }, r, w, ow, &file_writer, allocator, &had_thinking) catch |err| {
+                // Every failed attempt enters the live trace — TTFT
+                // timeouts, gateway errors, the backoff retries between
+                // them (2026-11-07: a session lost 17.7 s to a dead gateway
+                // and /trace showed three empty steps). Esc is user intent,
+                // not a failure: left out so /diagnose's weak-step scan
+                // does not blame the model for a cancel.
+                if (err != error.EscCancelled) {
+                    if (live_trace) |*t| {
+                        var eb: [64]u8 = undefined;
+                        const why = std.mem.print(&eb, "error: {s}", .{@errorName(err)}) catch "error";
+                        traceAddStep(t, .llm_generation, 0.0, "history + system prompt", "error", why, @intCast(util_time.nowMillis() - llm_t0), allocator) catch {};
+                    }
+                }
                 // The region stays up through streamComplete's error
                 // returns — turn-ENDING paths drop it before printing,
                 // turn-CONTINUING paths print above it.
@@ -1848,6 +1869,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             total_cached_tokens += response.usage.cached_tokens; // M3.1：前缀缓存命中
             turn_in += response.usage.input_tokens;
             turn_out += response.usage.output_tokens;
+            if (response.ttft_ms >= 0) { // streaming path only; -1 = unknown
+                ttft_sum_ms += @intCast(response.ttft_ms);
+                ttft_samples += 1;
+                ttft_last_ms = response.ttft_ms;
+            }
             // F2（2026-11-15）：用本响应实测 input_tokens 校准会话系数——
             // 估算对象 est_ctx 就是本次请求的字符估算（同一段历史，压缩分
             // 支未在请求与响应之间动过手）。梯子从下一次压力检查起读校准
@@ -1868,10 +1894,21 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             turn_clock.roundDone(turn_llm_calls); // StreamJob ticker mirror
             turn_llm_ms += util_time.nowMillis() - llm_t0;
 
-            // Live decision trace: generation step.
+            // Live decision trace: generation step — output carries the
+            // token account and TTFT so /trace can answer "where did the
+            // time go" without a separate /stats run.
             if (live_trace) |*t| {
                 const gen_conf: f64 = if (response.usage.output_tokens > 0) 0.9 else 0.4;
-                const out_desc: []const u8 = if (response.content.len > 0) "content blocks" else "empty response";
+                const shape: []const u8 = if (response.content.len > 0) "content blocks" else "empty response";
+                var ttft_buf: [24]u8 = undefined;
+                const ttft_s: []const u8 = if (response.ttft_ms >= 0)
+                    std.mem.print(&ttft_buf, "{d}ms", .{response.ttft_ms}) catch "?"
+                else
+                    "n/a";
+                var desc_buf: [160]u8 = undefined;
+                const out_desc: []const u8 = std.mem.print(&desc_buf, "{s} · in {d} / out {d} / cached {d} · ttft {s}", .{
+                    shape, response.usage.input_tokens, response.usage.output_tokens, response.usage.cached_tokens, ttft_s,
+                }) catch shape;
                 traceAddStep(t, .llm_generation, gen_conf, "history + system prompt", out_desc, @tagName(response.stop_reason), @intCast(util_time.nowMillis() - llm_t0), allocator) catch {};
             }
 

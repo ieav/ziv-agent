@@ -57,6 +57,8 @@ const StreamAgg = struct {
     /// last stream event (silence gates when the region appears).
     req_t0: i64 = 0,
     last_event_ms: i64 = 0,
+    /// First non-tick stream event (0 = none yet) → CompleteResponse.ttft_ms.
+    first_event_ms: i64 = 0,
 
     fn deinit(self: *StreamAgg) void {
         self.line_buf.deinit(self.alloc);
@@ -203,7 +205,13 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
     // P2: PURE event processing — stdin belongs to the UI loop, which
     // drains this callback from its mini-loop in streamComplete.
     const self: *StreamAgg = @ptrCast(@alignCast(ctx_opaque.?));
-    if (event != .tick) self.last_event_ms = util_time.nowMillis();
+    if (event != .tick) {
+        const now_ms = util_time.nowMillis();
+        self.last_event_ms = now_ms;
+        // First non-tick event = time to first token (tool_call/thinking
+        // deltas count — anything the gateway sent after accepting).
+        if (self.first_event_ms == 0) self.first_event_ms = now_ms;
+    }
     switch (event) {
         .content_delta => |d| {
             // History keeps the raw text; the display is LINE-BUFFERED:
@@ -624,6 +632,9 @@ pub fn streamComplete(
         .content = try blocks.toOwnedSlice(alloc),
         .usage = agg.usage,
         .stop_reason = agg.stop_reason,
+        // Time to first token: first non-tick stream event minus request
+        // start; -1 when the gateway never sent one (error/empty).
+        .ttft_ms = if (agg.first_event_ms != 0) agg.first_event_ms - agg.req_t0 else -1,
     };
 }
 
@@ -670,4 +681,42 @@ test "printToolCallPreview: short inline untruncated, long becomes header+full b
     const out = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "| head -20") != null); // tail visible
     try std.testing.expect(std.mem.indexOf(u8, out, "\n  cd ~/temp/chat") != null); // indented body
+}
+
+test "StreamAgg TTFT: ticks never count, the first real event does" {
+    // first_event_ms drives CompleteResponse.ttft_ms (= first event −
+    // req_t0). A tick is the UI loop's clock, not gateway output — it must
+    // leave the marker at 0 so a stalled gateway reports ttft n/a, not 0ms.
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const devnull = try std.Io.Dir.cwd().openFile(io, "/dev/null", .{ .mode = .write_only });
+    defer devnull.close(io);
+    var wbuf: [4096]u8 = undefined;
+    var fw = std.Io.File.Writer.initStreaming(devnull, io, &wbuf);
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+
+    var agg = StreamAgg{
+        .alloc = alloc,
+        .w = &aw.writer,
+        .file_writer = &fw,
+        .req_t0 = util_time.nowMillis(),
+        .last_event_ms = util_time.nowMillis(),
+    };
+    defer agg.deinit();
+
+    try streamCb(@ptrCast(&agg), .tick);
+    try streamCb(@ptrCast(&agg), .tick);
+    try std.testing.expectEqual(@as(i64, 0), agg.first_event_ms); // ticks ignored
+
+    util_time.sleepMs(15);
+    try streamCb(@ptrCast(&agg), .{ .content_delta = "hi" }); // no newline: nothing flushes
+    try std.testing.expect(agg.first_event_ms != 0);
+    try std.testing.expect(agg.first_event_ms >= agg.req_t0 + 15);
+    const first = agg.first_event_ms;
+    util_time.sleepMs(5);
+    try streamCb(@ptrCast(&agg), .{ .content_delta = "!" });
+    try std.testing.expectEqual(first, agg.first_event_ms); // first only
 }

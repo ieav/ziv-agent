@@ -74,6 +74,10 @@ pub const CompleteResponse = struct {
     /// Providers that parse with this arena must keep it alive as long as
     /// any content slice is readable; call free() to release everything.
     dom_arena: ?*std.heap.ArenaAllocator = null,
+    /// Time to first token in ms — set by the streaming aggregation
+    /// (turn/stream.zig) from the first non-tick stream event; non-stream
+    /// `complete()` callers leave the default (-1 = unknown).
+    ttft_ms: i64 = -1,
 
     /// Free the content slice and the backing DOM arena.
     /// Note: any slices copied out of `content` dangle after this call.
