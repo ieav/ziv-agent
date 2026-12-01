@@ -742,7 +742,11 @@ pub fn pendingStatusSet(s: []const u8) void {
 }
 
 pub fn queuedCount() usize {
-    return queued_count - queued_read;
+    var n: usize = 0;
+    for (queued_read..queued_count) |i| {
+        if (!queued_done[i]) n += 1;
+    }
+    return n;
 }
 
 pub const QUEUED_MAX: usize = 4;
@@ -755,6 +759,16 @@ pub var queued_count: usize = 0;
 /// (take #1 handed out slot 0's bytes AFTER copying message 2 into it).
 /// Compaction happens only when the queue drains fully.
 pub var queued_read: usize = 0;
+/// Per-slot consumed mark. Commands (`/…`) queued mid-turn are SKIPPED by
+/// the tool-round injection (queuedTake) and stay here for the turn-end /
+/// loop-top auto-submit, so consumption is no longer a single cursor.
+pub var queued_done: [QUEUED_MAX]bool = @splat(false);
+/// The slot holds a slash command (typed with a leading '/' during a
+/// generation). Commands never go to the model: they are dispatched by
+/// the prompt loop after the turn (2026-12-01 — `/stats` typed mid-turn
+/// used to be injected as a user message and cost an LLM round-trip that
+/// answered "no such command").
+pub var queued_cmd: [QUEUED_MAX]bool = @splat(false);
 /// P1 visibility: whether each slot's message was already ECHOED into the
 /// transcript at QUEUE time (the user must SEE what they queued, not a
 /// bare counter). Injection/auto-send consult the flag via
@@ -763,27 +777,68 @@ pub var queued_echoed: [QUEUED_MAX]bool = @splat(false);
 /// Set by queuedTake: whether the returned message was already echoed.
 pub var last_take_echoed: bool = false;
 
-/// True while unconsumed messages remain.
-pub fn queuedHas() bool {
-    return queued_read < queued_count;
+fn queuedCompactIfDrained() void {
+    for (queued_read..queued_count) |i| {
+        if (!queued_done[i]) return;
+    }
+    queued_count = 0;
+    queued_read = 0;
+    @memset(&queued_lens, 0);
+    @memset(&queued_echoed, false);
+    @memset(&queued_done, false);
+    @memset(&queued_cmd, false);
 }
 
-/// Hand out the oldest unconsumed message. The slice stays valid until
-/// the queue fully drains (compaction) — read or dupe it promptly.
-/// `last_take_echoed` reports whether it was already shown in the
-/// transcript at queue time.
-pub fn queuedTake() ?[]const u8 {
-    if (queued_read >= queued_count) {
-        queued_count = 0;
-        queued_read = 0;
-        @memset(&queued_lens, 0);
-        @memset(&queued_echoed, false);
-        return null;
+/// Advance the read cursor past consumed slots, then compact when empty.
+fn queuedAdvance() void {
+    while (queued_read < queued_count and queued_done[queued_read]) queued_read += 1;
+    queuedCompactIfDrained();
+}
+
+/// True while unconsumed items remain (messages or commands).
+pub fn queuedHas() bool {
+    return queuedCount() > 0;
+}
+
+/// True when the OLDEST unconsumed item is a command.
+pub fn queuedHeadIsCmd() bool {
+    for (queued_read..queued_count) |i| {
+        if (queued_done[i]) continue;
+        return queued_cmd[i];
     }
-    const out = queued_msgs[queued_read][0..queued_lens[queued_read]];
-    last_take_echoed = queued_echoed[queued_read];
-    queued_read += 1;
-    return out;
+    return false;
+}
+
+fn queuedTakeMatching(include_cmds: bool) ?[]const u8 {
+    for (queued_read..queued_count) |i| {
+        if (queued_done[i]) continue;
+        if (queued_cmd[i] and !include_cmds) continue; // commands wait for the turn to end; later messages still flow
+        queued_done[i] = true;
+        last_take_echoed = queued_echoed[i];
+        const out = queued_msgs[i][0..queued_lens[i]];
+        queuedAdvance();
+        return out;
+    }
+    queuedAdvance();
+    return null;
+}
+
+/// Hand out the oldest unconsumed MESSAGE — command slots are skipped in
+/// place (a `/…` typed mid-turn is a side request: it must not block the
+/// messages typed after it from reaching the model this turn). The slice
+/// stays valid until the queue fully drains (compaction) — read or dupe
+/// it promptly. `last_take_echoed` reports whether it was already shown
+/// in the transcript at queue time.
+pub fn queuedTake() ?[]const u8 {
+    return queuedTakeMatching(false);
+}
+
+/// Hand out the oldest unconsumed item, command or message alike — the
+/// turn-end / prompt-loop-top drain that feeds `auto_submit` (commands go
+/// through dispatchSlash there; consecutive messages are joined by the
+/// caller).
+pub fn queuedTakeAny() ?[]const u8 {
+    return queuedTakeMatching(true);
 }
 
 /// P1: the live draft = the persistent editor's buffer (generation-period
@@ -2589,6 +2644,10 @@ fn liveQueueSubmit(ed: *Editor, w: ?*std.Io.Writer) bool {
     @memcpy(queued_msgs[queued_count][0..n], line[0..n]);
     queued_lens[queued_count] = n;
     queued_echoed[queued_count] = w != null;
+    queued_done[queued_count] = false;
+    // A leading '/' makes it a command: never injected into the model's
+    // history, dispatched by the prompt loop once the turn ends.
+    queued_cmd[queued_count] = line.len > 0 and line[0] == '/';
     queued_count += 1;
     if (w) |ww| {
         // VISIBILITY (the "排队+1 啥也看不见" fix): the queued message
@@ -2603,7 +2662,11 @@ fn liveQueueSubmit(ed: *Editor, w: ?*std.Io.Writer) bool {
         while (cut > 0 and cut < line.len and (line[cut] & 0xC0) == 0x80) cut -= 1;
         std.Io.Writer.writeAll(&f, line[0..cut]) catch {};
         if (cut < line.len) std.Io.Writer.writeAll(&f, "…") catch {};
-        std.Io.Writer.writeAll(&f, "\x1b[0m\x1b[2m ↳ 已排队\x1b[0m\n") catch {};
+        if (queued_cmd[queued_count - 1]) {
+            std.Io.Writer.writeAll(&f, "\x1b[0m\x1b[2m ↳ 命令排队 · 回合结束后执行\x1b[0m\n") catch {};
+        } else {
+            std.Io.Writer.writeAll(&f, "\x1b[0m\x1b[2m ↳ 已排队\x1b[0m\n") catch {};
+        }
         // Echo + status repaint under ONE hold (review ① 2026-11-06): the
         // old shape called locked regionPrintLine, released, then painted
         // the status row UNLOCKED — the exact DECSC-clobber interleave the
@@ -4569,6 +4632,8 @@ fn resetPendingState() void {
     queued_count = 0;
     queued_read = 0;
     @memset(&queued_lens, 0);
+    @memset(&queued_done, false);
+    @memset(&queued_cmd, false);
     if (live_ed) |ed| ed.clearForNewDraft();
 }
 
@@ -4666,6 +4731,46 @@ test "editorLiveKey: paste feeds the draft as content, CR queues it" {
     try std.testing.expectEqualStrings("hello paste", queued_msgs[0][0..queued_lens[0]]);
     try std.testing.expectEqual(@as(usize, 0), ed.len);
     try std.testing.expect(!paste_active);
+}
+
+test "mid-turn queue: a '/command' keeps its place and is never handed to the model" {
+    // Typed during a generation: "hello", "/stats", "bye". The tool-round
+    // injection (queuedTake) hands out BOTH messages in order and skips the
+    // command in place — a side request typed mid-turn must not block the
+    // messages typed after it. The command stays for the turn-end drain.
+    const alloc = std.testing.allocator;
+    defer editorDeinit(alloc);
+    resetPendingState();
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    var fr0 = std.Io.Reader.fixed("");
+    const ed = editorEnsure(alloc, &aw.writer, &fr0, "> ");
+    inline for (.{ "hello", "/stats", "bye" }) |line| {
+        var fr = std.Io.Reader.fixed(line ++ "\r");
+        ed.r = &fr;
+        try std.testing.expect(!editorLiveKey(&fr, null));
+    }
+    try std.testing.expectEqual(@as(usize, 3), queued_count);
+    try std.testing.expect(!queued_cmd[0]);
+    try std.testing.expect(queued_cmd[1]);
+    try std.testing.expect(!queued_cmd[2]);
+
+    // Model-facing take: "hello", then "bye" (command skipped), then null.
+    const first = queuedTake() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("hello", first);
+    const second = queuedTake() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("bye", second);
+    try std.testing.expect(queuedTake() == null);
+    try std.testing.expect(queuedHas()); // the command alone remains
+    try std.testing.expectEqual(@as(usize, 1), queuedCount());
+    try std.testing.expect(queuedHeadIsCmd());
+
+    // Turn-end drain: the command, alone.
+    const cmd = queuedTakeAny() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/stats", cmd);
+    try std.testing.expect(!queuedHas());
+    try std.testing.expectEqual(@as(usize, 0), queuedCount());
+    try std.testing.expect(queuedTakeAny() == null); // fully drained + compacted
 }
 
 test "editorLiveKey: mid-turn big paste folds into a pill (prompt parity)" {

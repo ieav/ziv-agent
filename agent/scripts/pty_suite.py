@@ -2581,6 +2581,91 @@ def s34_reply_shapes():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s35_midturn_slash_cmd():
+    """生成期输入的 `/命令`（2026-12-01 效率检查）：回合进行中敲 `/stats` 必须作为
+    **命令**在回合结束后执行，而不是作为用户文本喂给模型（2026-11-07 真实会话：
+    模型花 6.3 s 回答"没有 /stats 这个命令"）。同一回合里敲的普通消息照旧在工具
+    轮间注入。mock 对第 1 个对话请求先扣住（gate），期间敲两条：`/stats` 与
+    `midturn-msg-7731`；放行后回一个 SessionNotes 工具调用制造轮间注入点。"""
+    import threading, http.server, json as _json
+    reqs = []
+    gate = threading.Event()
+    MSG = "midturn-msg-7731"
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            if not any("You are Ziv" in m for m in msgs):
+                raw = _json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "summary"}, "finish_reason": "stop"}]}).encode()
+                self.send_response(200); self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw))); self.end_headers()
+                self.wfile.write(raw)
+                return
+            reqs.append(msgs)
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            if len(reqs) == 1:
+                gate.wait(30)  # hold the first response so the user can type mid-turn
+                args = _json.dumps({"action": "append", "text": "note"}, ensure_ascii=False)
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_note_1', 'type': 'function', 'function': {'name': 'SessionNotes', 'arguments': args}}]}}]})}\n\n".encode())
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]})}\n\n".encode())
+            else:
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ok'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    z = ZivSession(settings=_json.dumps({"permission_mode": "bypass", "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        z.wait_prompt()
+        z.send("do the thing\n")
+        # Drain the pty while the turn starts (nobody reading would block
+        # ziv's own output and stall the turn — the live region's status
+        # row is the first thing it paints while waiting for the gateway).
+        try:
+            z.read_until("等待响应", 8)
+        except Fail:
+            pass
+        for _ in range(100):
+            if reqs:
+                break
+            try:
+                z.read_until("等待响应", 0.05)  # keep draining while polling
+            except Fail:
+                pass
+        if not reqs:
+            raise Fail("mock never received the first request")
+        z.send("/stats\n")
+        z.read_until("命令排队", 5)
+        z.send(MSG + "\n")
+        z.read_until("已排队", 5)
+        gate.set()
+        z.read_until("完成", 40)
+        if len(reqs) < 2:
+            raise Fail(f"expected the tool call to produce a second request (got {len(reqs)})")
+        wire = "\n".join("\n".join(r) for r in reqs)
+        if "/stats" in wire:
+            raise Fail("'/stats' typed mid-turn reached the model as text")
+        if MSG not in "\n".join(reqs[-1]):
+            raise Fail("a normal message typed mid-turn was NOT injected at the tool round")
+        # Turn over → the queued command runs as a command (local output).
+        out = z.read_until("Messages:", 10)
+        if "History tokens:" not in out:
+            raise Fail("/stats did not execute after the turn")
+        return "mid-turn '/stats' skipped the model, ran as a command after the turn; plain message still injected ✓"
+    finally:
+        gate.set()
+        quit_and_wait(z)
+        srv.shutdown()
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -2616,6 +2701,7 @@ SCENARIOS = [
     ("S32 truncated reply", s32_truncated_reply),
     ("S33 notes mid-turn", s33_notes_midturn),
     ("S34 reply shapes", s34_reply_shapes),
+    ("S35 midturn slash cmd", s35_midturn_slash_cmd),
 ]
 
 

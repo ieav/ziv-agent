@@ -1080,6 +1080,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // 4 KiB after a big paste — freed at the end of this iteration.
         var from_auto_queue = false;
         var maybe_line: ?[]u8 = null;
+        // Queue refill (2026-12-01): a queued COMMAND dispatched by the
+        // previous iteration ran no turn, so the turn-end drain never saw
+        // the items behind it — take the next one here. Only when the slot
+        // is free: an auto_submit set by the turn end (user input has
+        // priority over Stop/wakeup prompts there) is already decided.
+        if (auto_submit == null) fillAutoSubmitFromQueue(allocator, &auto_submit);
         if (auto_submit) |a| {
             from_auto_queue = true;
             auto_submit = null;
@@ -2502,32 +2508,58 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         }
 
         // P4: queue survivors (queued during the FINAL stream, after the
-        // last tool round) auto-send as the next turn. ALL of them —
-        // joined with '\n' as one multi-line message (mid-turn injection
-        // at the tool rounds drains them as separate messages; here the
-        // single auto_submit slot is the only vehicle). The old take-one
-        // silently dropped every survivor past the first.
+        // last tool round) auto-send as the next turn via the single
+        // auto_submit slot: a leading COMMAND goes alone (dispatchSlash
+        // runs it at the loop top — no turn), otherwise the leading run of
+        // messages is joined with '\n' as one multi-line message. Items
+        // behind a command are taken by the loop-top refill, iteration by
+        // iteration. The old take-one silently dropped every survivor
+        // past the first.
         if (lineinput.queuedHas()) {
-            var joined: std.ArrayList(u8) = .empty;
-            while (lineinput.queuedTake()) |qm| {
-                if (joined.items.len > 0) joined.append(allocator, '\n') catch break;
-                joined.appendSlice(allocator, qm) catch break;
-            }
-            if (joined.items.len > 0) {
-                // 复审 🟡3：槽位可能还持有 Stop 续跑指令或 wakeup prompt
-                //（本回合尾静默段 drainDue 填入）——用户输入优先覆盖它们
-                // 是声明语义，但覆盖必须先释放，否则每次撞车漏一块。
-                if (auto_submit) |stale| allocator.free(stale);
-                auto_submit = joined.toOwnedSlice(allocator) catch blk: {
-                    joined.deinit(allocator);
-                    break :blk null;
-                };
-            }
+            // 复审 🟡3：槽位可能还持有 Stop 续跑指令或 wakeup prompt
+            //（本回合尾静默段 drainDue 填入）——用户输入优先覆盖它们
+            // 是声明语义，但覆盖必须先释放，否则每次撞车漏一块。
+            if (auto_submit) |stale| allocator.free(stale);
+            auto_submit = null;
+            fillAutoSubmitFromQueue(allocator, &auto_submit);
         }
 
         try std.Io.Writer.writeAll(w, "\n");
         try std.Io.File.Writer.flush(&file_writer);
     }
+}
+
+/// Turn-end / loop-top drain of the mid-turn queue into `auto_submit`
+/// (2026-12-01). A leading COMMAND (typed `/…` during the generation) is
+/// submitted alone — the prompt loop hands it to dispatchSlash, no turn
+/// runs; it used to be injected into the model's history at a tool round
+/// and cost an LLM round-trip answering "no such command". Otherwise the
+/// leading run of MESSAGES is joined with '\n' as one multi-line message
+/// (unchanged P4 semantics). Items behind a command stay queued: the loop
+/// top calls this again on the next iteration. `last_take_echoed` keeps
+/// the value of the last take for the loop-top committed echo.
+fn fillAutoSubmitFromQueue(alloc: std.mem.Allocator, auto_submit: *?[]u8) void {
+    if (auto_submit.* != null) return;
+    if (!lineinput.queuedHas()) return;
+    if (lineinput.queuedHeadIsCmd()) {
+        const c = lineinput.queuedTakeAny() orelse return;
+        auto_submit.* = alloc.dupe(u8, c) catch null;
+        return;
+    }
+    var joined: std.ArrayList(u8) = .empty;
+    while (!lineinput.queuedHeadIsCmd()) {
+        const m = lineinput.queuedTakeAny() orelse break;
+        if (joined.items.len > 0) joined.append(alloc, '\n') catch break;
+        joined.appendSlice(alloc, m) catch break;
+    }
+    if (joined.items.len == 0) {
+        joined.deinit(alloc);
+        return;
+    }
+    auto_submit.* = joined.toOwnedSlice(alloc) catch blk: {
+        joined.deinit(alloc);
+        break :blk null;
+    };
 }
 
 /// Semantic tier listing: /knowledge shows graph size and recent nodes.
@@ -2629,6 +2661,64 @@ test "trace header summary: query, steps, total seconds" {
     const long_header = "{\"query\":\"一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十\",\"steps\":2,\"total_ms\":1000,\"started_at\":1}";
     const s2 = try traceHeaderSummary(long_header, &buf);
     try std.testing.expect(s2.len <= buf.len);
+}
+
+test "fillAutoSubmitFromQueue: command alone, then the message run behind it" {
+    // Queue shaped like a mid-turn typing session (QUEUED_MAX = 4):
+    // "/stats", "hello", "there", "/help". Each refill takes ONE command or
+    // ONE run of consecutive messages ('\n'-joined), preserving the user's
+    // order; a non-empty slot is left alone (turn-end priority rule).
+    const a = std.testing.allocator;
+    lineinput.queued_count = 0;
+    lineinput.queued_read = 0;
+    @memset(&lineinput.queued_done, false);
+    @memset(&lineinput.queued_cmd, false);
+    @memset(&lineinput.queued_echoed, false);
+    defer {
+        lineinput.queued_count = 0;
+        lineinput.queued_read = 0;
+    }
+    const items = [4][]const u8{ "/stats", "hello", "there", "/help" };
+    for (items, 0..) |it, i| {
+        @memcpy(lineinput.queued_msgs[i][0..it.len], it);
+        lineinput.queued_lens[i] = it.len;
+        lineinput.queued_cmd[i] = it[0] == '/';
+    }
+    lineinput.queued_count = items.len;
+
+    var slot: ?[]u8 = null;
+    fillAutoSubmitFromQueue(a, &slot);
+    try std.testing.expectEqualStrings("/stats", slot.?);
+    a.free(slot.?);
+    slot = null;
+
+    fillAutoSubmitFromQueue(a, &slot);
+    try std.testing.expectEqualStrings("hello\nthere", slot.?);
+    a.free(slot.?);
+    slot = null;
+
+    fillAutoSubmitFromQueue(a, &slot);
+    try std.testing.expectEqualStrings("/help", slot.?);
+    a.free(slot.?);
+    slot = null;
+
+    try std.testing.expect(!lineinput.queuedHas());
+    fillAutoSubmitFromQueue(a, &slot); // empty queue: no-op
+    try std.testing.expect(slot == null);
+
+    // Occupied slot is never overwritten here (callers free a stale
+    // Stop/wakeup prompt first when user input should win).
+    @memcpy(lineinput.queued_msgs[0][0..5], "later");
+    lineinput.queued_lens[0] = 5;
+    lineinput.queued_cmd[0] = false;
+    lineinput.queued_count = 1;
+    lineinput.queued_read = 0;
+    slot = try a.dupe(u8, "occupied");
+    fillAutoSubmitFromQueue(a, &slot);
+    try std.testing.expectEqualStrings("occupied", slot.?);
+    a.free(slot.?);
+    lineinput.queued_count = 0;
+    lineinput.queued_read = 0;
 }
 
 fn traceAddStep(
