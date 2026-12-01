@@ -158,12 +158,20 @@ def quit_and_wait(z: ZivSession) -> None:
     # Ctrl-C clears any pending editor draft first — a draft would
     # concatenate '/quit' into a MESSAGE and fire a real LLM turn (the
     # S2 lesson). Generous Goodbye wait: exit reflection runs here.
-    z.send("\x03")
-    z.drain(0.3)
-    z.send("/quit\n")
+    try:
+        z.send("\x03")
+        z.drain(0.3)
+        z.send("/quit\n")
+    except OSError:
+        # The child already left: the scenario's own Ctrl-C (draft clear)
+        # plus this one landed inside the 1 s double-press window, and since
+        # the exit no longer waits out a cron tick (~1 s → ~0.1 s, P44) the
+        # pty is closed before '/quit' can be written. Goodbye is already
+        # in the buffer — read_until_seen below picks it up.
+        pass
     # 60s: exit now runs the bounded memory extraction (≤20s deadline +
     # heuristic fallback) before Goodbye — 30s was tight.
-    z.read_until("Goodbye", 60)
+    z.read_until_seen("Goodbye", 60)
 
 
 def s1_raw_session():

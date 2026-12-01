@@ -524,3 +524,17 @@
 - **zip 文件名**：USAGE §2.1 表行与 §10 安装行的 `ziv-x86_64-windows-gnu.zip` 实际带版本号（`ziv-$VERSION-x86_64-windows-gnu.zip`，`release.sh:206`），两处对齐；USAGE 头部"未发版"行补 bufPrint 一项
 - **结果**：单测 564（559 pass / 5 skip / 0 fail）；pty **34/34 ALL GREEN**（bufPrint 迁移后的 Debug 二进制）；main 领先 v0.9.6 共 23 个提交（含本提交）
 - **登记（沿袭，未动）**：取消跟踪根 `.ziv/memory.db` 后新克隆不再自带根 `.ziv/`——ziv 在仓库子目录启动会就近建锚（本机根与 `agent/` 两个 `.ziv/` 都在，不受影响；要新克隆也锚在根需显式加一个可跟踪的锚点）；ziv.md 与 CLAUDE.md 的同步仍靠手动 `/agents sync`，生成时不记来源指纹、没有漂移提示；测试声明 565（562 命名 + 3 匿名块）vs 收集 564，有 1 条在 macOS 上未被收集——检查前基线即如此，不是平台条件编译、也没有孤儿文件，未定位
+
+## P44（2026-12-01）效率检查后的修复批：固定等待三连修 + 生成期 `/命令` 路由 + trace 可观测 + 时间戳精度 + 记忆库存量清理
+
+**背景**：用户要检查 ziv 的工作效率。数据：① 2026-11-07 的 4 个真实会话（`agent/.ziv/traces` 114 步 + sessions.db，glm-5.3）；② mock 网关 + 临时目录对当前二进制的实测（零额度）。结论：**ziv 自身开销很小**（启动 18–50 ms、每回合请求构造 ~3 ms、工具 1–20 ms、记忆块排序 1000 条 ~30 ms），真实会话 98% 墙钟在 `llm_generation`（中位 4.65 s/次）；一句话的问题要 5–7 次串行往返 = 28–38 s，其中两个诱因（FileRead 4 KiB 帽、Grep 正则不命中）v0.9.3 / P6 已修。不合理的只有 ziv 自造的几处固定等待与空转，本批修掉：
+
+- **固定等待三连修（20bf24d）**：① cron 调度线程整睡 1 s、`deinit` 直接 join → REPL 退出多付 0–1000 ms（实测启动后立刻 `/quit` 等 1050 ms）→ 1 s tick 切成 50 ms 片轮询 `running`，节奏不变；实测退出等待 **1050 → ~75–125 ms**。② 工具批次的 UI 等待循环 `pollInput(100)`——循环同时是 join 点，1–20 ms 的 FileRead/Grep 批恒付 ~100 ms（traces 101–106 ms/批，每回合 5–7 批）→ 25 ms；mock 实测批次开销 ~36 ms。③ 后台任务 waiter 在进程退出后**无条件**等满 `PUMP_GRACE_MS`=1000 才落盘、才标 done → `Task.pumps_alive` 计数，两泵 EOF 即走、子孙占管道仍按 1 s 兜底；顺带 `done` 改为 waiter 最后一步置位（== 本线程不再触碰 `*t`），新增 `forget(id)` 释放已完成槽。三条各一单测
+- **生成期 `/命令` 路由（2cc89bb）**：回合中敲 `/stats` 被 `liveQueueSubmit` 当文本排队、轮间注入历史，模型花一轮 LLM 回答"没有这个命令"（11-07 真实会话 6.3 s）。排队槽按首字符 `/` 标记为命令（回显「↳ 命令排队 · 回合结束后执行」）；模型侧 `queuedTake` **原地跳过**命令槽（旁路请求不挡后面敲给模型的消息），回合结束经 `fillAutoSubmitFromQueue` 单独提交、主循环顶在 `auto_submit` 为空时再补取（命令分发不跑回合，排在它后面的项靠这里逐轮取走）。lineinput / repl 各一单测；pty 新增 **S35**
+- **trace 可观测（7069dcd）**：失败的 LLM 调用（TTFT 超时 / 网关错误 / 退避重试）此前不进 trace——11-07 那次 17.7 s 空等在 `/trace` 里是 3 步空白；现在 catch 块顶部记一步 `llm_generation`（conf 0、why `error: <名>`；Esc 取消是用户意图不记，否则 /diagnose 的弱步扫描会把取消算到模型头上）。成功步 out 带 `in / out / cached · ttft`（`StreamAgg.first_event_ms` → `CompleteResponse.ttft_ms`，tick 不算首事件）；`/stats` 加 `TTFT: avg · last · samples`。S9 / S35 加断言
+- **系统提示时间戳改日期精度（97ef937）**：分钟级时间戳让新会话的前缀缓存从第 24 行起全 miss（记忆块 + 规则块每会话全价重算）；CC 同口径只给日期
+- **记忆库存量清理（无代码改动，用户逐条确认后执行）**：`agent/.ziv/memory.db` 的 11 条**全部** `/memory forget`——6 条反思套话（含重复）、2 条原话复述、1 条琐碎、1 条冗余、1 条"dist 保持 git 跟踪"**与现行规则相反**。清空（sqlite 只读核对 0 行）后每请求少注入 ~1.6 KB 噪声，也去掉一条会误导模型的陈旧规则
+- **pty 套件**：`quit_and_wait` 容忍子进程已退出——S26 自己的 Ctrl-C（清草稿）+ 套件的 Ctrl-C 落在 1 s 双击窗口内直接退出；此前靠退出慢（等 cron tick ~1 s）恰好还能写入 `/quit`，退出变快后 pty 先关、写 `/quit` 报 EIO。S26 实为套件依赖了旧慢路径
+- **结果**：单测 **569（564 pass / 5 skip / 0 fail**；基线 564 + 5）；pty **35/35 ALL GREEN**（新增 S35）；退出等待、工具批次、后台完成三项实测达标
+- **合理、不动**：工具 schema 12 KB / 21 个（与 CC 同量级，描述瘦身要真模型 A/B）；Bash 批次串行（非并发安全，设计内）
+- **登记（未动）**：每任务 5–7 次 LLM 往返是模型行为，现状需真模型基准（3 任务 × 1 次，约 20 次调用）才能判，等授权；"读操作也批量"的提示词同理；tree-sitter 里程碑 2（大文件先给符号目录，省掉"猜 offset 重读"）是 P6 既定计划；bg_tasks 子孙占管道时 waiter 的 `join` 可能永久阻塞（代码走读判断，未复现，S13 用例不覆盖）；`/memory` 多次调用间访问计数递增（×2 → ×4），是否列表即续期待核实
