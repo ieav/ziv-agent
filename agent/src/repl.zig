@@ -2157,9 +2157,15 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     if (th) |t| {
                         t.detach();
                         // UI loop while the tools run: editor + live clock.
+                        // 25 ms poll quantum (was 100): the loop is also the
+                        // join point — a 1–20 ms FileRead/Grep batch used to
+                        // cost a flat ~100 ms of wall time (traces: 101–106
+                        // ms per batch, 5–7 batches per turn). Status-line
+                        // throttle (500 ms) and cron drain keep their own
+                        // clocks; 40 wakeups/s while a tool runs is nothing.
                         var last_status: i64 = 0;
                         while (!tool_job.done.load(.acquire)) {
-                            const n = termio.pollInput(100);
+                            const n = termio.pollInput(25);
                             if (n == 1) {
                                 if (lineinput.editorLiveKey(r, w) and !user_cancelled) {
                                     // Esc/Ctrl-C during tools: cancel the

@@ -20,7 +20,8 @@ pub const N: usize = 8;
 pub const CAPTURE_LIMIT: usize = 256 * 1024;
 /// /tasks 预览尾巴。
 pub const TAIL_CAP: usize = 4 * 1024;
-/// 进程退出后泵线程的 EOF 宽限（存活子孙占管道的场景，同 bash.zig）。
+/// 进程退出后泵线程的 EOF 宽限上限（存活子孙占管道的场景，同 bash.zig）。
+/// 两泵都 EOF 时 waiter 立刻走（见 pumps_alive），只有子孙占管道才等满。
 const PUMP_GRACE_MS: i64 = 1000;
 
 pub const Task = struct {
@@ -35,6 +36,9 @@ pub const Task = struct {
     exit_code: i32 = -1, // 原始 wait status；-1 = 运行中（互斥下读写）
     captured: std.ArrayList(u8) = .empty, // 互斥下追加
     truncated: bool = false,
+    /// 还在跑的泵线程数（stdout + stderr = 2）。waiter 用它判断"两泵都已
+    /// EOF"——此前无早退条件，进程退出后固定再等满 PUMP_GRACE_MS 才落盘。
+    pumps_alive: std.atomic.Value(u8) = std.atomic.Value(u8).init(2),
 };
 
 var mutex_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
@@ -145,6 +149,9 @@ pub fn start(
 /// poll 门控读管道 → 互斥下追加捕获（同前台 PipeReader 的节奏）。
 fn pump(ctx: PumpCtx) void {
     const t = ctx.task;
+    // 退出顺序（defer 逆序执行）：先关管道再减计数——waiter 看到 0 时
+    // 两泵都已释放 fd，随后的 join 只是收线程，不会再有读侧活动。
+    defer _ = t.pumps_alive.fetchSub(1, .release);
     defer ctx.src.close(t.io);
     var rbuf: [8192]u8 = undefined;
     var fr = ctx.src.reader(t.io, &rbuf);
@@ -188,9 +195,12 @@ fn waiter(ctx: WaiterCtx) void {
     } else {
         _ = std.c.waitpid(t.pid, &status, 0);
     }
-    // 泵收尾宽限：子孙占管道时强停（200ms 轮询内退出）。
+    // 泵收尾宽限：两泵都 EOF 就立刻走（常见情况：进程退出即 EOF）；
+    // 只有子孙占管道、泵还在 poll 时才等到上限 PUMP_GRACE_MS（200ms
+    // 轮询内退出）。此前无早退条件，每个后台任务完成后固定多等 1 s
+    // 才落盘、才标 done（2026-12-01 效率检查）。
     const t0 = util_time.nowMillis();
-    while (util_time.nowMillis() - t0 < PUMP_GRACE_MS) sleepMs(25);
+    while (t.pumps_alive.load(.acquire) > 0 and util_time.nowMillis() - t0 < PUMP_GRACE_MS) sleepMs(25);
     ctx.pumps[0].join();
     ctx.pumps[1].join();
     // 一次性落盘（截断标注附加在尾部）。
@@ -208,7 +218,6 @@ fn waiter(ctx: WaiterCtx) void {
         t.exit_code = status;
         unlock();
     }
-    t.done.store(true, .release);
     // T1.3 完成通知（2026-11-19）：入 attachment 收件箱，下一次用户查询
     // 随行注入——模型不再轮询 BgTask status。push 内部 dupe（waiter 线程
     // → main 线程所有权移交），满箱丢弃属尽力而为语义。
@@ -218,6 +227,8 @@ fn waiter(ctx: WaiterCtx) void {
         const how: []const u8 = if (t.exit_code & 0x7f != 0) "signal" else "exit";
         _ = attachment.pushNote(std.heap.smp_allocator, .bg_done, "background task #{d} finished ({s} code {d}): {s} — full output: {s}", .{ t.id, how, code, t.command, t.output_path });
     }
+    // 最后一步才置位：done == 本线程不再触碰 *t（forget() 据此释放）。
+    t.done.store(true, .release);
 }
 
 /// 停止一个运行中的任务（杀整个进程组，waiter 随后收割落状态）。
@@ -229,6 +240,23 @@ pub fn stop(id: u32) bool {
         if (t.id == id) {
             if (t.done.load(.acquire)) return false;
             wincompat.killGroup(t.pid);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 从面板移除一个**已完成**的任务并释放它（waiter 已落盘收尾，没有线程
+/// 再碰它）。运行中/未知返回 false——运行中的先 stop()，等 waiter 标 done。
+pub fn forget(id: u32) bool {
+    mutex();
+    defer unlock();
+    for (&slots) |*s| {
+        const t = s.* orelse continue;
+        if (t.id == id) {
+            if (!t.done.load(.acquire)) return false;
+            s.* = null;
+            freeTask(t);
             return true;
         }
     }
@@ -347,4 +375,75 @@ test "empty store: snapshot empty, stop unknown false" {
     defer a.free(snap);
     try std.testing.expectEqual(@as(usize, 0), snap.len);
     try std.testing.expect(!stop(99999));
+}
+
+test "a finished background task completes without the 1s pump grace" {
+    // `echo hi` exits at once and both pipes EOF; the waiter used to sleep
+    // the full PUMP_GRACE_MS anyway, so "done" (log flushed) landed ~1 s
+    // late. Now it lands within a few 25 ms polls.
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // posix sh spawn below
+    const a = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(a, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+
+    // Run in a scratch cwd: the task log lands in .ziv/tasks/ relative to it.
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved_len = std.process.currentPath(io, &cwd_buf) catch return error.TestUnexpectedResult;
+    const saved = try a.dupe(u8, cwd_buf[0..saved_len]);
+    defer a.free(saved);
+    const scratch = std.mem.print(&cwd_buf, "/tmp/ziv_bgtest_{d}", .{util_time.nowMillis()}) catch return error.TestUnexpectedResult;
+    std.Io.Dir.cwd().createDirPath(io, scratch) catch return error.TestUnexpectedResult;
+    std.process.setCurrentPath(io, scratch) catch return error.TestUnexpectedResult;
+    var restored = false;
+    defer if (!restored) {
+        std.process.setCurrentPath(io, saved) catch {};
+    };
+
+    const child = std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "echo hi" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    }) catch return error.TestUnexpectedResult;
+    const pid: i32 = child.id orelse return error.TestUnexpectedResult;
+
+    const t_start = util_time.nowMillis();
+    const id = try start(a, io, pid, child.stdout.?, child.stderr.?, "echo hi");
+
+    var snap = try snapshot(a);
+    var spins: usize = 0;
+    while (spins < 80) : (spins += 1) {
+        for (snap) |s| a.free(s.command);
+        a.free(snap);
+        snap = try snapshot(a);
+        var done = false;
+        for (snap) |s| if (s.id == id and !s.running) {
+            done = true;
+        };
+        if (done) break;
+        sleepMs(25);
+    }
+    const elapsed = util_time.nowMillis() - t_start;
+    var saw_done = false;
+    for (snap) |s| {
+        if (s.id == id and !s.running) {
+            saw_done = true;
+            try std.testing.expectEqual(@as(i32, 0), s.exit_code);
+        }
+        a.free(s.command);
+    }
+    a.free(snap);
+    try std.testing.expect(saw_done);
+    try std.testing.expect(elapsed < 400); // old shape: ~1000 (flat grace)
+    // Hand the slot back (done == waiter is finished with *t) so the
+    // testing allocator sees no leak and the store is empty again.
+    try std.testing.expect(forget(id));
+
+    // Back to the real cwd, then drop the scratch tree (the store keeps the
+    // completed slot; its log file lives in scratch — remove the dir last).
+    std.process.setCurrentPath(io, saved) catch {};
+    restored = true;
+    std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
 }

@@ -122,7 +122,14 @@ pub const CronScheduler = struct {
                 }
             }
 
-            wincompat.sleepMs(1000);
+            // 1 s tick in 50 ms slices: the cadence (due-check granularity)
+            // is unchanged, but deinit()'s join no longer waits out a whole
+            // sleeping second — REPL exit used to block 0–1000 ms here
+            // (measured 2026-12-01: /quit right after startup took 1050 ms).
+            var slept: u64 = 0;
+            while (slept < 1000 and self.running.load(.monotonic)) : (slept += 50) {
+                wincompat.sleepMs(50);
+            }
         }
     }
 
@@ -196,4 +203,15 @@ test "due tasks drain on the calling thread" {
     sched.drainDue();
     try std.testing.expect(T.ran_on != null);
     try std.testing.expectEqual(std.Thread.getCurrentId(), T.ran_on.?);
+}
+
+test "deinit joins within one sleep slice, not a whole tick" {
+    // The scheduler sleeps its 1 s tick in 50 ms slices so stop()/deinit()
+    // never waits out a sleeping second (REPL exit used to block ~1 s here).
+    var sched = CronScheduler.init(std.testing.allocator);
+    try sched.start();
+    const t0 = time_mod.nowMillis();
+    sched.deinit();
+    const elapsed = time_mod.nowMillis() - t0;
+    try std.testing.expect(elapsed < 500); // old shape: ~1000
 }
