@@ -39,6 +39,7 @@ ziv --version
 | `/mode [名]` | 权限模式:default / plan(只读规划,经 plan_approve 呈批出环)/ accept_edits / dont_ask / auto / bypass;无参轮换 |
 | `/model [名]` | LLM 模型切换(自定义网关名如 glm 系可用);无参开交互菜单 |
 | `/config` | 交互配置菜单(API key / Base URL / 输出风格,自动保存) |
+| `/effort` | 推理强度选择菜单(auto 按轮次分配 / max / high / low,每档带说明) |
 | `/compact` | 压缩上下文(`/compact phi` 为无 LLM 的纯截断) |
 | `/mcp add <名> <命令…>` | 接入 MCP 服务器(stdio/HTTP);配置后启动自动连接 |
 | `/quit` | 退出(退出前自动做记忆提取与转录存档) |

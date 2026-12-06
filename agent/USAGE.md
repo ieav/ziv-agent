@@ -11,7 +11,7 @@
 > **v0.9.4 — 工具面增量：ScheduleWakeup / plan_approve / `@` 引用 / 通知随行注入 + 生命周期钩子 + 三批审查修复**；
 > **v0.9.5 — /model 参数零校验双事故修复（flag / 空白 / 超长拒绝 + 未知名警示；0.9.4 曾覆盖重打同号，此号起版本与内容一一对应）**；
 > **v0.9.6 — /mode 带参直切（/mode 与 /model 冲突根修）+ pty S25/S26 端到端锁定**。
-> **v0.9.6 之后（main 领先，未发版）— toolkit 工具对接层（现成工具经 MCP stdio 接入，ziv 侧零改动）、plan 模式契约每回合注入、记忆修复批次 memory-fix（写入止血 / 首条消息注入 / 按问题检索 / 遗忘续期 / 事实查重 / 分窗提取 / `/memory` 子命令 / 用户层，五轮复审再修；详见 docs/memory-fix-plan.md）、traces 逐出保留 500、MCP readOnlyHint 信任开关、`std.fmt.allocPrint` / `std.fmt.bufPrint` 两个 0.17 弃用 API 清零（→ `Allocator.print` / `std.mem.print`）、**效率批 P44**（退出不再等 cron 1 s tick、工具批次轮询 100→25 ms、后台任务完成不再多等 1 s、生成期敲入的 `/命令` 回合结束后执行而不喂给模型、失败 LLM 调用进 trace + 生成步带 token/TTFT + `/stats` TTFT 行、系统提示时间戳改日期精度）**。
+> **v0.9.6 之后（main 领先，未发版）— toolkit 工具对接层（现成工具经 MCP stdio 接入，ziv 侧零改动）、plan 模式契约每回合注入、记忆修复批次 memory-fix（写入止血 / 首条消息注入 / 按问题检索 / 遗忘续期 / 事实查重 / 分窗提取 / `/memory` 子命令 / 用户层，五轮复审再修；详见 docs/memory-fix-plan.md）、traces 逐出保留 500、MCP readOnlyHint 信任开关、`std.fmt.allocPrint` / `std.fmt.bufPrint` 两个 0.17 弃用 API 清零（→ `Allocator.print` / `std.mem.print`）、**效率批 P44**（退出不再等 cron 1 s tick、工具批次轮询 100→25 ms、后台任务完成不再多等 1 s、生成期敲入的 `/命令` 回合结束后执行而不喂给模型、失败 LLM 调用进 trace + 生成步带 token/TTFT + `/stats` TTFT 行、系统提示时间戳改日期精度）**、**效率批 P46（2026-12-06 真模型基准驱动）**：推理强度按轮次分配（`/effort` 选择菜单 + auto 策略：首轮 high / 工具轮 low / 工具报错升 high / 单轮想过头时下一轮提醒；网关 400 自动去参）、思考 token 观测（冻结行「思考 N」+ `/stats` Reasoning 行）、账户并发限流专用退避（429/1302 → 5/15/30/60 s，Esc 可取消）、网关 200 后断流按瞬时错误自动重试、Bash `working_directory` 的 `cwd` 陷阱、时长显示分级（`3min 05s` / `1h 20min 30s`）、效率基准 `scripts/bench/`（pty S36–S42）**；**同日闭环复查 + 结构重做**（三份独立审查逐条核实后）：生成期 Esc 恢复为「中断 + 撤回」（自 2026-11-04 起显示成 `[API Error: ServerError]`，断流分支还曾把它当网络超时重发——三个后端的流式路径统一按原因上报）、冻结行打印完整原文（96 字节实时缓冲曾切掉行尾的「思考 N」）、强度与护栏判定改为「即将发出的请求」的纯函数（失败重试不再把规划轮降档、提醒随请求重发、工具不存在/被拒也升档、plan 模式不降档且提醒改为呈批）、400 回退只认点名参数、「不支持」提示每会话一次、预算重发的提醒计入被丢弃的那次、基准临时 HOME 用完即删（pty S43–S48）**。
 
 ---
 
@@ -199,7 +199,7 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 屏幕由三态状态机统一仲裁（`docs/tui-architecture.md`）：
 
 - **IDLE**：region 武装，**输入区常驻屏幕底部**（不再与输出混流），上方一行 hint（当前模式/模型提示）
-- **TURN**：回合进行中，同一输入块保持 pinned 底部、全程可编辑（见下节），meta 行变为状态行（当前工具/子代理进度）
+- **TURN**：回合进行中，同一输入块保持 pinned 底部、全程可编辑（见下节），meta 行变为状态行（当前工具/子代理进度）。**时长显示统一分级**（2026-12-06）：< 1 s 报毫秒 `101ms`，< 1 分钟 `4.6s`，之上 `3min 05s`，≥ 1 小时 `1h 20min 30s`；回合结束的冻结行 `✓ 完成 · in … → out … · LLM N次 … · 工具 N个 … · 总 … · 思考 N`（思考 token 为 0 时省略；`/trace`、`/stats`、`/bg`、反思行同口径）
 - **MODAL**：菜单/面板（/config、/resume、/bg、模型选择器…）打开时 region 解除、菜单流内自绘；**退出必经统一收口**——清残留 → 重 arm region → 输入块规范重画。菜单退出后不再有字符残留/输入被吞
 
 工具调用在对话记录中呈现**统一工具头** `⏺ Name(args)`（/run 与 agent 回合同一格式）；工具输出暗色显示，**Ctrl+O 切换详细/简要**（默认详细；简要=长输出只出前 3 行 + `… +N 行` 折叠提示，提示符下与回合中都可切）；**Ctrl+T 互切输出风格** default/concise（同 `/style`，同样两处可按，切换反馈行即时打印）。完整输出用 `/last` 回看。表格渲染用实心制表线（`┌─┬─┐` 全框），歧义宽度字符（em dash 等）按窄列对齐不劈叉。
@@ -208,7 +208,7 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 
 ### Esc / Ctrl-C 中断与撤回
 
-- **生成期间按 Esc（或 Ctrl-C）**：立刻中断当前回复流，刚发出的消息**自动回到输入框**（可编辑后回车重发），期间你提前打的字也会接在后面
+- **生成期间按 Esc（或 Ctrl-C）**：立刻中断当前回复流，刚发出的消息**自动回到输入框**（可编辑后回车重发），期间你提前打的字也会接在后面（响应头已到、首段内容未到的窗口里同样生效——2026-12-06 修复：此前一个月这里显示成 `[API Error: ServerError]`，输入不撤回）
 - **工具执行期间按 Esc（或 Ctrl-C）**：取消当前工具批次——正在跑的 Bash 由其看门狗**击杀整个进程组**（`timeout: 0` 无限命令也能解绑），尚未开始的调用直接短路跳过。取消后回合结束，取消/部分结果已按规范写入历史
 - **生成期间 / 工具执行期间直接打字**：输入框**全程在线、全功能**——方向键、Home/End/Delete、Ctrl 编辑键、↑↓ 翻历史、Shift+Enter 换行，与提示符下完全同一套编辑器。**回车 = 排队**：排队的补充在下一个工具轮注入**本轮**对话，流结束后仍未消费的排队内容自动作为下一轮发送；多行粘贴仍算**一条**消息。**以 `/` 开头的排队行是命令，不进对话**：回显标「↳ 命令排队 · 回合结束后执行」，回合一结束就按敲入顺序逐条执行（期间敲的普通消息照旧轮间注入，不会被命令挡住）。**编辑键永远不会取消生成**——只有 Esc / Ctrl-C 会
 - **提交后 5 秒内在空输入框按 Esc**：同样把刚发的消息撤回到输入框（回答已飞快完成时兜底）
@@ -222,11 +222,13 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 | `/quit`, `/q`, `/exit` | 退出 Ziv（**大小写不敏感**）；等价退出：空行 Ctrl-D、提示符下 **1 秒内快速连按两次 Ctrl-C**——三者都走完整收尾（记忆收尾 + 反思 + Goodbye；默认**零 LLM 等待**档：有模型可用时只把会话转录存档、下次启动后台做 LLM 提取；没有模型时走毫秒级的关键词提取（只存触发词所在的那一句）。实测退出 ~0.5s） |
 | `/version` | 显示版本号 |
 | `/terminal-setup` | Shift+Enter 换行的终端配置指引（kitty 协议终端已自动支持） |
-| `/stats` | 会话统计：消息数/token 估算/操作数、代码上下文片段数、压缩次数与回收量、**前缀缓存命中率**（cached_tokens，网关支持时显示）、**TTFT**（首字节时间：均值 / 最近值 / 样本数，流式成功响应才计）、模式/模型/能力档、总 token |
+| `/stats` | 会话统计：消息数/token 估算/操作数、代码上下文片段数、压缩次数与回收量、**前缀缓存命中率**（cached_tokens，网关支持时显示）、**TTFT**（首字节时间：均值 / 最近值 / 样本数，流式成功响应才计）、**Reasoning**（思考 token 与占输出的比例 + 当前强度档，网关报 reasoning_tokens 时显示）、模式/模型/能力档、总 token |
 | `/tools` | 列出所有已注册工具（含安全属性） |
 | `/run <ToolName> <json>` | 直接执行工具（走同一权限门 + hooks，不再绕过 Plan 模式） |
 | `/style` | **输出风格开关**（v0.9.1）：`/style` 查看当前风格；`/style concise` 切换简洁模式（结果优先：省略开场白/过程叙述/结尾复述）；`/style default` 切回。**Ctrl+T 快捷键两态互切**（提示符与回合中都可按）。写入 settings 并立即重建 system prompt，下一回合生效；也可在 `/config` 菜单选择 |
 | **模型 & 配置** | |
+| `/effort` | **推理强度选择菜单**（2026-12-06）：方向键选档，光标落在当前档（●），每档下方一行说明——不必记有哪些值。`/config` 里有同一入口 |
+| `/effort <档位>` | 直设：`auto`（默认：首轮规划 high、工具轮 low、模型即将看到的工具结果里有报错时下一轮升回 high、plan 模式每轮都 high；思考过头时下一次请求带提醒——本回合还没改动时提醒先落地，已有改动落盘后提醒验证收尾，plan 模式提醒呈批计划；写文件的那一轮不算空转）/ `max`（= 原行为，不发参数）/ `high` / `low`。写入 settings（`reasoning_effort`），下一回合生效；子代理在下一次 dispatch 时读当前档（会话中途换档即可生效），压缩摘要同源。判定只看即将发出的请求：失败重试不会把规划轮降成续轮，提醒跟着请求走。仅对支持 `reasoning_effort` 的模型起作用（GLM-5.2+），网关拒绝时自动去掉该参数重发并在本会话停用（提示一次；菜单标题会标注） |
 | `/model`、`/models` | **交互式模型选择器**（方向键 + Enter；q 显示纯文本列表） |
 | `/model <name>` | 切换到指定模型（如 `claude-sonnet-4-6`、`gpt-4o`、`llama3.2`，自定义名如 `glm-4.6` 可选后端接入） |
 | `/mode [name]` | 权限模式切换（**已持久化**到 settings，重启不再回落）。v0.9.6 起支持带参直切：`/mode plan`、`/mode default`、`/mode auto`、`/mode accept_edits`、`/mode dont_ask`、`/mode bypass`（下划线/连字符等价、大小写不敏感；非法名列出合法值）；无参 `/mode` 仍为循环轮换 |
@@ -439,6 +441,10 @@ ziv> /model glm-4.6         # 识别不了的自定义名 + 已配网关 → 询
 ```
 
 保存目标 `~/.config/ziv/settings.json`。自动错误修复关掉后，429/超时/溢出等错误直接进**错误选择器**（重试/换模型/压缩/放弃，人工裁决）。
+
+两类瞬时故障的退避（2026-12-06，开关同为 `auto_fix`）：
+- **账户并发占满**（网关 429 + 错误码 1302）：等的是「同一账户上别的请求跑完」，通用梯子 1 s/2 s 必然耗尽——改走 5 / 15 / 30 / 60 s 专用梯子（共 4 次，状态行写明「账户并发已满」），等待期间 **Esc 可取消**。同时开着 Claude Code 与 ziv 且共用一个 GLM 账户时最常见。
+- **网关 200 后断流**（响应头到了、一个字节的流数据都没有）：按网络超时处理，走 1 s / 2 s 自动重试，不再按「空响应」结束回合。
 
 ### 对话管理命令
 
@@ -751,6 +757,7 @@ session          → 运行时设置
   "default_backend": null,
   "max_tokens": 16384,
   "output_style": "default",
+  "reasoning_effort": "auto",
   "mcp_autostart": true,
   "auto_fix": true,
   "auto_deep_compact": true,
@@ -787,6 +794,7 @@ session          → 运行时设置
 | `default_backend` | string | null | 显式后端覆盖（"openai"/"claude"/"ollama"）——自定义模型名（glm-4.6 等）路由到已配网关，压过名字检测 |
 | `max_tokens` | integer | `16384` | 单次响应输出上限 (1-128000)。思考型模型的思考 token 计入此预算；耗尽时自动翻倍重试（上限 32768） |
 | `output_style` | string | `"default"` | 输出风格：default / **concise**（结果优先：省略开场白/过程叙述/结尾复述）；`/style` 命令或 **Ctrl+T** 快捷键切换，`/config` 菜单可选；非法值回落 default |
+| `reasoning_effort` | string | `"auto"` | 推理强度（2026-12-06）：**auto**（首轮 high / 工具轮 low / 工具结果有报错后升 high / plan 模式每轮 high / 思考过头时提醒，写文件的那一轮不算）/ `max`（不发参数，= 原行为）/ `high` / `low`；`/effort` 选择菜单或 `/config` 切换；非法值回落 auto。主循环每回合读、子代理每次 dispatch 读——会话中途换档即刻生效。仅对认 `reasoning_effort` 的模型生效（GLM-5.2+；其它网关 400 后本会话自动停用）。真模型基准：优化 / 写功能类任务比 max 快 4–14 倍，修复类持平——见 `scripts/bench/README.md` |
 | `mcp_autostart` | boolean | `true` | 启动自动连接已配置的 MCP 服务器 |
 | `auto_fix` | boolean | `true` | 自动错误恢复（429/超时退避重试、溢出自动压缩）；关 → 错误直接进选择器 |
 | `auto_deep_compact` | boolean | `true` | 上下文压力下自动 LLM 提炼压缩（摘要+最近轮原文）；关 → 压力直落 φ 截断 |
