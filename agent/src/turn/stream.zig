@@ -15,6 +15,8 @@ const mpsc_queue = @import("../task/mpsc_queue.zig");
 const llm_watchdog = @import("../util/llm_watchdog.zig");
 const menu = @import("../util/menu.zig");
 const json_tree = @import("../util/json_tree.zig");
+const tokens_mod = @import("../util/tokens.zig");
+const format_mod = @import("../util/format.zig");
 const allocator = std.heap.smp_allocator;
 
 const dupeJsonValue = json_tree.dupeJsonValue;
@@ -34,6 +36,12 @@ const StreamAgg = struct {
     usage: llm.provider.Usage = .{ .input_tokens = 0, .output_tokens = 0 },
     stop_reason: llm.provider.CompleteResponse.StopReason = .end_turn,
     saw_error: ?llm.provider.ProviderError = null,
+    /// `.done` 已到：这次生成完整收尾了（思考护栏据此区分"被中止"和
+    /// "恰好在中止的同一瞬间跑完"）。
+    done_seen: bool = false,
+    /// 本轮至今的思考量（估算 token，按 thinking 增量累加）——思考护栏的
+    /// 流式截断看它。
+    reasoning_est: u64 = 0,
     /// One-shot dim "(thinking…)" marker: reasoning streams (GLM
     /// reasoning_content / Claude thinking) used to render as dead silence
     /// for seconds, reading like a hang.
@@ -65,6 +73,28 @@ const StreamAgg = struct {
         self.text.deinit(self.alloc);
         // Tool strings are session-lifetime (freed with history); just drop the list.
         self.tools.deinit(self.alloc);
+    }
+
+    /// 思考护栏截断后、重发之前：被中止那次的半截输出不能和重发的拼在
+    /// 一起——文本、工具调用、usage、结束原因全部清零。已经显示出来的
+    /// 思考行留在转写里（它确实发生过）。
+    fn resetForRetry(self: *StreamAgg) void {
+        for (self.tools.items) |*tu| {
+            self.alloc.free(tu.id);
+            self.alloc.free(tu.name);
+            freeJsonValue(self.alloc, tu.input);
+        }
+        self.tools.clearRetainingCapacity();
+        self.text.clearRetainingCapacity();
+        self.line_buf.clearRetainingCapacity();
+        self.line_buf.append(self.alloc, ' ') catch {};
+        self.line_cols = 0;
+        self.at_line_start = true;
+        self.usage = .{ .input_tokens = 0, .output_tokens = 0 };
+        self.stop_reason = .end_turn;
+        self.done_seen = false;
+        self.saw_error = null;
+        self.first_event_ms = 0;
     }
 
     /// Flush one buffered output line above the live region. The buffer is
@@ -250,7 +280,8 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
                 }
             }
         },
-        .thinking_delta => {
+        .thinking_delta => |d| {
+            self.reasoning_est += tokens_mod.estimateTokens(d);
             if (!self.thinking_shown) {
                 self.thinking_shown = true;
                 lineinput.regionPrintLine(self.w, "\x1b[2m(thinking…)\x1b[0m\n");
@@ -271,6 +302,7 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
             self.stop_reason = .tool_use;
         },
         .done => |u| {
+            self.done_seen = true;
             if (u.usage) |uu| self.usage = uu;
             // Adopt the wire's stop verdict (max_tokens would previously
             // vanish here — finish_reason was dropped on the stream path
@@ -353,6 +385,10 @@ const StreamJob = struct {
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     err: ?anyerror = null,
     cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// 这次取消是思考护栏的截断（UI 循环先置它、再 requestCancel）——不是
+    /// 用户按的 Esc。streamComplete 据此把 provider 报出的 EscCancelled 改走
+    /// "带提醒重发"。
+    guard_cut: bool = false,
     /// The pump publishes its connection's fd here once connected
     /// (-1 = none). The UI loop, on cancel, shutdown(2)s it — the pump's
     /// blocking read fails and the stream unwinds.
@@ -453,6 +489,16 @@ test "outputBudgetExhausted detects the cap signature" {
     try std.testing.expect(!outputBudgetExhausted(SR.end_turn, 5000, 0));
 }
 
+/// 思考护栏的流式截断（llm/effort.zig roundBudget）：本轮思考一到预算就
+/// 中止这次生成、原样重发一次，请求末尾多一条提醒。只做一次——重发的那次
+/// 再想过头也放它跑完（下一轮的事后提醒接着管）。
+pub const Guard = struct {
+    /// 本轮思考的预算（估算 token）。
+    budget_tokens: u32,
+    /// 重发时附在请求末尾的提醒正文（调用方的栈缓冲，本次调用期间有效）。
+    note: []const u8,
+};
+
 pub fn streamComplete(
     prov: llm.Provider,
     cron: ?*task_mod.CronScheduler,
@@ -466,6 +512,10 @@ pub fn streamComplete(
     file_writer: *std.Io.File.Writer,
     alloc: std.mem.Allocator,
     had_thinking: *bool,
+    /// 思考护栏的流式截断（见 Guard）；null = 不截断。
+    guard: ?Guard,
+    /// 本次调用里截断是否真的发生（调用方据此把回应标成"带提醒产出"）。
+    guard_cut: ?*bool,
 ) !llm.provider.CompleteResponse {
     var agg = StreamAgg{
         .alloc = alloc,
@@ -515,99 +565,74 @@ pub fn streamComplete(
     // it drains the event queue, keeps the editor interactive (full
     // editing while the network runs), ticks the status row, and cancels
     // via the flag on Esc/Ctrl-C.
-    var job = StreamJob{ .alloc = allocator, .queue = .init() };
-    var job_opts = opts;
-    if (r != null) {
-        job_opts.cancel_flag = &job.cancel;
-        job_opts.cancel_fd = &job.cancel_fd;
-    }
-    var cb_err: ?anyerror = null;
-    {
-        const th = std.Thread.spawn(.{}, StreamJob.pump, .{ &job, prov, history, job_opts }) catch null;
-        if (th) |t| {
-            t.detach(); // joined logically below by waiting for done
-            ui: while (true) {
-                // 1) Drain events into the aggregator (pure processing —
-                //    streamCb no longer touches stdin).
-                while (job.queue.pop()) |ev| {
-                    streamCb(@ptrCast(&agg), ev) catch |err| {
-                        cb_err = err;
-                        job.cancel.store(true, .release);
-                        break :ui;
-                    };
-                    job.release(ev);
+    //
+    // 最多两次：第二次只可能是思考护栏的截断重发（guard_msgs = history +
+    // 一条提醒）。每次一个全新的 job——取消标志必须是干净的。
+    const cut_budget: ?u32 = if (guard) |g| g.budget_tokens else null;
+    var guard_msgs: ?[]llm.Message = null;
+    defer if (guard_msgs) |gm| {
+        // 最后一条（提醒）是这里造的：正文、块数组都要放；前面是 history
+        // 的浅拷贝。
+        alloc.free(@constCast(gm[gm.len - 1].content[0].text));
+        alloc.free(@constCast(gm[gm.len - 1].content));
+        alloc.free(gm);
+    };
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        var job = StreamJob{ .alloc = allocator, .queue = .init() };
+        var job_opts = opts;
+        if (r != null) {
+            job_opts.cancel_flag = &job.cancel;
+            job_opts.cancel_fd = &job.cancel_fd;
+        }
+        const msgs: []const llm.Message = guard_msgs orelse history;
+        const cb_err = pumpOnce(&job, prov, cron, msgs, job_opts, &agg, r, w, if (attempt == 0) cut_budget else null);
+        // The duped tool strings never reached history on any failure
+        // below — free them here.
+        const free_tools = struct {
+            fn f(a: std.mem.Allocator, ag: *StreamAgg) void {
+                for (ag.tools.items) |*tu| {
+                    a.free(tu.id);
+                    a.free(tu.name);
+                    freeJsonValue(a, tu.input);
                 }
-                if (job.isDone()) break :ui;
-                // 2) Stdin: 100ms slice. Bytes edit the persistent editor
-                //    (editorLiveKey drains everything available); a quiet
-                //    slice ticks the status row.
-                if (r) |rr| {
-                    const n = termio.pollInput(100);
-                    if (n == 1) {
-                        if (lineinput.editorLiveKey(rr, w)) {
-                            job.requestCancel();
-                        }
-                    } else if (n == 0) {
-                        // Quiet slice: cron tasks (same starvation fix as
-                        // the tool-phase loop) + the status tick.
-                        if (cron) |cp| cp.drainDue();
-                        streamCb(@ptrCast(&agg), .tick) catch {};
-                    }
-                } else {
-                    // No reader (non-interactive): wait for the pump.
-                    util_time.sleepMs(50);
-                }
+                ag.tools.clearRetainingCapacity();
             }
-            // Wait for the pump to land (cancellation needs it to notice
-            // the flag and exit; the queue may still receive its last
-            // events — drain them without processing on the error path).
-            while (!job.isDone()) {
-                while (job.queue.pop()) |ev| {
-                    if (cb_err == null) {
-                        streamCb(@ptrCast(&agg), ev) catch |err| {
-                            cb_err = err;
-                            job.requestCancel();
-                        };
-                    }
-                    job.release(ev);
-                }
-                util_time.sleepMs(10);
-            }
-        } else {
-            // No thread available: degrade to the synchronous pump (no
-            // live editing — same shape as before P2).
-            prov.stream(history, job_opts, @ptrCast(&agg), streamCb) catch |err| {
-                job.err = err;
-            };
+        }.f;
+        if (cb_err) |err| {
+            free_tools(alloc, &agg);
+            return err;
         }
-    }
-    if (cb_err) |err| {
-        for (agg.tools.items) |*tu| {
-            alloc.free(tu.id);
-            alloc.free(tu.name);
-            freeJsonValue(alloc, tu.input);
+        // 思考护栏：本轮思考超过预算而被中止 → 原样重发一次，末尾多一条
+        // 提醒。响应恰好在中止的同一瞬间完整到达（done 已处理）就不重发。
+        if (job.guard_cut and !agg.done_seen and attempt == 0 and cut_budget != null) {
+            const g = guard.?;
+            var tb: [24]u8 = undefined;
+            std.Io.Writer.print(agg.tw orelse w, "  \x1b[2m[思考护栏 · 本轮思考已超过 {s} tok —— 中止，带提醒重发]\x1b[0m\n", .{format_mod.writeCompactTokens(&tb, g.budget_tokens)}) catch {};
+            std.Io.File.Writer.flush(file_writer) catch {};
+            logger.notice("thinking guard: round cut at ~{d} reasoning tokens — resending once with a note", .{g.budget_tokens});
+            if (guard_cut) |p| p.* = true;
+            // 提醒作为一条单独的 user 消息附在请求末尾（请求专用，不进历史）。
+            const nb = try alloc.alloc(llm.ContentBlock, 1);
+            nb[0] = .{ .text = try alloc.dupe(u8, g.note) };
+            const arr = try alloc.alloc(llm.Message, msgs.len + 1);
+            @memcpy(arr[0..msgs.len], msgs);
+            arr[msgs.len] = .{ .role = .user, .content = nb, .timestamp = 0 };
+            guard_msgs = arr;
+            agg.resetForRetry();
+            continue;
         }
-        return err;
-    }
-    if (job.err) |err| {
-        // Hard transport failure / Esc cancel / TTFT kill before any
-        // event: the saw_error path below never ran, so free the duped
-        // tool strings here — they never reached history.
-        for (agg.tools.items) |*tu| {
-            alloc.free(tu.id);
-            alloc.free(tu.name);
-            freeJsonValue(alloc, tu.input);
+        if (job.err) |err| {
+            // Hard transport failure / Esc cancel / TTFT kill before any
+            // event.
+            free_tools(alloc, &agg);
+            return err;
         }
-        return err;
-    }
-    if (agg.saw_error) |e| {
-        // These dupes never made it into history — free them here.
-        for (agg.tools.items) |*tu| {
-            alloc.free(tu.id);
-            alloc.free(tu.name);
-            freeJsonValue(alloc, tu.input);
+        if (agg.saw_error) |e| {
+            free_tools(alloc, &agg);
+            return e;
         }
-        return e;
+        break;
     }
 
     var blocks: std.ArrayList(llm.ContentBlock) = .empty;
@@ -639,6 +664,89 @@ pub fn streamComplete(
         // start; -1 when the gateway never sent one (error/empty).
         .ttft_ms = if (agg.first_event_ms != 0) agg.first_event_ms - agg.req_t0 else -1,
     };
+}
+
+/// 一次泵：起 worker 线程跑 provider 的流式读取，本线程当 UI 循环把事件排干。
+/// 返回 streamCb 的错误（null = 没有）；provider 的错误经 job.err 上报。
+/// `guard_budget` 非空时，估算的思考量一到预算就请求取消——先置
+/// job.guard_cut 再 requestCancel，provider 那边看到的只是一次取消。
+fn pumpOnce(
+    job: *StreamJob,
+    prov: llm.Provider,
+    cron: ?*task_mod.CronScheduler,
+    msgs: []const llm.Message,
+    opts: llm.provider.CompleteOptions,
+    agg: *StreamAgg,
+    r: ?*std.Io.Reader,
+    w: *std.Io.Writer,
+    guard_budget: ?u32,
+) ?anyerror {
+    var cb_err: ?anyerror = null;
+    const th = std.Thread.spawn(.{}, StreamJob.pump, .{ job, prov, msgs, opts }) catch null;
+    if (th) |t| {
+        t.detach(); // joined logically below by waiting for done
+        ui: while (true) {
+            // 1) Drain events into the aggregator (pure processing —
+            //    streamCb no longer touches stdin).
+            while (job.queue.pop()) |ev| {
+                streamCb(@ptrCast(agg), ev) catch |err| {
+                    cb_err = err;
+                    job.cancel.store(true, .release);
+                    break :ui;
+                };
+                job.release(ev);
+            }
+            if (job.isDone()) break :ui;
+            // 思考护栏（流式截断）：思考进行中就中止本轮。
+            if (guard_budget) |budget| {
+                if (agg.reasoning_est >= budget) {
+                    job.guard_cut = true;
+                    job.requestCancel();
+                }
+            }
+            // 2) Stdin: 100ms slice. Bytes edit the persistent editor
+            //    (editorLiveKey drains everything available); a quiet
+            //    slice ticks the status row.
+            if (r) |rr| {
+                const n = termio.pollInput(100);
+                if (n == 1) {
+                    if (lineinput.editorLiveKey(rr, w)) {
+                        job.requestCancel();
+                    }
+                } else if (n == 0) {
+                    // Quiet slice: cron tasks (same starvation fix as
+                    // the tool-phase loop) + the status tick.
+                    if (cron) |cp| cp.drainDue();
+                    streamCb(@ptrCast(agg), .tick) catch {};
+                }
+            } else {
+                // No reader (non-interactive): wait for the pump.
+                util_time.sleepMs(50);
+            }
+        }
+        // Wait for the pump to land (cancellation needs it to notice
+        // the flag and exit; the queue may still receive its last
+        // events — drain them without processing on the error path).
+        while (!job.isDone()) {
+            while (job.queue.pop()) |ev| {
+                if (cb_err == null) {
+                    streamCb(@ptrCast(agg), ev) catch |err| {
+                        cb_err = err;
+                        job.requestCancel();
+                    };
+                }
+                job.release(ev);
+            }
+            util_time.sleepMs(10);
+        }
+    } else {
+        // No thread available: degrade to the synchronous pump (no
+        // live editing, no cut — same shape as before P2).
+        prov.stream(msgs, opts, @ptrCast(agg), streamCb) catch |err| {
+            job.err = err;
+        };
+    }
+    return cb_err;
 }
 
 test "toolArgSummary picks the informative field and caps length" {

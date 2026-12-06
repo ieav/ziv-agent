@@ -1730,6 +1730,15 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 var ntb: [16]u8 = undefined;
                 std.Io.Writer.print(ow, "\x1b[2m  [思考护栏 · 上一轮 {s} tok —— 本次请求已带提醒：少想多做]\x1b[0m\n", .{format_mod.writeCompactTokens(&ntb, n.round_tokens)}) catch {};
             }
+            // 思考护栏 · 流式截断：auto 档的普通续轮，本轮思考超过预算就
+            // 中止、原样重发并带提醒（一次）。预算与文案同样是请求的函数。
+            var guard_cut = false;
+            var cut_buf: [effort_mod.NUDGE_MAX_BYTES]u8 = undefined;
+            const cut = effort_mod.roundBudget(effort_setting, view);
+            const guard: ?stream_mod.Guard = if (cut) |c|
+                .{ .budget_tokens = c.budget_tokens, .note = effort_mod.writeCutNote(&cut_buf, c) }
+            else
+                null;
             // F1: ephemeral code-context tail — request-only, freed with the
             // iteration（拼装见 buildIterTail：代码上下文/相关记忆 + 会话
             // 笔记 + 思考提醒）。
@@ -1748,7 +1757,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // Interactive stream: the UI loop's cancel flag (P2) —
                 // Esc/Ctrl-C fails the pump's idle wait cross-thread.
                 .cancel_flag = null, // set by streamComplete's StreamJob
-            }, r, w, ow, &file_writer, allocator, &had_thinking) catch |err| {
+            }, r, w, ow, &file_writer, allocator, &had_thinking, guard, &guard_cut) catch |err| {
                 // Every failed attempt enters the live trace — TTFT
                 // timeouts, gateway errors, the backoff retries between
                 // them (2026-11-07: a session lost 17.7 s to a dead gateway
@@ -1891,6 +1900,18 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 break;
             };
 
+            if (guard_cut) {
+                // 被中止的那次没有 usage 上报（流被掐断）：按预算计入，实际
+                // 只多不少。重发产出的回应标成"带提醒产出"（护栏的累计计数
+                // 由此得出），这一次计入两次 LLM 调用。
+                if (cut) |c| {
+                    sent_note = .{ .kind = c.kind, .round_tokens = c.budget_tokens, .turn_tokens = turn_reasoning_tokens + c.budget_tokens };
+                    turn_reasoning_tokens += c.budget_tokens;
+                    total_reasoning_tokens += c.budget_tokens;
+                    turn_out += c.budget_tokens;
+                    total_output_tokens += c.budget_tokens;
+                }
+            }
             // 网关不认 reasoning_effort：openai 后端已去参重试成功——整个会话
             // 提示一次（/effort 菜单里同样会标注"当前模型不支持"）。标志是
             // 会话级的：按回合存的话，之后每个回合的首轮都会再打一遍"已自动
@@ -1942,7 +1963,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         .reasoning_effort = round_effort,
                         .tools = reg.toolSpecs(),
                         .cancel_flag = null,
-                    }, r, w, ow, &file_writer, allocator, &had_thinking) catch |err2| {
+                    }, r, w, ow, &file_writer, allocator, &had_thinking, null, null) catch |err2| {
                         if (err2 == error.EscCancelled) {
                             esc_after_retry = true; // the Esc recall below owns the messaging
                         } else {
@@ -2015,7 +2036,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // llm_t0, folding the discarded attempt into this window — a
             // bounded overcount, simpler than threading a second t0
             // through the escalation loop.
-            turn_llm_calls += 1;
+            turn_llm_calls += 1 + @as(u32, @intFromBool(guard_cut)); // 截断重发是两次请求
             turn_clock.roundDone(turn_llm_calls); // StreamJob ticker mirror
             turn_llm_ms += util_time.nowMillis() - llm_t0;
 
@@ -2023,6 +2044,13 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // token account and TTFT so /trace can answer "where did the
             // time go" without a separate /stats run.
             if (live_trace) |*t| {
+                if (guard_cut) {
+                    // 被截断的那次尝试没有 usage（流被掐断），单列一步——/trace
+                    // 里能看到这一轮多花了一次请求，以及是护栏截的。
+                    var cut_tb2: [96]u8 = undefined;
+                    const cut_desc = std.mem.print(&cut_tb2, "reasoning past the {d}-token budget — aborted, resent with a note", .{cut.?.budget_tokens}) catch "thinking guard";
+                    traceAddStep(t, .llm_generation, 0.5, "history + system prompt", cut_desc, "thinking guard", @intCast(util_time.nowMillis() - llm_t0), allocator) catch {};
+                }
                 const gen_conf: f64 = if (response.usage.output_tokens > 0) 0.9 else 0.4;
                 const shape: []const u8 = if (response.content.len > 0) "content blocks" else "empty response";
                 var ttft_buf: [24]u8 = undefined;

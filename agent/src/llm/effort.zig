@@ -3,7 +3,9 @@
 //! 背景（2026-12-06 真模型基准，GLM-5.4，三个沙盒任务）：网关默认每轮
 //! 都按最高强度思考，「优化」与「写功能」类任务 91%–97% 的输出 token 是
 //! 思考（单任务 4 万多 token ≈ 7 分钟），其中一轮把 16384 的输出上限全
-//! 部想完、正文为空。按轮次分配强度后同类任务 35 秒完成，测试全过。
+//! 部想完、正文为空。按轮次分配强度后的重复验证（每档 3 次，2026-12-06）：
+//! auto 9/9 完成、max 6/9；优化类中位 212 s 对 max 的三次 500 s 超时，写模块
+//! 116 s 对 186 s，修测试持平——强度只在「调研空转」型任务上带来 2 倍以上。
 //!
 //! 为什么这样分是安全的（"编排合理"的保证机制，不是拍脑袋）：
 //!   · 只有产物可校验的轮次才降档——工具调用轮的输出会被 schema、
@@ -337,11 +339,41 @@ pub fn escalationNote(setting: Setting, view: RequestView, discarded_tokens: u32
     return .{ .kind = noteKindFor(turn, view.plan_mode), .round_tokens = discarded_tokens, .turn_tokens = turn_tokens };
 }
 
+// ── 流式截断 ─────────────────────────────────────────────────────────────
+// 档位和事后提醒都管不住单轮烧掉一万多 token 的尾部：v-auto T2 连着三轮
+// 16,132 / 10,496 / 12,657（全是 Bash 调研轮），而提醒只能在下一轮生效。
+// 截断在思考进行中就中止这一轮、原样重发并带提醒，省下的是本轮剩余的时间。
+//
+// 预算（2026-12-06 基准数据）：auto/low 的续轮里思考 ≥ 3,000 的轮次——调研式
+// 空转从 5,726 起到 16,132；产出型的重思考（写文件的那一轮）最高 6,693
+// （T3 新写折扣码模块）。预算取 10,000：高于实测到的所有写入轮，只砍一万
+// 以上的空转。样本很小，阈值随重复验证的数据再校准。
+
+/// 普通续轮本轮思考的预算（估算 token）。
+pub const ROUND_BUDGET_TOKENS: u32 = 10_000;
+
+pub const CutNote = struct { kind: NoteKind, budget_tokens: u32 };
+
+/// 本轮思考的预算；null = 不截断——auto 之外的档位、规划轮、plan 模式、
+/// 带报错的升档轮，这些轮次本来就该想。
+pub fn roundBudget(setting: Setting, view: RequestView) ?CutNote {
+    if (setting != .auto or view.plan_mode) return null;
+    const s = scanTurn(view.msgs);
+    if (s.last_assistant == null or s.pending_error) return null;
+    const turn = view.msgs[s.turn_start..];
+    return .{ .kind = noteKindFor(turn, false), .budget_tokens = ROUND_BUDGET_TOKENS };
+}
+
+/// 截断后重发所带的提醒正文。buf 装不下 → 只留首句，不让请求失败。
+pub fn writeCutNote(buf: []u8, cut: CutNote) []const u8 {
+    return std.mem.print(buf, "[ziv] 本轮思考已超过 {d} tokens，已中止{s}", .{ cut.budget_tokens, noteTail(cut.kind) }) catch "[ziv] 本轮思考已过多，已中止";
+}
+
 /// 菜单里每档的一行说明（/effort 与 /config 共用）。
 pub fn settingHint(setting: Setting) []const u8 {
     return switch (setting) {
-        .auto => "首轮规划 high，工具轮 low，工具有报错时下一轮升回 high。实测：优化/写功能类比 max 快 10 倍以上",
-        .max => "每轮都最深推理（网关默认 = 原行为）。大重构最稳，但慢：同类任务 7-8 分钟，思考占九成",
+        .auto => "首轮规划 high，工具轮 low，工具有报错时下一轮升回 high。实测（每档 3 次）：优化类 3/3 完成、约快 2.4 倍（max 只完成 1/3）；写模块 3/3、约快 1.4 倍；修测试持平",
+        .max => "每轮都最深推理（网关默认 = 原行为）。适合要反复权衡的大改动；慢：优化类任务 3 次里 3 次跑满 5 分钟超时",
         .high => "每轮都较深推理。比 max 快，适合改动面大、要反复权衡的任务",
         .low => "每轮都最浅。只适合机械的小改动，疑难问题容易漏",
     };
@@ -690,6 +722,43 @@ test "effort: note text names the tokens and the right action for each kind" {
     // 缓冲太小：只给首句，不报错。
     var tiny: [16]u8 = undefined;
     try std.testing.expectEqualStrings(NUDGE_HEAD, writeNote(&tiny, note));
+}
+
+test "effort: streaming cut budget — plain continuation rounds only, wording follows the turn" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 规划轮：不截断（规划本来就该想）。
+    try std.testing.expect(roundBudget(.auto, .{ .msgs = tHistory(a, "x", &.{}) }) == null);
+    // 普通续轮：预算 10,000，提醒叫它去落地。
+    {
+        const b = roundBudget(.auto, .{ .msgs = tHistory(a, "x", &.{.{ .id = "c1" }}) }).?;
+        try std.testing.expectEqual(NoteKind.land, b.kind);
+        try std.testing.expectEqual(ROUND_BUDGET_TOKENS, b.budget_tokens);
+    }
+    // 已有写入落盘：提醒叫它验证。
+    {
+        const h = tHistory(a, "build", &.{ .{ .id = "w1", .name = "FileWrite" }, .{ .id = "c2" } });
+        try std.testing.expectEqual(NoteKind.verify, roundBudget(.auto, .{ .msgs = h }).?.kind);
+    }
+    // 带报错的升档轮、plan 模式、固定档：不截断。
+    try std.testing.expect(roundBudget(.auto, .{ .msgs = tHistory(a, "x", &.{.{ .id = "c1", .err = true }}) }) == null);
+    try std.testing.expect(roundBudget(.auto, .{ .msgs = tHistory(a, "x", &.{.{ .id = "c1" }}), .plan_mode = true }) == null);
+    try std.testing.expect(roundBudget(.max, .{ .msgs = tHistory(a, "x", &.{.{ .id = "c1" }}) }) == null);
+    try std.testing.expect(roundBudget(.low, .{ .msgs = tHistory(a, "x", &.{.{ .id = "c1" }}) }) == null);
+    // 预算在实测到的"产出型重思考"之上（写入轮最高 6,693）。
+    try std.testing.expect(ROUND_BUDGET_TOKENS > 6_693);
+
+    var buf: [NUDGE_MAX_BYTES]u8 = undefined;
+    const land = writeCutNote(&buf, .{ .kind = .land, .budget_tokens = ROUND_BUDGET_TOKENS });
+    try std.testing.expect(std.mem.startsWith(u8, land, "[ziv] 本轮思考已超过 10000 tokens，已中止"));
+    try std.testing.expect(std.mem.endsWith(u8, land, NUDGE_TAIL));
+    const plan = writeCutNote(&buf, .{ .kind = .plan, .budget_tokens = ROUND_BUDGET_TOKENS });
+    try std.testing.expect(std.mem.endsWith(u8, plan, NUDGE_TAIL_PLAN));
+    try std.testing.expect(land.len <= NUDGE_MAX_BYTES and plan.len <= NUDGE_MAX_BYTES);
+    var tiny: [16]u8 = undefined;
+    try std.testing.expect(std.mem.startsWith(u8, writeCutNote(&tiny, .{ .kind = .land, .budget_tokens = 1 }), "[ziv]"));
 }
 
 test "effort: every setting has a menu slot, label and hint" {

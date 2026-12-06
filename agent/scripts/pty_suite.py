@@ -2726,6 +2726,13 @@ class _ScriptedGateway:
                         budget escalation
       slow_stream       headers at once, first payload after 3s, then a chunk every
                         0.3s for ~6s, then [DONE] (Esc-window probe)
+      runaway_once      probe call, then a CONTINUATION round that streams reasoning
+                        deltas past the cut budget (≈14K tokens up front, then 1.3K
+                        every 0.3s until the client cancels); the resend (carrying
+                        the cut note) gets ≈14K of reasoning too and then a final —
+                        proving the resend itself is never cut
+      runaway_first     the FIRST request of a turn streams ≈14K of reasoning and
+                        finishes normally — a planning round is never cut
     The step-counted modes key on `steps` = streaming requests since the test
     last reset it to 0 — NOT on the whole history's tool-message count: a second
     turn in the same session starts with that count already ≥ 2 and would skip
@@ -2772,6 +2779,30 @@ class _ScriptedGateway:
                 fin = _json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage})
                 self.wfile.write(f"data: {fin}\n\ndata: [DONE]\n\n".encode())
 
+            def _chunk(self, delta):
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': delta}]})}\n\n".encode())
+                self.wfile.flush()
+
+            def _runaway(self, hold, finish):
+                """Stream reasoning deltas: ≈14K tokens up front; with `hold`,
+                ≈1.3K more every 0.3s until the client cancels (write fails)."""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                try:
+                    for _ in range(14):
+                        self._chunk({"reasoning_content": "x" * 4000})
+                    if hold:
+                        for _ in range(60):
+                            _time.sleep(0.3)
+                            self._chunk({"reasoning_content": "y" * 4000})
+                    self._chunk({"content": "done"})
+                    fin = _json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": finish})
+                    self.wfile.write(f"data: {fin}\n\ndata: [DONE]\n\n".encode())
+                    self.wfile.flush()
+                except OSError:
+                    pass  # cancelled by the client (the guard) — expected
+
             def _slow(self):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -2811,12 +2842,17 @@ class _ScriptedGateway:
                 if mock.mode == "slow_stream" and streaming:
                     mock.steps += 1
                     return self._slow()
+                if mock.mode == "runaway_first" and streaming:
+                    mock.steps += 1
+                    return self._runaway(False, mock.final_usage or {"prompt_tokens": 20, "completion_tokens": 9,
+                                                                     "completion_tokens_details": {"reasoning_tokens": 7}})
                 if mock.mode == "heavy_then_429" and streaming and mock.steps == 2 and not mock.failed_once:
                     mock.failed_once = True  # the request carrying the note fails once, plainly
                     return self._error(429, {"error": {"code": "1303", "message": "rate limited, retry shortly"}})
                 call = None  # (tool name, arguments) to emit instead of a final answer
                 heavy = False  # this round reports 5000 reasoning tokens
                 burn = False  # reasoning burns the whole output cap, no content
+                runaway_hold = False  # stream reasoning past the cut budget until cancelled
                 if mock.mode == "tool_then_final" and last_role != "tool":
                     call = probe
                 elif mock.mode == "agent_once" and streaming and last_role != "tool":
@@ -2836,8 +2872,17 @@ class _ScriptedGateway:
                     call = ("NoSuchTool", {})
                 elif mock.mode == "burn_budget_once" and streaming and mock.steps == 0:
                     burn = True
+                elif mock.mode == "runaway_once" and streaming and mock.steps == 0:
+                    call = probe
+                elif mock.mode == "runaway_once" and streaming:
+                    is_resend = any("本轮思考已超过" in (m.get("content") or "") for m in messages
+                                    if isinstance(m.get("content"), str))
+                    runaway_hold = not is_resend
                 if streaming:
                     mock.steps += 1
+                if runaway_hold or (mock.mode == "runaway_once" and streaming and call is None):
+                    return self._runaway(runaway_hold, mock.final_usage or {"prompt_tokens": 20, "completion_tokens": 9,
+                                                                           "completion_tokens_details": {"reasoning_tokens": 7}})
                 if burn:
                     return self._sse([{"role": "assistant"}], "length",
                                      {"prompt_tokens": 10, "completion_tokens": 64,
@@ -3471,6 +3516,63 @@ def s48_escalation_note():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s49_stream_cut():
+    """思考护栏 · 流式截断（C 批）：auto 档的普通续轮，本轮思考冲过预算
+    （10,000）→ 中止这次生成、原样重发并带提醒，一次。事后提醒管不住单轮
+    烧掉一万多 token 的尾部（v-auto T2：16,132 / 10,496 / 12,657 连着三轮），
+    只有中止能省下本轮剩余的时间。规划轮同样的思考量不截；重发那次再想
+    也不会被二次截断。"""
+    mock = _ScriptedGateway("runaway_once")
+    d, z = _effort_session(mock, {"reasoning_effort": "auto"})
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            n0 = len(mock.bodies)
+            z.send("hi\r")
+            z.read_until("中止，带提醒重发", 15)
+            z.read_until("完成", 30)
+            z.drain(0.5)
+            bodies = mock.bodies[n0:]
+            if len(bodies) != 3:
+                raise Fail(f"expected probe, cut attempt, resend (3 requests), got {len(bodies)}")
+            if bodies[1].get("reasoning_effort") != "low":
+                raise Fail(f"the cut round must be a plain low continuation round, got {bodies[1].get('reasoning_effort')!r}")
+            wire = _json_dump(bodies[2])
+            if "本轮思考已超过 10000 tokens，已中止" not in wire or "现在就落地一个满足验收条件的最小改动" not in wire:
+                raise Fail(f"the resend must carry the cut note: {wire[-200:]!r}")
+            txt = z.buf.decode("utf-8", "replace")
+            if "思考护栏 · 本轮思考已超过 10.0K tok —— 中止，带提醒重发" not in txt:
+                raise Fail("the cut line is missing from the transcript")
+            if "LLM 3次" not in txt or "思考 10.0K" not in txt:
+                raise Fail(f"the cut must count as a second LLM call and its tokens in the frozen row: {txt[-200:]!r}")
+            # 被截断的那次尝试进 trace（/trace 里看得到这一轮多了一次请求）。
+            import glob as _glob
+            traces = sorted(_glob.glob(os.path.join(d, ".ziv", "traces", "*.jsonl")), key=os.path.getmtime)
+            if not traces or '"thinking guard"' not in open(traces[-1], encoding="utf-8", errors="replace").read():
+                raise Fail("the cut attempt must appear in the trace as its own step")
+            # 规划轮：同样的思考量，不截。
+            mock.mode = "runaway_first"
+            mock.steps = 0
+            _settle(z)
+            n1 = len(mock.bodies)
+            z.send("again\r")
+            z.read_until("完成", 30)
+            z.drain(0.5)
+            later = mock.bodies[n1:]
+            if len(later) != 1:
+                raise Fail(f"a planning round must never be cut (expected 1 request, got {len(later)})")
+            if "中止" in z.buf.decode("utf-8", "replace"):
+                raise Fail("the guard cut a planning round")
+            quit_and_wait(z)
+            return "continuation round past 10K reasoning → cut, resent once with the note; planning round never cut ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -3520,6 +3622,7 @@ SCENARIOS = [
     ("S46 escalate unknown tool", s46_escalate_on_unknown_tool),
     ("S47 note survives retry", s47_note_survives_retry),
     ("S48 escalation note", s48_escalation_note),
+    ("S49 stream cut", s49_stream_cut),
 ]
 
 
