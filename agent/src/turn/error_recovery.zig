@@ -42,6 +42,28 @@ pub fn backoffPlan(err: anyerror, auto_fix_on: bool, retries_used: u8) ?Backoff 
     return .{ .ms = ms, .reason = reason };
 }
 
+/// 账户并发占满（网关 429 + 错误码 1302）的专用梯子。它与配额型限流
+/// 不是一回事：等的是"同一账户上别的请求跑完"——一次生成几十秒是常态，
+/// 1s/2s 的通用梯子必然耗尽，整个回合以 [API Error: RateLimit] 收场
+/// （2026-12-06 基准实测：与另一个客户端共用账户时必现）。
+pub const ACCOUNT_LIMIT_WAITS_MS: [4]u32 = .{ 5_000, 15_000, 30_000, 60_000 };
+
+/// 网关错误详情是不是"账户并发已达上限"（智谱错误码 1302）。
+pub fn isAccountConcurrencyLimit(detail: []const u8) bool {
+    return std.mem.indexOf(u8, detail, "1302") != null or std.mem.indexOf(u8, detail, "并发") != null;
+}
+
+/// backoffPlan 的并发感知版：`account_limited`（调用方由错误详情判定）
+/// 且是 429 时走 ACCOUNT_LIMIT_WAITS_MS，其余与 backoffPlan 完全一致。
+pub fn backoffPlanFor(err: anyerror, auto_fix_on: bool, retries_used: u8, account_limited: bool) ?Backoff {
+    if (!auto_fix_on) return null;
+    if (err == error.RateLimit and account_limited) {
+        if (retries_used >= ACCOUNT_LIMIT_WAITS_MS.len) return null;
+        return .{ .ms = ACCOUNT_LIMIT_WAITS_MS[retries_used], .reason = "账户并发已满" };
+    }
+    return backoffPlan(err, auto_fix_on, retries_used);
+}
+
 /// Errors where the selector makes no sense: the user cancelled on
 /// purpose, or nothing can be retried (nothing sent).
 ///
@@ -108,4 +130,28 @@ test "selectorEligible excludes deliberate cancels and config problems" {
     try std.testing.expect(selectorEligible(error.NetworkTimeout));
     // TTFT give-up now reaches the selector (sustained-outage 换模型 path).
     try std.testing.expect(selectorEligible(error.FirstByteTimeout));
+}
+
+test "backoff ladder: quota 429 keeps 1s/2s, account concurrency waits it out" {
+    // 通用梯子不变（网络超时/配额型 429）。
+    const quick = backoffPlanFor(error.RateLimit, true, 0, false).?;
+    try std.testing.expectEqual(@as(u32, 1000), quick.ms);
+    try std.testing.expect(backoffPlanFor(error.RateLimit, true, MAX_AUTO_RETRIES, false) == null);
+    try std.testing.expect(backoffPlanFor(error.NetworkTimeout, true, 0, true).?.ms == 1000);
+    try std.testing.expect(backoffPlanFor(error.RateLimit, false, 0, true) == null);
+    // 账户并发：5s → 15s → 30s → 60s，然后才放弃（共等 110s）。
+    const waits = [_]u32{ 5_000, 15_000, 30_000, 60_000 };
+    for (waits, 0..) |ms, used| {
+        const plan = backoffPlanFor(error.RateLimit, true, @intCast(used), true).?;
+        try std.testing.expectEqual(ms, plan.ms);
+        try std.testing.expectEqualStrings("账户并发已满", plan.reason);
+    }
+    try std.testing.expect(backoffPlanFor(error.RateLimit, true, 4, true) == null);
+}
+
+test "isAccountConcurrencyLimit reads the gateway's own wording" {
+    try std.testing.expect(isAccountConcurrencyLimit("OpenAI stream: status=429 {\"error\":{\"code\":\"1302\",\"message\":\"您的账户已达到速率限制，请您控制请求频率\"}}"));
+    try std.testing.expect(isAccountConcurrencyLimit("当前模型并发数已达账户上限"));
+    try std.testing.expect(!isAccountConcurrencyLimit("OpenAI stream: status=429 {\"error\":{\"code\":\"1113\",\"message\":\"too many requests\"}}"));
+    try std.testing.expect(!isAccountConcurrencyLimit(""));
 }

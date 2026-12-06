@@ -9,6 +9,7 @@
 /// read-only after REPL init; the permission context uses EMPTY rule sets
 /// so it never races a settings hot-reload.
 const std = @import("std");
+const effort_mod = @import("../llm/effort.zig");
 const llm = @import("../llm/mod.zig");
 const compaction = @import("../llm/compaction.zig");
 const registry = @import("../tools/registry.zig");
@@ -90,6 +91,10 @@ pub const SubagentConfig = struct {
     /// 同因已默认 16384，见 config.zig max_tokens 注释）。dispatch 与
     /// oneshot 都从各自的 settings 接线。
     response_budget: u32 = 4096,
+    /// 推理强度策略（2026-12-06，llm/effort.zig）：与主会话同源。子代理
+    /// 的每个任务是一个独立的小回合——首轮 high、续轮 low；用户选了
+    /// 固定档时照用（max 发出的请求字节与改动前相同）。
+    effort_setting: effort_mod.Setting = .max,
     /// F4b（2026-11-15）：上下文窗口估算（tokens），驱动应急折叠阈值。
     /// 调用方应传 provider.contextEstimate(model, backend)（用户有
     /// settings.context_window 覆盖时传覆盖值）；0 = 按 32K 保守处理。
@@ -172,11 +177,14 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
         try history.append(alloc, .{ .role = .system, .content = sb, .timestamp = 0 });
         if (cfg.inherited) |inh| {
             // 借用块：只追加、永不单独释放（arena 只管新块）——安全。
-            for (inh) |m| try history.append(alloc, .{ .role = m.role, .content = m.content, .timestamp = m.timestamp });
+            for (inh) |m| try history.append(alloc, .{ .role = m.role, .content = m.content, .timestamp = m.timestamp, .reasoning_tokens = m.reasoning_tokens, .nudged = m.nudged, .is_prompt = m.is_prompt });
         }
         const ub = try ba.alloc(llm.ContentBlock, 1);
         ub[0] = .{ .text = cfg.task };
-        try history.append(alloc, .{ .role = .user, .content = ub, .timestamp = 0 });
+        // 任务消息就是子代理那个"回合"的提示（is_prompt）：fork 继承的父
+        // 历史里也有带标记的提示，不标的话回合起点会落到父会话上去，
+        // 子代理的首请求就被当成续轮降档（effort.zig scanTurn）。
+        try history.append(alloc, .{ .role = .user, .content = ub, .timestamp = 0, .is_prompt = true });
     }
     // F4b 修复（闭环审计 2026-11-15）：种子段（system + fork 借用 + 任务）
     // 与父会话共享 content 切片——「只追加、永不单独释放」契约。应急折叠
@@ -218,6 +226,8 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
             .max_tokens = cfg.response_budget,
             .tools = specs.items,
             .cancel_flag = cfg.cancel,
+            // 与主循环同一个判定：只看即将发出的历史（effort.zig）。
+            .reasoning_effort = effort_mod.effortForRequest(cfg.effort_setting, .{ .msgs = history.items }),
         }) catch |e| {
             if (e == error.EscCancelled) {
                 // 只有 cancel 标志真置位才是用户取消;标志未置的错误按

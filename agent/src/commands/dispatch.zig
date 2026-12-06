@@ -23,6 +23,7 @@ const skills_mod = @import("../skills/mod.zig");
 const hooks_mod = @import("../hooks/hooks.zig");
 const memory_ops = @import("../session/memory_ops.zig");
 const config_menu = @import("config_menu.zig");
+const effort_mod = @import("../llm/effort.zig");
 const history_cmds = @import("history_cmds.zig");
 const turn_ask = @import("../turn/ask.zig");
 const turn_history = @import("../turn/history.zig");
@@ -113,6 +114,8 @@ pub const ReplCtx = struct {
     ttft_sum_ms: *u64,
     ttft_samples: *u32,
     ttft_last_ms: *i64,
+    /// 思考 token 累计（2026-12-06）：/stats 的 Reasoning 行。
+    total_reasoning_tokens: *u64,
     /// 诊断实测包（2026-11-10）：与 /stats 同源的原子量与累计量。
     monitor: *runtime_monitor.RuntimeMonitor,
     live_llm_calls: *std.atomic.Value(u32),
@@ -815,6 +818,21 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             try std.Io.Writer.print(ctx.w, "  Permission mode: {s} (已保存)\n\n", .{auth.modeLabel(ctx.current_mode.*)});
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
+        } else if (std.mem.eql(u8, input, "/effort")) {
+            // 推理强度选择器（2026-12-06）：方向键选档，每档带说明——不必记
+            // 参数值。/config 里有同一入口。
+            try config_menu.runEffortPicker(ctx.w, ctx.r, ctx.file_writer, ctx.switcher, allocator, ctx.io);
+            try std.Io.File.Writer.flush(ctx.file_writer);
+            return .handled;
+        } else if (std.mem.startsWith(u8, input, "/effort ")) {
+            const level = std.mem.trim(u8, input[8..], " \t");
+            if (effort_mod.parseSetting(level)) |setting| {
+                try config_menu.applyEffortSetting(ctx.w, ctx.file_writer, ctx.switcher, allocator, ctx.io, setting);
+            } else {
+                try std.Io.Writer.print(ctx.w, "  未知档位 {s}（可选：auto | max | high | low；直接敲 /effort 打开选择菜单）\n\n", .{level});
+            }
+            try std.Io.File.Writer.flush(ctx.file_writer);
+            return .handled;
         } else if (std.mem.eql(u8, input, "/model") or std.mem.eql(u8, input, "/models")) {
             // Interactive model picker (arrow keys + Enter); q shows the
             // plain text listing instead.
@@ -1193,7 +1211,20 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             }
             // TTFT：感知延迟的大头（网关 + 模型首字节）；流式成功响应才计。
             if (ctx.ttft_samples.* > 0) {
-                try std.Io.Writer.print(ctx.w, "  TTFT: avg {d}ms · last {d}ms (time to first token, {d} samples)\n", .{ ctx.ttft_sum_ms.* / ctx.ttft_samples.*, ctx.ttft_last_ms.*, ctx.ttft_samples.* });
+                var avg_tb: [24]u8 = undefined;
+                var last_tb: [24]u8 = undefined;
+                const avg: i64 = @intCast(ctx.ttft_sum_ms.* / ctx.ttft_samples.*);
+                try std.Io.Writer.print(ctx.w, "  TTFT: avg {s} · last {s} (time to first token, {d} samples)\n", .{
+                    util_time.writeElapsed(&avg_tb, avg, .precise),
+                    util_time.writeElapsed(&last_tb, ctx.ttft_last_ms.*, .precise),
+                    ctx.ttft_samples.*,
+                });
+            }
+            // Reasoning（2026-12-06）：思考 token 占输出的比例——"时间去哪了"
+            // 的第一指标（优化/写功能类任务里它占九成以上）。
+            if (ctx.total_output_tokens.* > 0) {
+                const pct = ctx.total_reasoning_tokens.* * 100 / ctx.total_output_tokens.*;
+                try std.Io.Writer.print(ctx.w, "  Reasoning: {d} tokens ({d}% of output) · effort: {s}\n", .{ ctx.total_reasoning_tokens.*, pct, ctx.switcher.settings.reasoning_effort });
             }
             try std.Io.Writer.print(ctx.w, "  Mode: {s} | Model: {s} ({s}) | Tier: {s}\n", .{
                 auth.modeLabel(ctx.current_mode.*),
@@ -1504,7 +1535,8 @@ fn runBgTasksMenu(w: *std.Io.Writer, r: *std.Io.Reader, file_writer: *std.Io.Fil
         if (!menu.isTty()) {
             for (snap) |s| {
                 const state = if (s.running) "● 运行中" else if (s.signaled) "✗ 被杀" else "✓ 完成";
-                try std.Io.Writer.print(w, "  #{d} [{s} {d}s] {s}\n", .{ s.id, state, @divTrunc(s.elapsed_ms, 1000), s.command });
+                var eb: [24]u8 = undefined;
+                try std.Io.Writer.print(w, "  #{d} [{s} {s}] {s}\n", .{ s.id, state, util_time.writeElapsed(&eb, s.elapsed_ms, .coarse), s.command });
             }
             try std.Io.Writer.writeAll(w, "\n");
             try std.Io.File.Writer.flush(file_writer);
@@ -1514,7 +1546,8 @@ fn runBgTasksMenu(w: *std.Io.Writer, r: *std.Io.Reader, file_writer: *std.Io.Fil
         defer alloc.free(items);
         for (snap, 0..) |s, i| {
             const state = if (s.running) "● 运行中" else if (s.signaled) "✗ 被杀" else "✓ 完成";
-            items[i] = alloc.print("[#{d} {s} {d}s] {s}", .{ s.id, state, @divTrunc(s.elapsed_ms, 1000), truncFor(s.command, 44) }) catch continue;
+            var eb: [24]u8 = undefined;
+            items[i] = alloc.print("[#{d} {s} {s}] {s}", .{ s.id, state, util_time.writeElapsed(&eb, s.elapsed_ms, .coarse), truncFor(s.command, 44) }) catch continue;
         }
         items[snap.len] = "返回";
         defer for (items[0..snap.len]) |it| alloc.free(@constCast(it));

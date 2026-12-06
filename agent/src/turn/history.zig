@@ -3,6 +3,7 @@
 /// repair, content-block deep copy, clear/undo primitives.
 const std = @import("std");
 const hooks_mod = @import("../hooks/hooks.zig");
+const effort_mod = @import("../llm/effort.zig");
 const llm = @import("../llm/mod.zig");
 const compaction = @import("../llm/compaction.zig");
 const op_log = @import("../checkpoint/op_log.zig");
@@ -282,8 +283,11 @@ const SummaryReply = struct {
 
 /// 发一次摘要请求（温度 0——P5 T3.2 前缀稳定：网关对确定性前缀有缓存 /
 /// 计价优势，同输入尽量同输出）。正文在 response 的 arena 释放前拷出来。
-fn callSummary(prov: llm.Provider, alloc: std.mem.Allocator, msgs: []const llm.Message, cap: u32) !SummaryReply {
-    var resp = try prov.complete(msgs, .{ .max_tokens = cap, .temperature = 0 });
+fn callSummary(prov: llm.Provider, alloc: std.mem.Allocator, msgs: []const llm.Message, cap: u32, effort: ?llm.provider.ReasoningEffort) !SummaryReply {
+    // 辅助调用的强度（2026-12-06，llm/effort.auxEffort）：auto → low。压缩
+    // 摘要在回合中途是阻塞的——按 max 思考时这一步动辄十几秒；摘要/抽取
+    // 不需要深推理。null = 不发参数（与改动前相同）。
+    var resp = try prov.complete(msgs, .{ .max_tokens = cap, .temperature = 0, .reasoning_effort = effort });
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);
     var incomplete = false;
@@ -377,7 +381,8 @@ pub fn compactHistoryKeep(
     };
     // 2026-11-08 收紧：摘要上限 2048→1024——摘要要替代整段旧历史，臃肿摘要
     // 自败其义（指令里同步给了 ~600 词预算）。
-    var got = callSummary(prov, alloc, &msgs, @min(switcher.settings.max_tokens, 1024)) catch |err| {
+    const aux_effort = effort_mod.auxEffort(effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max);
+    var got = callSummary(prov, alloc, &msgs, @min(switcher.settings.max_tokens, 1024), aux_effort) catch |err| {
         noteSummaryOutcome(false);
         try std.Io.Writer.print(w, "  Summary call failed: {}.\n  History untouched — try /compact phi.\n\n", .{err});
         return;
@@ -400,7 +405,7 @@ pub fn compactHistoryKeep(
         // 加大后的帽也压不下去，同样走到失败。
         logger.info("compact: summary hit the {d}-token cap — retrying once with a larger cap", .{@min(switcher.settings.max_tokens, 1024)});
         got.deinit(alloc);
-        got = callSummary(prov, alloc, &msgs, @min(switcher.settings.max_tokens, 2048)) catch |err| {
+        got = callSummary(prov, alloc, &msgs, @min(switcher.settings.max_tokens, 2048), aux_effort) catch |err| {
             noteSummaryOutcome(false);
             try std.Io.Writer.print(w, "  Summary call failed: {}.\n  History untouched — try /compact phi.\n\n", .{err});
             return;
@@ -925,7 +930,8 @@ pub fn compactHistoryImpl(history: *std.ArrayList(llm.Message), alloc: std.mem.A
 /// keep-recent-tail path.
 fn dupeMessage(alloc: std.mem.Allocator, msg: llm.Message) !llm.Message {
     const blocks = try cloneContentBlocks(alloc, msg.content);
-    return .{ .role = msg.role, .content = blocks, .timestamp = msg.timestamp };
+    // 思考量/提醒/回合起点标注随消息走（护栏按"即将发出的请求"判定，见 effort.zig）。
+    return .{ .role = msg.role, .content = blocks, .timestamp = msg.timestamp, .reasoning_tokens = msg.reasoning_tokens, .nudged = msg.nudged, .is_prompt = msg.is_prompt };
 }
 
 pub fn freeMessage(msg: llm.Message, alloc: std.mem.Allocator) void {

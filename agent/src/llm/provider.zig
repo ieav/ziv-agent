@@ -33,7 +33,32 @@ pub const Message = struct {
     role: MessageRole,
     content: []const ContentBlock,
     timestamp: i64,
+    /// 这条助手消息生成时网关上报的思考 token 数（2026-12-06）。只在 ziv
+    /// 内部使用：不上 wire、不入会话库（恢复会话后为 0）。思考护栏
+    /// （llm/effort.zig 的 tailNote）据此判定——判定因此只是"即将发出的
+    /// 请求"的纯函数，不依赖回合循环里的可变状态。
+    reasoning_tokens: u32 = 0,
+    /// 产生这条消息的那个请求带过思考提醒。护栏的累计计数由此得出
+    /// （本回合已提醒几次 = 本回合带提醒产出的消息数），同样不需要循环
+    /// 另存计数器。
+    nudged: bool = false,
+    /// 这条用户消息是一个回合的提示（用户发话，或等价的自动提交）。回合内
+    /// 追进来的 user 消息——plan 契约、@引用、排队的补充、后台通知——都不是。
+    /// 回合的起点 = 最后一条带标记的消息之后（effort.zig scanTurn）。只靠
+    /// 结构分不出来：Esc 打断工具批之后用户再发话，和回合中插一条排队消息，
+    /// 形状完全相同。
+    is_prompt: bool = false,
 };
+
+/// 取消是否已被请求（UI 线程的 Esc/Ctrl-C，或看护狗的协作取消）。各后端
+/// 的流式读循环结束后先查它：取消是先置标志、再 shutdown 套接字，所以读
+/// 在这之后失败/EOF 时标志必已置位——按用户中断上报，而不是归到传输
+/// 错误里（2026-12-06 复查修复：此前生成期 Esc 显示成「[API Error:
+/// ServerError … ReadFailed]」，输入也不撤回）。
+pub fn cancelRequested(cancel_flag: ?*const std.atomic.Value(bool)) bool {
+    const cf = cancel_flag orelse return false;
+    return cf.load(.acquire);
+}
 
 /// Provider-agnostic tool declaration sent in request bodies. `input_schema`
 /// is raw JSON Schema text (not a JSON string) — backends embed it verbatim
@@ -44,10 +69,26 @@ pub const ToolSpec = struct {
     input_schema: []const u8,
 };
 
+/// 推理强度（2026-12-06 实测批次）：思考型模型的"想多深"。GLM-5.x 不可
+/// 关闭思考、只能调强度（low/high/max，网关默认 max）；其它网关不认时
+/// 由各后端的 400 回退兜住。谁来定哪一轮用哪一档见 llm/effort.zig。
+pub const ReasoningEffort = enum {
+    low,
+    high,
+    max,
+
+    pub fn name(self: ReasoningEffort) []const u8 {
+        return @tagName(self);
+    }
+};
+
 pub const CompleteOptions = struct {
     max_tokens: u32 = 4096,
     temperature: f64 = 0.7,
     stop_sequences: ?[]const []const u8 = null,
+    /// 本轮请求的推理强度；null = 不发该参数（网关默认——即改动前的
+    /// 请求字节，逐字节相同）。按轮次分配的策略不在这里，见 effort.zig。
+    reasoning_effort: ?ReasoningEffort = null,
     /// Tool declarations the model may call. null = plain chat (no tools).
     tools: ?[]const ToolSpec = null,
     /// Cancellation plumbing. Two cooperative mechanisms:
@@ -104,6 +145,11 @@ pub const Usage = struct {
     /// 0 = 未命中/网关不报）。M3.1 观测：/stats 显示命中率，前缀稳定性
     /// 调优的效果由此可判。
     cached_tokens: u32 = 0,
+    /// 思考 token（OpenAI 兼容 `completion_tokens_details.reasoning_tokens`，
+    /// 含在 output_tokens 里；0 = 网关不报/本轮没思考）。2026-12-06 实测：
+    /// 优化/写功能类任务 91%–97% 的输出 token 是思考——不把这个数显示
+    /// 出来，"时间去哪了"就无从判断。
+    reasoning_tokens: u32 = 0,
 };
 
 /// A streaming event delivered through StreamCallback.
@@ -381,7 +427,7 @@ fn isContextOverflowBody(body: []const u8) bool {
 
 /// ASCII case-insensitive substring search (std has no such helper in 0.17).
 /// Non-ASCII bytes compare verbatim, so UTF-8 needles work byte-wise.
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (haystack.len < needle.len) return false;
     var i: usize = 0;

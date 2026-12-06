@@ -31,6 +31,7 @@ test {
     _ = @import("tools/web_fetch.zig");
     _ = @import("llm/claude.zig");
     _ = @import("llm/compaction.zig");
+    _ = @import("llm/effort.zig");
     _ = @import("util/json_tree.zig");
     _ = @import("turn/stream.zig");
     _ = @import("turn/ask.zig");

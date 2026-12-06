@@ -11,6 +11,7 @@ const env_mod = @import("util/env.zig");
 const zivroot = @import("util/zivroot.zig");
 const rule_parser = @import("tools/rule_parser.zig");
 const hooks_mod = @import("hooks/hooks.zig");
+const effort_mod = @import("llm/effort.zig");
 
 pub const SettingSource = enum {
     user_settings,
@@ -57,6 +58,13 @@ pub const Settings = struct {
     /// answer — at 4096 the model literally ran out of room mid-thought
     /// (the "out=4096, zero content" empty-response pathology).
     max_tokens: u32 = 16384,
+    /// 推理强度（2026-12-06 真模型基准）：auto = 首轮 high、工具轮 low、
+    /// 工具报错后升回 high、单轮想过头时下一轮提醒（llm/effort.zig）；
+    /// max/high/low = 每轮固定。默认 auto：基准里优化/写功能类任务快
+    /// 4–14 倍，修复类持平；max 不发参数，发出的字节与改动前相同（一键
+    /// 回到原行为）。非法值回落 auto。仅对认 reasoning_effort 的模型生效
+    /// （GLM-5.2+），网关 400 时自动去参并本会话停发。
+    reasoning_effort: []const u8 = "auto",
     /// Cross-session memory injection budget (tokens): how much of the
     /// system prompt the memory block may occupy. Manual knob (T1.1);
     /// adaptive per-model scaling arrives with T1.2. 1200 default — 800
@@ -244,6 +252,11 @@ fn loadJsonIntoSettings(settings: *Settings, allocator: std.mem.Allocator, io: s
     if (json_helpers.getString(value, "output_style")) |os| {
         if (@import("system_prompt.zig").styleValid(os)) {
             settings.output_style = try allocator.dupe(u8, os);
+        }
+    }
+    if (json_helpers.getString(value, "reasoning_effort")) |re| {
+        if (effort_mod.settingValid(re)) {
+            settings.reasoning_effort = try allocator.dupe(u8, re);
         }
     }
     if (json_helpers.getInt(value, "agent_loop_limit")) |al| {
@@ -559,6 +572,8 @@ pub fn saveSettings(settings: *const Settings, allocator: std.mem.Allocator, io:
     buf.print(allocator, "  \"mcp_autostart\": {},\n", .{settings.mcp_autostart}) catch {};
     buf.print(allocator, "  \"mcp_trust_readonly_hint\": {},\n", .{settings.mcp_trust_readonly_hint}) catch {};
     buf.print(allocator, "  \"output_style\": \"{s}\",\n", .{settings.output_style}) catch {};
+    // reasoning_effort（受控词表，无需转义）
+    buf.print(allocator, "  \"reasoning_effort\": \"{s}\",\n", .{settings.reasoning_effort}) catch {};
     // permission_mode
     const mode_str = @tagName(settings.permission_mode);
     buf.print(allocator, "  \"permission_mode\": \"{s}\",\n", .{mode_str}) catch {};
@@ -879,6 +894,48 @@ fn loadJsonFieldIntoSettingsForStyleTest(settings: *Settings, allocator: std.mem
     if (json_helpers.getString(value, "output_style")) |os| {
         if (@import("system_prompt.zig").styleValid(os)) {
             settings.output_style = try allocator.dupe(u8, os);
+        }
+    }
+}
+
+test "reasoning_effort: parse, invalid fallback, serialize round-trip" {
+    const alloc = std.testing.allocator;
+    const effort = @import("llm/effort.zig");
+    var settings = Settings{};
+    var s2 = Settings{};
+    defer for ([_]*Settings{ &settings, &s2 }) |st| {
+        // settings 被 dupe 成 "auto"（要释放）；s2 回落的是默认字面量（不可 free）。
+        if (st == &settings) alloc.free(st.reasoning_effort);
+    };
+    const parsed = try json_helpers.parse(alloc, "{\"reasoning_effort\":\"auto\"}");
+    defer parsed.deinit();
+    try loadJsonFieldIntoSettingsForEffortTest(&settings, alloc, parsed.value);
+    try std.testing.expectEqualStrings("auto", settings.reasoning_effort);
+    // 非法值回落默认 auto。
+    const bad = try json_helpers.parse(alloc, "{\"reasoning_effort\":\"medium\"}");
+    defer bad.deinit();
+    try loadJsonFieldIntoSettingsForEffortTest(&s2, alloc, bad.value);
+    try std.testing.expectEqualStrings("auto", s2.reasoning_effort);
+    // 序列化往返（autoSave 不丢）：每个合法档位都能原样读回。
+    for (effort.menu_order) |level| {
+        var s3 = Settings{};
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
+        try buf.appendSlice(alloc, "{  \"reasoning_effort\": \"");
+        try buf.appendSlice(alloc, level.name());
+        try buf.appendSlice(alloc, "\",\n  \"x\": 1}\n");
+        const reparsed = try json_helpers.parse(alloc, buf.items);
+        defer reparsed.deinit();
+        try loadJsonFieldIntoSettingsForEffortTest(&s3, alloc, reparsed.value);
+        try std.testing.expectEqualStrings(level.name(), s3.reasoning_effort);
+        alloc.free(s3.reasoning_effort); // 每个合法档位都被 dupe（包括字面量相同的 "max"）
+    }
+}
+
+fn loadJsonFieldIntoSettingsForEffortTest(settings: *Settings, allocator: std.mem.Allocator, value: std.json.Value) !void {
+    if (json_helpers.getString(value, "reasoning_effort")) |re| {
+        if (effort_mod.settingValid(re)) {
+            settings.reasoning_effort = try allocator.dupe(u8, re);
         }
     }
 }

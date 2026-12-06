@@ -736,7 +736,10 @@ fn pendingPrompt() []const u8 {
 }
 
 pub fn pendingStatusSet(s: []const u8) void {
-    const n = @min(s.len, pending_status_buf.len);
+    var n = @min(s.len, pending_status_buf.len);
+    // 不切在多字节字符中间：截断点落在续字节（10xxxxxx）上就回退到字符
+    // 边界——按字节硬截会在行尾留下半个汉字（2026-12-06 复查）。
+    while (n > 0 and n < s.len and (s[n] & 0xC0) == 0x80) n -= 1;
     @memcpy(pending_status_buf[0..n], s[0..n]);
     pending_status_len = n;
 }
@@ -1849,12 +1852,21 @@ fn regionEndLocked(w: *std.Io.Writer) void {
 /// TRANSCRIPT as its last line, then the region comes down. The summary
 /// stays visible directly above the next prompt; the in/out numbers the
 /// user tracks are never lost.
-pub fn regionFreeze(w: *std.Io.Writer) void {
+///
+/// `full` is the COMPLETE summary text. The live status buffer is capped at
+/// 96 bytes (pending_status_buf — the live row must not wrap onto the input
+/// row), and the frozen line used to be printed from that buffer: a real
+/// multi-round turn lost the tail of its summary, since 2026-12-06 the
+/// "· 思考 N" segment ("… · 总 105ms · 思考" with the count gone). The
+/// transcript line wraps like any other, so it prints `full`; empty `full`
+/// falls back to the buffer.
+pub fn regionFreeze(w: *std.Io.Writer, full: []const u8) void {
     ttyLock();
     defer ttyUnlock();
     if (pending_shown and pending_status_len > 0) {
-        var buf: [128]u8 = undefined;
-        const summary = std.mem.print(&buf, "\x1b[2m{s}\x1b[0m\n", .{pending_status_buf[0..pending_status_len]}) catch "";
+        var buf: [256]u8 = undefined;
+        const line: []const u8 = if (full.len > 0) full else pending_status_buf[0..pending_status_len];
+        const summary = std.mem.print(&buf, "\x1b[2m{s}\x1b[0m\n", .{line}) catch "";
         regionPrintLineLocked(w, summary);
     }
     regionEndLocked(w);
@@ -2349,7 +2361,7 @@ test "regionFreeze keeps the summary row and frees the prompt row" {
     resetPendingState();
     regionBegin(&aw.writer, "✓ 完成 · in 3 → out 4 · 1.5s");
     const drawn = aw.written().len;
-    regionFreeze(&aw.writer);
+    regionFreeze(&aw.writer, "✓ 完成 · in 3 → out 4 · 1.5s");
     const out = aw.written()[drawn..];
     // The summary scrolled INTO the transcript as its last line (dim)…
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[2m✓ 完成 · in 3 → out 4 · 1.5s\x1b[0m") != null);
@@ -2357,6 +2369,45 @@ test "regionFreeze keeps the summary row and frees the prompt row" {
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[r") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[23;1H\x1b[2K") != null);
     try std.testing.expect(!regionUp());
+}
+
+test "regionFreeze prints the full summary even past the 96-byte live buffer (2026-12-06)" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    resetPendingState();
+    // A real multi-round turn: 100+ bytes — longer than pending_status_buf.
+    const row = "✓ 完成 · in 456789 → out 123456 · LLM 45次 2min 37s · 工具 123个 2min 37s · 总 2min 37s · 思考 45.1K";
+    try std.testing.expect(row.len > 96);
+    regionBegin(&aw.writer, row);
+    // The LIVE buffer holds only the capped prefix (what the status row
+    // showed for the instant before the freeze)…
+    try std.testing.expectEqual(@as(usize, 96), pending_status_len);
+    const drawn = aw.written().len;
+    regionFreeze(&aw.writer, row);
+    const out = aw.written()[drawn..];
+    // …while the frozen transcript line is the complete row, tail included.
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[2m" ++ row ++ "\x1b[0m") != null);
+    // Empty `full` → the capped buffer, as before the parameter existed.
+    resetPendingState();
+    regionBegin(&aw.writer, "✓ 完成 · in 3 → out 4");
+    const drawn2 = aw.written().len;
+    regionFreeze(&aw.writer, "");
+    try std.testing.expect(std.mem.indexOf(u8, aw.written()[drawn2..], "\x1b[2m✓ 完成 · in 3 → out 4\x1b[0m") != null);
+}
+
+test "pendingStatusSet never cuts inside a multi-byte character" {
+    defer pendingStatusSet("");
+    // 94 ASCII bytes, then 思考: the 96-byte cap would land on the 3rd byte of 思.
+    var s: []const u8 = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123" ++ "思考";
+    try std.testing.expectEqual(@as(usize, 94 + 6), s.len);
+    pendingStatusSet(s);
+    // Backs off to the character boundary (94), not 96 (mid-思).
+    try std.testing.expectEqual(@as(usize, 94), pending_status_len);
+    try std.testing.expectEqualStrings(s[0..94], pending_status_buf[0..pending_status_len]);
+    // A cut that already lands on a boundary stays put.
+    s = "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234" ++ "思考";
+    pendingStatusSet(s);
+    try std.testing.expectEqual(@as(usize, 95), pending_status_len);
 }
 
 /// Bracketed-paste state for the generation-period input path: a paste

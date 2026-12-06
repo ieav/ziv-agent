@@ -1527,7 +1527,8 @@ pub fn drainReflectionInbox(alloc: std.mem.Allocator, mem: ?*memory_mod.MemorySy
         if (mem == null) continue;
         if (reflectionIsDuplicate(mem.?, out.insights)) {
             logger.info("reflection: background llm insight near-duplicate — store skipped", .{});
-            std.Io.Writer.print(w, "  [Reflection+ {d}ms] {s}\n", .{ out.elapsed_ms, out.insights }) catch {};
+            var r_tb: [24]u8 = undefined;
+            std.Io.Writer.print(w, "  [Reflection+ {s}] {s}\n", .{ util_time.writeElapsed(&r_tb, out.elapsed_ms, .precise), out.insights }) catch {};
             continue;
         }
         const name = "reflection (background llm)";
@@ -1544,7 +1545,8 @@ pub fn drainReflectionInbox(alloc: std.mem.Allocator, mem: ?*memory_mod.MemorySy
         }) catch {};
         logger.info("reflection: background llm insight stored ({d}ms)", .{out.elapsed_ms});
         if (bus) |b| b.emit(.{ .reflection_produced = .{ .quality = @floatCast(out.quality), .background = true } });
-        std.Io.Writer.print(w, "  [Reflection+ {d}ms] {s}\n", .{ out.elapsed_ms, out.insights }) catch {};
+        var r_tb: [24]u8 = undefined;
+        std.Io.Writer.print(w, "  [Reflection+ {s}] {s}\n", .{ util_time.writeElapsed(&r_tb, out.elapsed_ms, .precise), out.insights }) catch {};
     }
 }
 
@@ -3467,7 +3469,8 @@ pub fn runReflection(
     }
     logger.info("reflection: quality={d:.2} heuristic insight evaluated (store gated; llm dispatched in background)", .{reflection.quality_score});
     if (bus) |b| b.emit(.{ .reflection_produced = .{ .quality = @floatCast(reflection.quality_score), .background = false } });
-    w.print("  [Reflection {d}ms] {s}\n", .{ util_time.nowMillis() - reflect_t0, insights }) catch {};
+    var r_tb: [24]u8 = undefined;
+    w.print("  [Reflection {s}] {s}\n", .{ util_time.writeElapsed(&r_tb, util_time.nowMillis() - reflect_t0, .precise), insights }) catch {};
 
     resetReflectionWindow(window_queries, window_tools, window_errors, alloc);
 }
@@ -3797,7 +3800,8 @@ pub fn runResearch(topic: []const u8, alloc: std.mem.Allocator, io: std.Io, w: *
     };
     defer researcher.deinit(&result);
 
-    try std.Io.Writer.print(w, "  Sources: {d} | candidates: {d} | {d}ms\n", .{ result.sources_searched, result.candidates_found, result.search_duration_ms });
+    var sd_tb: [24]u8 = undefined;
+    try std.Io.Writer.print(w, "  Sources: {d} | candidates: {d} | {s}\n", .{ result.sources_searched, result.candidates_found, util_time.writeElapsed(&sd_tb, result.search_duration_ms, .precise) });
     for (result.top_solutions, 0..) |sol, i| {
         const marker: []const u8 = if (i == result.recommendation_index) " ★ recommended" else "";
         try std.Io.Writer.print(w, "\n  [{d}] {s}{s}\n      {s}\n      source: {s}\n", .{ i + 1, sol.name, marker, sol.description, sol.source });
@@ -3959,7 +3963,8 @@ pub fn runDiagnose(
     // (conf ≥ φ passes) before the gap summary.
     for (trace.getSteps()) |step| {
         const mark: []const u8 = if (step.confidence >= math_mod.constants.PHI) "✓" else "⚠";
-        try std.Io.Writer.print(w, "  {s} {s} (conf {d:.2}, {d}ms)\n", .{ mark, @tagName(step.phase), step.confidence, step.duration_ms });
+        var d_tb: [24]u8 = undefined;
+        try std.Io.Writer.print(w, "  {s} {s} (conf {d:.2}, {s})\n", .{ mark, @tagName(step.phase), step.confidence, util_time.writeElapsed(&d_tb, step.duration_ms, .precise) });
     }
 
     var diag = self_diagnostic.SelfDiagnostic.init(alloc);

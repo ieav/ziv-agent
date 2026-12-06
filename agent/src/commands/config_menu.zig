@@ -10,6 +10,8 @@ const menu = @import("../util/menu.zig");
 const llm = @import("../llm/mod.zig");
 const config_mod = @import("../config.zig");
 const format_mod = @import("../util/format.zig");
+const effort_mod = @import("../llm/effort.zig");
+const openai_mod = @import("../llm/openai.zig");
 const repl_mod = @import("../repl.zig");
 
 const ModelSwitcher = repl_mod.ModelSwitcher;
@@ -51,6 +53,7 @@ pub fn runConfigMenu(
         var b10: [112]u8 = undefined;
         var b11: [64]u8 = undefined;
         var b12: [80]u8 = undefined;
+        var b13: [96]u8 = undefined;
         var cwbuf: [24]u8 = undefined;
         const cw_label: []const u8 = if (switcher.settings.context_window > 0)
             (std.mem.print(&cwbuf, "{d} tokens", .{switcher.settings.context_window}) catch "自定义")
@@ -70,6 +73,7 @@ pub fn runConfigMenu(
             try_std_fmt(&b9, "回合工具轮上限: {d}", .{switcher.settings.agent_loop_limit}),
             try_std_fmt(&b12, "上下文窗口: {s}", .{cw_label}),
             try_std_fmt(&b10, "上下文提炼压缩: {s}", .{if (switcher.settings.auto_deep_compact) "开（LLM 摘要优先，截断兜底）" else "关（压力直落 φ 截断）"}),
+            try_std_fmt(&b13, "推理强度: {s}", .{effortLabel(switcher)}),
             "退出",
         };
         // 每项一行的 dim 说明（缺陷 A：菜单项此前只有名字没有解释）。
@@ -88,6 +92,7 @@ pub fn runConfigMenu(
             "单回合 LLM 迭代上限，到限预填「继续」",
             "0=按内置表估；表外模型被按 32K 误算时在此显式指定（如 131072）",
             "上下文快满时先 LLM 摘要（保信息）再截断（有损兜底）",
+            "模型每轮想多深：auto 首轮 high / 工具轮 low / 出错升 high；max = 原行为（最慢）。同 /effort",
             "",
         };
         const picked = (menu.selectWithHints(w, r, file_writer, "=== Ziv 配置 ===", &items, &hints, 0) catch break) orelse break;
@@ -208,11 +213,65 @@ pub fn runConfigMenu(
                 autoSaveSettings(w, file_writer, switcher, alloc, io);
                 try std.Io.Writer.print(w, "  上下文提炼压缩: {s}\n", .{if (switcher.settings.auto_deep_compact) "开" else "关"});
             },
-            13 => break,
+            13 => try runEffortPicker(w, r, file_writer, switcher, alloc, io),
+            14 => break,
             else => {},
         }
     }
     try std.Io.Writer.writeAll(w, "\n");
+}
+
+/// /config 主菜单那一行的档位名。
+fn effortLabel(switcher: *ModelSwitcher) []const u8 {
+    const current = effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max;
+    return current.name();
+}
+
+/// 推理强度选择器（2026-12-06）——/effort 与 /config 共用：方向键选档，
+/// 光标落在当前档，每档下方一行说明（用户不必记有哪些值）。选中即
+/// 落盘，下一回合生效。
+pub fn runEffortPicker(
+    w: *std.Io.Writer,
+    r: *std.Io.Reader,
+    file_writer: *std.Io.File.Writer,
+    switcher: *ModelSwitcher,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+) !void {
+    const current = effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max;
+    const unsupported = openai_mod.effortRejected();
+    var title_buf: [112]u8 = undefined;
+    const title = try_std_fmt(&title_buf, "=== 推理强度（当前: {s}{s}） ===", .{
+        current.name(),
+        if (unsupported) "，当前网关不支持此参数" else "",
+    });
+    var label_bufs: [effort_mod.menu_order.len][72]u8 = undefined;
+    var items: [effort_mod.menu_order.len][]const u8 = undefined;
+    var hints: [effort_mod.menu_order.len][]const u8 = undefined;
+    for (effort_mod.menu_order, 0..) |setting, i| {
+        items[i] = if (setting == current)
+            try_std_fmt(&label_bufs[i], "{s}  ●", .{effort_mod.settingLabel(setting)})
+        else
+            effort_mod.settingLabel(setting);
+        hints[i] = effort_mod.settingHint(setting);
+    }
+    const picked = (menu.selectWithHints(w, r, file_writer, title, &items, &hints, effort_mod.menuIndex(current)) catch null) orelse return;
+    try applyEffortSetting(w, file_writer, switcher, alloc, io, effort_mod.menu_order[picked]);
+}
+
+/// 写设置 + 落盘 + 刷新热重载基线——/effort 菜单、/effort <档位> 与
+/// /config 三处入口同一实现（受控词表，无需校验）。
+pub fn applyEffortSetting(
+    w: *std.Io.Writer,
+    file_writer: *std.Io.File.Writer,
+    switcher: *ModelSwitcher,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    setting: effort_mod.Setting,
+) !void {
+    switcher.settings.reasoning_effort = try alloc.dupe(u8, setting.name());
+    autoSaveSettings(w, file_writer, switcher, alloc, io);
+    try w.print("  推理强度: {s}（下一回合生效；仅对支持 reasoning_effort 的模型起作用）\n", .{setting.name()});
 }
 
 fn try_std_fmt(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {

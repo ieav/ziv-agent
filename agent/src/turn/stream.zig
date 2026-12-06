@@ -308,24 +308,27 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
                 std.mem.print(&task_seg, " · 任务 {d}/{d}", .{ ts.completedCount(), ts.count() }) catch ""
             else
                 "";
-            var sb: [128]u8 = undefined;
+            // 双钟走统一时长口径（util/time.writeElapsed）：不足 1 分钟
+            // "12.3s"，之上 "3min 05s"——此前是裸秒数，长回合一行
+            // "累计 185.4s"。
+            var sb: [192]u8 = undefined;
+            var round_tb: [24]u8 = undefined;
+            var turn_tb: [24]u8 = undefined;
+            const round_txt = util_time.writeElapsed(&round_tb, round_ms, .precise);
+            const turn_txt = util_time.writeElapsed(&turn_tb, turn_ms, .precise);
             const st = if (queued > 0)
-                std.mem.print(&sb, "⏳ 第{d}轮 {d}.{d}s · 累计 {d}.{d}s{s} · Esc 中断 · Enter 排队 · 已排队 {d} 条", .{
+                std.mem.print(&sb, "⏳ 第{d}轮 {s} · 累计 {s}{s} · Esc 中断 · Enter 排队 · 已排队 {d} 条", .{
                     turn_clock.roundsDone() + 1,
-                    @divTrunc(round_ms, 1000),
-                    @mod(@divTrunc(round_ms, 100), 10),
-                    @divTrunc(turn_ms, 1000),
-                    @mod(@divTrunc(turn_ms, 100), 10),
+                    round_txt,
+                    turn_txt,
                     tseg,
                     queued,
                 }) catch "⏳ 等待响应 · Esc 中断 · Enter 排队"
             else
-                std.mem.print(&sb, "⏳ 第{d}轮 {d}.{d}s · 累计 {d}.{d}s{s} · Esc 中断 · Enter 排队", .{
+                std.mem.print(&sb, "⏳ 第{d}轮 {s} · 累计 {s}{s} · Esc 中断 · Enter 排队", .{
                     turn_clock.roundsDone() + 1,
-                    @divTrunc(round_ms, 1000),
-                    @mod(@divTrunc(round_ms, 100), 10),
-                    @divTrunc(turn_ms, 1000),
-                    @mod(@divTrunc(turn_ms, 100), 10),
+                    round_txt,
+                    turn_txt,
                     tseg,
                 }) catch "⏳ 等待响应 · Esc 中断 · Enter 排队";
             lineinput.regionStatus(self.w, st);

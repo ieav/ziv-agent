@@ -165,6 +165,64 @@ pub fn elapsedSince(start_ms: i64) i64 {
     return nowMillis() - start_ms;
 }
 
+/// 时长的人读口径（2026-12-06 统一——此前 12 处显示点各自手写 `{d}.{d}s`，
+/// 回合一长就是 "累计 185.4s"）：
+///   < 1 s     整数毫秒              101ms
+///   < 1 min   秒（见 ElapsedStyle）  4.6s / 12s
+///   < 1 h     分 + 两位秒            3min 05s
+///   ≥ 1 h     时 + 两位分 + 两位秒    1h 20min 30s
+/// 向下取整：活钟不会显示没走到的时间。写入 buf 并返回切片——状态行与
+/// 汇总行零分配。负值按 0 处理。日志与 trace JSONL 保持原始毫秒。
+pub const ElapsedStyle = enum {
+    /// 耗时报告：< 1 min 一位小数秒。
+    precise,
+    /// 运行中任务的年龄：< 1 min 整秒。
+    coarse,
+};
+
+/// 所有时长显示的唯一口径（规则见 ElapsedStyle）。buf 至少 24 字节。
+pub fn writeElapsed(buf: []u8, ms: i64, style: ElapsedStyle) []const u8 {
+    if (ms < 1000) return std.mem.print(buf, "{d}ms", .{@max(ms, 0)}) catch buf[0..0];
+    const total_s: u64 = @intCast(@divTrunc(ms, 1000));
+    if (total_s < 60) {
+        if (style == .coarse) return std.mem.print(buf, "{d}s", .{total_s}) catch buf[0..0];
+        // 零填充只给无符号数：0.17 对有符号的零填充会多输出一个 '+'。
+        return std.mem.print(buf, "{d}.{d}s", .{ total_s, @as(u64, @intCast(@divTrunc(@mod(ms, 1000), 100))) }) catch buf[0..0];
+    }
+    const secs = total_s % 60;
+    const mins = total_s / 60;
+    if (total_s < 3600) return std.mem.print(buf, "{d}min {d:0>2}s", .{ mins, secs }) catch buf[0..0];
+    return std.mem.print(buf, "{d}h {d:0>2}min {d:0>2}s", .{ mins / 60, mins % 60, secs }) catch buf[0..0];
+}
+
+test "writeElapsed: the four tiers and their boundaries (floor, never round up)" {
+    var buf: [32]u8 = undefined;
+    const cases = [_]struct { ms: i64, style: ElapsedStyle, want: []const u8 }{
+        .{ .ms = 0, .style = .precise, .want = "0ms" },
+        .{ .ms = -5, .style = .precise, .want = "0ms" },
+        .{ .ms = 101, .style = .precise, .want = "101ms" },
+        .{ .ms = 999, .style = .precise, .want = "999ms" },
+        .{ .ms = 1000, .style = .precise, .want = "1.0s" },
+        .{ .ms = 4655, .style = .precise, .want = "4.6s" },
+        .{ .ms = 59_949, .style = .precise, .want = "59.9s" },
+        .{ .ms = 12_340, .style = .coarse, .want = "12s" },
+        .{ .ms = 59_999, .style = .coarse, .want = "59s" },
+        .{ .ms = 60_000, .style = .precise, .want = "1min 00s" },
+        .{ .ms = 185_400, .style = .precise, .want = "3min 05s" },
+        .{ .ms = 3_599_999, .style = .precise, .want = "59min 59s" },
+        .{ .ms = 3_600_000, .style = .precise, .want = "1h 00min 00s" },
+        .{ .ms = 4_830_000, .style = .precise, .want = "1h 20min 30s" },
+        .{ .ms = 36_000_000, .style = .coarse, .want = "10h 00min 00s" },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqualStrings(c.want, writeElapsed(&buf, c.ms, c.style));
+    }
+    // 结果永远是 buf 的前缀切片，且 24 字节足够最长形态。
+    var small: [24]u8 = undefined;
+    const longest = writeElapsed(&small, 999 * 3_600_000 + 59 * 60_000 + 59_000, .precise);
+    try std.testing.expect(longest.len <= 24);
+}
+
 test "formatIso" {
     const alloc = std.testing.allocator;
     const iso = try formatIso(alloc, 1700000000000);

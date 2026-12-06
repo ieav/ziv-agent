@@ -23,19 +23,27 @@ pub fn formatCost(allocator: std.mem.Allocator, cost_usd: f64) ![]u8 {
     return allocator.print("${d:.4}", .{cost_usd});
 }
 
-/// Format duration in milliseconds as human-readable.
+/// Format duration in milliseconds as human-readable (same tiers as
+/// util/time.writeElapsed — that function is the single source of truth).
 /// Caller owns the returned slice.
 pub fn formatDuration(allocator: std.mem.Allocator, ms: i64) ![]u8 {
-    if (ms < 1000) return allocator.print("{d}ms", .{ms});
-    if (ms < 60 * 1000) return allocator.print("{d:.1}s", .{@as(f64, @floatFromInt(ms)) / 1000.0});
-    if (ms < 60 * 60 * 1000) {
-        const mins = @divTrunc(ms, 60 * 1000);
-        const secs = @rem(@divTrunc(ms, 1000), 60);
-        return allocator.print("{d}m{d}s", .{ mins, secs });
+    const time_mod = @import("time.zig");
+    var buf: [32]u8 = undefined;
+    return allocator.dupe(u8, time_mod.writeElapsed(&buf, ms, .precise));
+}
+
+/// Compact token count for status rows: 868 -> "868", 12640 -> "12.6K",
+/// 45143 -> "45.1K", 234567 -> "235K", 1234567 -> "1.2M". Zero-alloc.
+pub fn writeCompactTokens(buf: []u8, n: u64) []const u8 {
+    if (n < 1000) return std.mem.print(buf, "{d}", .{n}) catch buf[0..0];
+    if (n < 1_000_000) {
+        if (n < 100_000) {
+            const k = @as(f64, @floatFromInt(n)) / 1000.0;
+            return std.mem.print(buf, "{d:.1}K", .{k}) catch buf[0..0];
+        }
+        return std.mem.print(buf, "{d}K", .{n / 1000}) catch buf[0..0];
     }
-    const hours = @divTrunc(ms, 60 * 60 * 1000);
-    const mins = @rem(@divTrunc(ms, 60 * 1000), 60);
-    return allocator.print("{d}h{d}m", .{ hours, mins });
+    return std.mem.print(buf, "{d:.1}M", .{@as(f64, @floatFromInt(n)) / 1_000_000.0}) catch buf[0..0];
 }
 
 /// Format a percentage with one decimal place.
@@ -64,6 +72,19 @@ test "formatDuration" {
     const d2 = try formatDuration(alloc, 2500);
     defer alloc.free(d2);
     try std.testing.expectEqualStrings("2.5s", d2);
+}
+
+test "formatDuration tiers and compact tokens" {
+    const alloc = std.testing.allocator;
+    const d = try formatDuration(alloc, 4_830_000);
+    defer alloc.free(d);
+    try std.testing.expectEqualStrings("1h 20min 30s", d);
+
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("868", writeCompactTokens(&buf, 868));
+    try std.testing.expectEqualStrings("12.6K", writeCompactTokens(&buf, 12_640));
+    try std.testing.expectEqualStrings("234K", writeCompactTokens(&buf, 234_567)); // 截断，不四舍五入
+    try std.testing.expectEqualStrings("1.2M", writeCompactTokens(&buf, 1_234_567));
 }
 
 /// Display width of a UTF-8 string — utf8proc 码点级 Unicode 表

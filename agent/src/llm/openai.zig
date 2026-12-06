@@ -18,6 +18,39 @@ pub const OpenAIConfig = struct {
     organization: ?[]const u8 = null,
 };
 
+/// 网关拒绝过 reasoning_effort（400 且错误体点名该参数）→ 本进程不再
+/// 发该参数。进程级原子：主循环与子代理线程共用同一个网关，一次拒绝
+/// 对全体成立。/effort 菜单据此提示"当前模型不支持"。
+var effort_rejected = std.atomic.Value(bool).init(false);
+
+/// 本次会话的网关是否已拒绝 reasoning_effort。
+pub fn effortRejected() bool {
+    return effort_rejected.load(.acquire);
+}
+
+/// 测试隔离用：清掉会话级停用标志。
+pub fn resetEffortRejected() void {
+    effort_rejected.store(false, .release);
+}
+
+/// 失败是不是"网关不认 reasoning_effort"。只在本轮带了该参数、状态映射
+/// 为 InvalidRequest、且网关的错误详情**点名这个参数**时成立；成立即置位
+/// 会话级停用标志，调用方去掉该参数重发一次。
+///
+/// 必须匹配参数名而不是笼统的 "reasoning"（2026-12-06 复查）：InvalidRequest
+/// 涵盖 400/404/422——模型名写错时的 404 正文 "The model 'glm-reasoning'
+/// does not exist" 也含 reasoning，笼统匹配会把它当成"网关不支持该参数"，
+/// 整个会话静默停用。网关拒绝未知/非法参数时都会回显参数名。
+fn effortRejection(opts: provider.CompleteOptions, err: anyerror) bool {
+    if (opts.reasoning_effort == null or err != error.InvalidRequest) return false;
+    if (effort_rejected.load(.acquire)) return false;
+    const detail = provider.lastErrorDetail();
+    if (!provider.containsIgnoreCase(detail, "reasoning_effort")) return false;
+    effort_rejected.store(true, .release);
+    logger.notice("openai: gateway rejected reasoning_effort ({s}) — {s}; retrying without it, disabled for this session", .{ opts.reasoning_effort.?.name(), detail });
+    return true;
+}
+
 pub const OpenAIProvider = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -58,7 +91,21 @@ pub const OpenAIProvider = struct {
         const body = try self.buildRequestBody(messages, opts, false);
         defer self.allocator.free(body);
 
-        const response_body = try self.sendRequest("/chat/completions", body, opts.cancel_flag);
+        const response_body = blk: {
+            break :blk self.sendRequest("/chat/completions", body, opts.cancel_flag) catch |err| {
+                if (!effortRejection(opts, err)) return err;
+                // 网关不认 reasoning_effort：同一份消息去掉该参数重发一次
+                // （此后本会话的请求体不再带它，见 effort_rejected）。
+                // 先清掉上一次的错误详情：重发若以"不覆盖已有详情"的方式
+                // 失败（无响应头 / 首字节超时），界面显示的不能是上一次的 400 正文。
+                provider.clearErrorDetail();
+                var stripped = opts;
+                stripped.reasoning_effort = null;
+                const retry_body = try self.buildRequestBody(messages, stripped, false);
+                defer self.allocator.free(retry_body);
+                break :blk try self.sendRequest("/chat/completions", retry_body, opts.cancel_flag);
+            };
+        };
         defer self.allocator.free(response_body);
 
         return self.parseResponse(response_body);
@@ -104,8 +151,11 @@ pub const OpenAIProvider = struct {
         defer req.deinit();
         // Stall watchdog: the gateway sometimes never answers — without
         // this the caller blocks in recvmsg forever (see llm_watchdog).
+        // Armed WITH the cancel flag (2026-12-06): an Esc that lands before
+        // the fd is published below (connect / TLS / send) used to be lost;
+        // the watchdog's cooperative cancel now kills it within a tick.
         var kill_reason = std.atomic.Value(u8).init(@backingInt(llm_watchdog.KillReason.none));
-        const wd = llm_watchdog.armForBody(&req, &kill_reason, body.len, null);
+        const wd = llm_watchdog.armForBody(&req, &kill_reason, body.len, opts.cancel_flag);
         defer wd.finish();
 
         try req.sendBodyComplete(@constCast(body));
@@ -125,6 +175,9 @@ pub const OpenAIProvider = struct {
         defer if (opts.cancel_fd) |pfd| pfd.store(-1, .release);
         var redirect_buf: [4096]u8 = undefined;
         var response = req.receiveHead(&redirect_buf) catch |e| {
+            // Cause-ordered: a watchdog kill on the cancel flag is a user
+            // interrupt, not a gateway failure.
+            if (wd.cancelledKilled()) return error.EscCancelled;
             // A TTFT kill (gateway never sent even the headers) surfaces
             // here as a transport error — map it so the caller retries.
             if (wd.ttftKilled()) return error.FirstByteTimeout;
@@ -143,7 +196,17 @@ pub const OpenAIProvider = struct {
         wd.firstByte();
 
         if (response.head.status.class() != .success) {
-            return provider.failRequest(self.allocator, "OpenAI stream", &response);
+            const err = provider.failRequest(self.allocator, "OpenAI stream", &response);
+            if (effortRejection(opts, err)) {
+                // 不认 reasoning_effort：去参重发一次（depth ≤ 1——重发体里
+                // 已没有该参数，effortRejection 不会再成立）。先清上一次的
+                // 错误详情（同 complete()）。
+                provider.clearErrorDetail();
+                var stripped = opts;
+                stripped.reasoning_effort = null;
+                return streamImpl(ptr, messages, stripped, ctx, cb, true);
+            }
+            return err;
         }
 
         // Stream: read chunks and parse SSE events incrementally. The
@@ -160,6 +223,10 @@ pub const OpenAIProvider = struct {
         defer agg.deinit();
 
         var read_err: ?anyerror = null;
+        // Did any SSE payload arrive at all? An HTTP 200 whose body ends
+        // before the first data event is the gateway accepting and then
+        // dropping the request — never a valid completion (see below).
+        var saw_stream_data = false;
         while (true) {
             // Interruptible idle wait: rather than blocking in peekGreedy,
             // poll the socket (and stdin past the silence threshold) when
@@ -200,13 +267,36 @@ pub const OpenAIProvider = struct {
             for (events) |evt| {
                 if (evt.data) |data| {
                     if (std.mem.eql(u8, data, "[DONE]")) {
+                        saw_stream_data = true;
                         try agg.finalize(ctx, cb);
                         try cb(ctx, .{ .done = .{ .usage = agg.usage, .stop_reason = agg.stop_reason } });
                         return;
                     }
+                    saw_stream_data = true;
                     try agg.feed(data, ctx, cb);
                 }
             }
+        }
+        // Cause-ordered failure reporting (2026-12-06 复查修复) — order matters:
+        //   1. user cancel: the UI sets the flag BEFORE shutting the socket
+        //      down, so a read that ends right after it is an interrupt no
+        //      matter how it ended (ReadFailed or a clean EOF — platform
+        //      dependent). EscCancelled takes the turn loop's recall path.
+        //      Before this an Esc here surfaced as "[API Error: ServerError …
+        //      ReadFailed]" (since 2026-11-04), and the no-data branch below
+        //      then RETRIED the request the user had just cancelled.
+        //   2. gateway drop (HTTP 200, then not one SSE payload before EOF /
+        //      transport error; 2026-12-06 基准：三次长跑里两次在第 6–8 个
+        //      请求撞上) → transient error, the caller's 1s/2s ladder.
+        //      A kill by OUR idle watchdog is NOT a gateway drop: it falls
+        //      through to the read_err block (ziv attribution, as before).
+        if (provider.cancelRequested(opts.cancel_flag)) return error.EscCancelled;
+        if (!saw_stream_data and !wd.idleKilled()) {
+            const elapsed = @as(f64, @floatFromInt(time_mod.nowMillis() - stream_t0)) / 1000.0;
+            provider.setErrorDetailIfEmpty("openai stream: HTTP 200 with no stream data — gateway dropped the request ({d:.1}s, received {d} bytes, model {s})", .{ elapsed, received_bytes, self.config.model });
+            logger.err("{s}", .{provider.lastErrorDetail()});
+            try cb(ctx, .{ .error_occurred = provider.ProviderError.NetworkTimeout });
+            return;
         }
         try agg.finalize(ctx, cb);
         if (read_err) |e| {
@@ -384,6 +474,15 @@ pub const OpenAIProvider = struct {
 
         try writer.print(",\"max_tokens\":{d}", .{opts.max_tokens});
         try writer.print(",\"temperature\":{d:.2}", .{opts.temperature});
+
+        // 推理强度（2026-12-06）：未设置不发——请求字节与改动前逐字节相同；
+        // 网关拒绝过（400）也不再发。取值 low/high/max 由 llm/effort.zig
+        // 按轮次决定（GLM-5.x 只认这三档，其余档位网关 400）。
+        if (opts.reasoning_effort) |eff| {
+            if (!effort_rejected.load(.acquire)) {
+                try writer.print(",\"reasoning_effort\":\"{s}\"", .{eff.name()});
+            }
+        }
 
         if (do_stream) {
             // include_usage makes the final chunk carry real token counts.
@@ -563,6 +662,7 @@ pub const OpenAIProvider = struct {
                 .input_tokens = @intCast(pt.?.integer),
                 .output_tokens = @intCast(ct.?.integer),
                 .cached_tokens = cachedOf(u),
+                .reasoning_tokens = reasoningTokensOf(u),
             };
         } else .{ .input_tokens = 0, .output_tokens = 0 };
 
@@ -579,6 +679,16 @@ pub const OpenAIProvider = struct {
         const d = u.object.get("prompt_tokens_details") orelse return 0;
         if (d != .object) return 0;
         const c = d.object.get("cached_tokens") orelse return 0;
+        if (c != .integer or c.integer < 0) return 0;
+        return @intCast(c.integer);
+    }
+
+    /// completion_tokens_details.reasoning_tokens（2026-12-06）：本轮思考
+    /// 掉的输出 token，含在 completion_tokens 里。缺失/畸形一律 0。
+    fn reasoningTokensOf(u: std.json.Value) u32 {
+        const d = u.object.get("completion_tokens_details") orelse return 0;
+        if (d != .object) return 0;
+        const c = d.object.get("reasoning_tokens") orelse return 0;
         if (c != .integer or c.integer < 0) return 0;
         return @intCast(c.integer);
     }
@@ -668,6 +778,7 @@ pub const OpenAIProvider = struct {
                             .input_tokens = @intCast(pt.?.integer),
                             .output_tokens = @intCast(ct.?.integer),
                             .cached_tokens = cachedOf(u),
+                            .reasoning_tokens = reasoningTokensOf(u),
                         };
                     }
                 }
@@ -1020,4 +1131,84 @@ test "OpenAI buildRequestBody includes stop sequences" {
     defer std.testing.allocator.free(body);
 
     try std.testing.expect(std.mem.indexOf(u8, body, "\"stop\":[\"stop1\",\"stop2\"]") != null);
+}
+
+test "OpenAI buildRequestBody sends reasoning_effort only when set, and stops after a rejection" {
+    const config = OpenAIConfig{ .api_key = "test-key" };
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = OpenAIProvider.init(std.testing.allocator, io_state.io(), config);
+    defer p.deinit();
+
+    const msgs = [_]provider.Message{
+        .{ .role = .user, .content = &.{.{ .text = "Hello" }}, .timestamp = 0 },
+    };
+    resetEffortRejected();
+    defer resetEffortRejected();
+
+    // 未设置：请求体与改动前逐字节一致（没有 reasoning_effort 字段）。
+    const plain = try p.buildRequestBody(&msgs, .{}, false);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "reasoning_effort") == null);
+
+    // 设置了：low / high / max 原样上送。
+    const low = try p.buildRequestBody(&msgs, .{ .reasoning_effort = .low }, false);
+    defer std.testing.allocator.free(low);
+    try std.testing.expect(std.mem.indexOf(u8, low, ",\"reasoning_effort\":\"low\"") != null);
+    const max = try p.buildRequestBody(&msgs, .{ .reasoning_effort = .max }, false);
+    defer std.testing.allocator.free(max);
+    try std.testing.expect(std.mem.indexOf(u8, max, ",\"max_tokens\":4096,\"temperature\":0.70,\"reasoning_effort\":\"max\"") != null);
+
+    // 网关拒绝（400 且错误体点名 reasoning_effort）→ 置位，此后即使带了也不发。
+    provider.setErrorDetail("OpenAI stream: status=400 {{\"error\":{{\"message\":\"reasoning_effort must be one of low/high/max\"}}}}", .{});
+    try std.testing.expect(!effortRejection(.{}, error.InvalidRequest)); // 本轮没带参数：不算
+    try std.testing.expect(!effortRejection(.{ .reasoning_effort = .low }, error.RateLimit)); // 不是 400：不算
+    provider.setErrorDetail("OpenAI stream: status=400 {{\"error\":{{\"message\":\"bad messages\"}}}}", .{});
+    try std.testing.expect(!effortRejection(.{ .reasoning_effort = .low }, error.InvalidRequest)); // 400 但与 reasoning 无关
+    // 2026-12-06 复查：模型名写错的 404 正文里也有 "reasoning"——它不是
+    // "网关不支持该参数"，不能据此把参数停用一个会话。
+    provider.setErrorDetail("OpenAI stream: status=404 {{\"error\":{{\"message\":\"The model 'glm-reasoning' does not exist\"}}}}", .{});
+    try std.testing.expect(!effortRejection(.{ .reasoning_effort = .low }, error.InvalidRequest));
+    provider.setErrorDetail("OpenAI stream: status=400 {{\"error\":{{\"message\":\"Invalid reasoning_effort\"}}}}", .{});
+    try std.testing.expect(effortRejection(.{ .reasoning_effort = .low }, error.InvalidRequest));
+    try std.testing.expect(effortRejected());
+    provider.clearErrorDetail();
+    const after = try p.buildRequestBody(&msgs, .{ .reasoning_effort = .low }, false);
+    defer std.testing.allocator.free(after);
+    try std.testing.expect(std.mem.indexOf(u8, after, "reasoning_effort") == null);
+}
+
+test "OpenAI usage carries reasoning_tokens on both the parse and the stream path" {
+    const config = OpenAIConfig{ .api_key = "test-key" };
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = OpenAIProvider.init(std.testing.allocator, io_state.io(), config);
+    defer p.deinit();
+
+    // 非流式：GLM-5.4 的 usage 形状（思考 318 token 含在 456 个输出里）。
+    const body =
+        \\{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":15193,"completion_tokens":456,"prompt_tokens_details":{"cached_tokens":14656},"completion_tokens_details":{"reasoning_tokens":318}}}
+    ;
+    const resp = try p.parseResponse(body);
+    defer resp.free(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 318), resp.usage.reasoning_tokens);
+    try std.testing.expectEqual(@as(u32, 14656), resp.usage.cached_tokens);
+
+    // 网关不报 reasoning_tokens（或畸形）→ 0，不影响其余字段。
+    const bare = try p.parseResponse(
+        \\{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":"many"}}}
+    );
+    defer bare.free(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 0), bare.usage.reasoning_tokens);
+    try std.testing.expectEqual(@as(u32, 3), bare.usage.output_tokens);
+
+    // 流式：最后一个 usage 块。
+    var sink: TestSink = .{ .alloc = std.testing.allocator };
+    defer sink.deinit();
+    var state = OpenAIProvider.OpenAIStreamState.init(std.testing.allocator);
+    defer state.deinit();
+    try state.feed(
+        \\{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"completion_tokens_details":{"reasoning_tokens":5}}}
+    , @ptrCast(&sink), TestSink.cb);
+    try std.testing.expectEqual(@as(u32, 5), state.usage.?.reasoning_tokens);
 }

@@ -235,11 +235,12 @@ pub fn finishToolCall(
     // Wall time carried live; tool name colored by outcome.
     LastTools.push(p.call.tool_name, raw);
     const name_col = if (result.is_error) "\x1b[31m" else "\x1b[36m";
-    std.Io.Writer.print(ow, "  [{s}{s}\x1b[0m · {d}.{d}s]\n", .{
+    // 统一时长口径：< 1 s 报毫秒（读文件 101ms），之上报秒。
+    var eb: [24]u8 = undefined;
+    std.Io.Writer.print(ow, "  [{s}{s}\x1b[0m · {s}]\n", .{
         name_col,
         p.call.tool_name,
-        @divTrunc(elapsed_ms, 1000),
-        @divTrunc(@mod(elapsed_ms, 1000), 100),
+        util_time.writeElapsed(&eb, elapsed_ms, .precise),
     }) catch {};
     printToolBody(ow, raw, langForToolInput(p.call.tool_name, p.call.input));
 

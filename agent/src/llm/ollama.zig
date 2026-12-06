@@ -84,14 +84,18 @@ pub const OllamaProvider = struct {
         defer req.deinit();
         // Stall watchdog: the gateway sometimes never answers — without
         // this the caller blocks in recvmsg forever (see llm_watchdog).
+        // Armed with the cancel flag (2026-12-06): this backend publishes
+        // no cancel fd, so the watchdog's cooperative cancel is the ONLY
+        // way an Esc reaches a blocked stream read here.
         var kill_reason = std.atomic.Value(u8).init(@backingInt(llm_watchdog.KillReason.none));
-        const wd = llm_watchdog.armForBody(&req, &kill_reason, body.len, null);
+        const wd = llm_watchdog.armForBody(&req, &kill_reason, body.len, opts.cancel_flag);
         defer wd.finish();
 
         try req.sendBodyComplete(@constCast(body));
 
         var redirect_buf: [4096]u8 = undefined;
         var response = req.receiveHead(&redirect_buf) catch |e| {
+            if (wd.cancelledKilled()) return error.EscCancelled;
             provider.setErrorDetailIfEmpty("ollama: request failed: {s}", .{@errorName(e)});
             return e;
         };
@@ -156,6 +160,10 @@ pub const OllamaProvider = struct {
             }
         }
 
+        // User cancel first (cause-ordered, see openai.zig 2026-12-06): the
+        // watchdog kills the socket when the flag is set, so a read that
+        // ends right after it is an interrupt however it ended.
+        if (provider.cancelRequested(opts.cancel_flag)) return error.EscCancelled;
         // Handle remaining partial line
         if (line_buf.items.len > 0) {
             const res = try self.handleStreamLine(line_buf.items, ctx, cb);

@@ -2696,6 +2696,781 @@ def s35_midturn_slash_cmd():
         srv.shutdown()
 
 
+class _ScriptedGateway:
+    """Mock gateway for S36–S48 (2026-12-06 效率批 + 闭环复查): records every
+    request body; behaviour comes from `mode`:
+      final             plain final answer every time
+      tool_then_final   tool call first, final answer once a tool result is in
+      reject_effort     HTTP 400 whenever the body carries reasoning_effort
+      limit_once        HTTP 429 + code 1302 (account concurrency) once, then fine
+      think_heavy       tool call, then a tool call whose usage reports 5000 reasoning
+                        tokens (a continuation round), then a LIGHT tool call (the
+                        request after the nudged one — proves the note is one-shot),
+                        then final
+      heavy_write       tool call, then a FileWrite call reporting 5000 reasoning
+                        tokens (the T3 shape: a write round that thinks a lot), then final
+      heavy_after_write FileWrite call, then a tool call reporting 5000 reasoning tokens,
+                        then final
+      agent_once        first request of a turn: an `agent` dispatch with one task;
+                        afterwards final (subagent requests are non-stream → final)
+      drop_once         first request: HTTP 200 + event-stream headers, no body (gateway drop)
+      read_heavy        FileRead call, then a FileRead call reporting 5000 reasoning
+                        tokens, then final (the plan-mode probe: read-only rounds)
+      unknown_tool      a call to a tool that does not exist, then final
+      heavy_then_429    probe, heavy probe, then ONE plain HTTP 429 (no 1302 → the
+                        generic 1s ladder) on the request that carries the note,
+                        then final — the retry must carry the note again
+      burn_budget_once  first streaming request: no content, finish_reason "length",
+                        usage out = 64 of which reasoning 60 (pair with max_tokens=64
+                        in the session settings); afterwards final — drives ziv's
+                        budget escalation
+      slow_stream       headers at once, first payload after 3s, then a chunk every
+                        0.3s for ~6s, then [DONE] (Esc-window probe)
+    The step-counted modes key on `steps` = streaming requests since the test
+    last reset it to 0 — NOT on the whole history's tool-message count: a second
+    turn in the same session starts with that count already ≥ 2 and would skip
+    the scripted rounds entirely. Final answers report usage with 7 reasoning
+    tokens (or `final_usage` when the test sets it) so the frozen row and /stats
+    have something to show."""
+
+    def __init__(self, mode="final"):
+        import threading, http.server, json as _json, time as _time
+        self.bodies = []
+        self.mode = mode
+        self.steps = 0
+        self.limited = 0
+        self.dropped = 0
+        self.failed_once = False
+        self.final_usage = None  # usage object for final answers (None → 7 reasoning tokens)
+        self.request_times = []  # time.time() of every request (Esc-window timing)
+        mock = self
+        probe = ("Bash", {"command": "echo effort-probe"})
+        read = ("FileRead", {"path": "notes.txt"})
+        write = ("FileWrite", {"path": "guard-probe.txt", "content": "probe\n"})
+        heavy_usage = {"prompt_tokens": 10, "completion_tokens": 5200,
+                       "completion_tokens_details": {"reasoning_tokens": 5000}}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _error(self, status, obj):
+                payload = _json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def _sse(self, deltas, finish, usage):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for d in deltas:
+                    chunk = _json.dumps({"choices": [{"index": 0, "delta": d}]})
+                    self.wfile.write(f"data: {chunk}\n\n".encode())
+                fin = _json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage})
+                self.wfile.write(f"data: {fin}\n\ndata: [DONE]\n\n".encode())
+
+            def _slow(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.flush()
+                try:
+                    _time.sleep(3.0)  # window A: headers sent, no payload yet
+                    for i in range(20):  # window B: payloads trickling
+                        d = {"content": f"word{i} "}
+                        self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': d}]})}\n\n".encode())
+                        self.wfile.flush()
+                        _time.sleep(0.3)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass  # the client cancelled — exactly what the test is doing
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0))
+                body = _json.loads(self.rfile.read(n)) if n else {}
+                mock.bodies.append(body)
+                mock.request_times.append(_time.time())
+                messages = body.get("messages") or []
+                last_role = messages[-1].get("role") if messages else None
+                if mock.mode == "reject_effort" and "reasoning_effort" in body:
+                    return self._error(400, {"error": {"message": "Invalid reasoning_effort: must be one of low, high, max"}})
+                if mock.mode == "drop_once" and mock.dropped < 1:
+                    mock.dropped += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    return
+                if mock.mode == "limit_once" and mock.limited < 1:
+                    mock.limited += 1
+                    return self._error(429, {"error": {"code": "1302", "message": "您的账户已达到速率限制，请您控制请求频率"}})
+                streaming = bool(body.get("stream"))
+                if mock.mode == "slow_stream" and streaming:
+                    mock.steps += 1
+                    return self._slow()
+                if mock.mode == "heavy_then_429" and streaming and mock.steps == 2 and not mock.failed_once:
+                    mock.failed_once = True  # the request carrying the note fails once, plainly
+                    return self._error(429, {"error": {"code": "1303", "message": "rate limited, retry shortly"}})
+                call = None  # (tool name, arguments) to emit instead of a final answer
+                heavy = False  # this round reports 5000 reasoning tokens
+                burn = False  # reasoning burns the whole output cap, no content
+                if mock.mode == "tool_then_final" and last_role != "tool":
+                    call = probe
+                elif mock.mode == "agent_once" and streaming and last_role != "tool":
+                    call = ("agent", {"tasks": ["probe effort"]})
+                elif mock.mode == "think_heavy" and streaming and mock.steps < 3:
+                    # probe → heavy probe → light probe → final
+                    call, heavy = probe, mock.steps == 1
+                elif mock.mode == "heavy_write" and streaming and mock.steps < 2:
+                    call, heavy = (probe if mock.steps == 0 else write), mock.steps == 1
+                elif mock.mode == "heavy_after_write" and streaming and mock.steps < 2:
+                    call, heavy = (write if mock.steps == 0 else probe), mock.steps == 1
+                elif mock.mode == "read_heavy" and streaming and mock.steps < 2:
+                    call, heavy = read, mock.steps == 1
+                elif mock.mode == "heavy_then_429" and streaming and mock.steps < 2:
+                    call, heavy = probe, mock.steps == 1
+                elif mock.mode == "unknown_tool" and streaming and mock.steps < 1:
+                    call = ("NoSuchTool", {})
+                elif mock.mode == "burn_budget_once" and streaming and mock.steps == 0:
+                    burn = True
+                if streaming:
+                    mock.steps += 1
+                if burn:
+                    return self._sse([{"role": "assistant"}], "length",
+                                     {"prompt_tokens": 10, "completion_tokens": 64,
+                                      "completion_tokens_details": {"reasoning_tokens": 60}})
+                deltas = [{"content": "done"}]
+                finish = "stop"
+                if call:
+                    deltas = [{"tool_calls": [{"index": 0, "id": f"c{mock.steps}", "type": "function", "function": {
+                        "name": call[0], "arguments": _json.dumps(call[1])}}]}]
+                    finish = "tool_calls"
+                usage = mock.final_usage or {"prompt_tokens": 20, "completion_tokens": 9,
+                                             "completion_tokens_details": {"reasoning_tokens": 7}}
+                if finish == "tool_calls":
+                    usage = {"prompt_tokens": 10, "completion_tokens": 3}
+                if heavy:
+                    usage = heavy_usage
+                if not streaming:
+                    resp = _json.dumps({"choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}],
+                                        "usage": usage}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+                self._sse(deltas, finish, usage)
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+def _settle(z, seconds=0.4):
+    """Let the bytes of a just-finished turn land (the frozen row is printed
+    twice — live paint, then the transcript line), THEN clear the buffer.
+    Clearing right after the first "完成" races the second print, and the next
+    turn's read_until matches that leftover."""
+    z.drain(seconds)
+    z.clear_buf()
+
+
+def _has_note(body):
+    """Does this request carry the thinking-guard note?"""
+    return any("[ziv] 本回合的思考量已经很大" in (m.get("content") or "") for m in body.get("messages", [])
+               if isinstance(m.get("content"), str))
+
+
+def _note_text(body):
+    for m in body.get("messages", []):
+        c = m.get("content")
+        if isinstance(c, str) and "[ziv] 本回合的思考量已经很大" in c:
+            return c
+    return ""
+
+
+def _effort_session(mock, extra_settings=None):
+    import json as _json
+    d = tempfile.mkdtemp(prefix="ziv-effort-")
+    settings = {"permission_mode": "bypass",
+                "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{mock.port}/v1"}}
+    settings.update(extra_settings or {})
+    # S17 教训：settings 必须经构造器写入（手写会被构造器默认值覆写）。
+    z = ZivSession(reuse_dir=d, settings=_json.dumps(settings))
+    return d, z
+
+
+def s36_effort_wire():
+    """推理强度（2026-12-06）：/effort 打开选择菜单（当前档在标题里、每档
+    带说明）；/effort <档位> 落盘并上送（low 在 wire 上）；/effort max 的
+    请求字节与改动前相同；auto = 首轮 high、工具续轮 low；usage 里的
+    reasoning_tokens 进冻结行与 /stats；未知档位被拒并指回菜单。"""
+    import json as _json
+    mock = _ScriptedGateway("final")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            # 1) 裸 /effort：菜单标题带当前档（默认 auto），光标落在当前档、
+            #    该档的说明行直接可见（不必记有哪些值）；Esc 取消。
+            z.send("/effort\r")
+            z.read_until("推理强度（当前: auto）", 10)
+            z.read_until_seen("auto — 自动分配（推荐）  ●", 5)
+            z.read_until_seen("首轮规划 high", 5)
+            z.send("\x1b")
+            z.read_until("[取消]", 10)
+            # 2) /effort low：落盘 + 下一个请求带 low。
+            z.send("/effort low\r")
+            z.read_until("推理强度: low", 10)
+            with open(os.path.join(d, ".config", "ziv", "settings.json"), encoding="utf-8") as f:
+                saved = f.read()
+            if '"reasoning_effort": "low"' not in saved:
+                raise Fail("/effort low not persisted to settings.json")
+            n0 = len(mock.bodies)
+            _settle(z)  # read_until 在累计缓冲里匹配：上一处「完成」不能提前命中
+            z.send("hi\r")
+            z.read_until("完成", 60)
+            if len(mock.bodies) <= n0:
+                raise Fail("no request reached the gateway after /effort low")
+            if mock.bodies[n0].get("reasoning_effort") != "low":
+                raise Fail(f"low missing on the wire: {mock.bodies[n0].get('reasoning_effort')!r}")
+            # 3) /effort max：请求体里没有该字段（= 改动前的字节）。
+            z.send("/effort max\r")
+            z.read_until("推理强度: max", 10)
+            n0 = len(mock.bodies)
+            z.clear_buf()
+            z.send("hi\r")
+            z.read_until("完成", 60)
+            if len(mock.bodies) <= n0:
+                raise Fail("no request reached the gateway after /effort max")
+            if "reasoning_effort" in mock.bodies[n0]:
+                raise Fail("max must send no reasoning_effort field")
+            # 4) auto：首轮 high，工具续轮 low。
+            mock.mode = "tool_then_final"
+            z.send("/effort auto\r")
+            z.read_until("推理强度: auto", 10)
+            n0 = len(mock.bodies)
+            z.clear_buf()
+            z.send("do it\r")
+            z.read_until("完成", 60)
+            efforts = [b.get("reasoning_effort") for b in mock.bodies[n0:]]
+            if len(efforts) < 2 or efforts[0] != "high" or "low" not in efforts[1:]:
+                raise Fail(f"auto effort sequence wrong: {efforts}")
+            # 5) usage.reasoning_tokens → 冻结行的「思考 7」与 /stats 的 Reasoning 行。
+            z.read_until_seen("· 思考 7", 5)
+            z.clear_buf()
+            z.send("/stats\r")
+            out = z.read_until("Reasoning: ", 10)
+            if "tokens (" not in out or "effort: auto" not in out:
+                raise Fail("Reasoning line missing from /stats")
+            # 6) 未知档位：拒绝并指回菜单。
+            z.send("/effort ultra\r")
+            z.read_until("未知档位", 10)
+            quit_and_wait(z)
+            return "effort menu + /effort <level> on the wire + max byte-identical + auto high→low + reasoning tokens surfaced ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s37_effort_fallback():
+    """网关不认 reasoning_effort（400）：ziv 去掉该参数重发一次并本会话停发
+    ——回合照常完成，转写里有一行说明，/effort 菜单标题标注不支持。说明
+    整个会话只出现一次（2026-12-06 复查修复：标志原先按回合存，之后每个
+    回合的首轮都再打一遍"已自动去掉重发"，而那个回合并没有重发）。"""
+    mock = _ScriptedGateway("reject_effort")
+    d, z = _effort_session(mock, {"reasoning_effort": "low"})
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            n0 = len(mock.bodies)
+            z.send("hi\r")
+            z.read_until("完成", 60)
+            new = mock.bodies[n0:]
+            if len(new) != 2:
+                raise Fail(f"expected reject + retry (2 requests), got {len(new)}")
+            if new[0].get("reasoning_effort") != "low" or "reasoning_effort" in new[1]:
+                raise Fail("retry must drop reasoning_effort")
+            z.drain(0.4)
+            first = z.buf.decode("utf-8", "replace")
+            if first.count("当前网关不支持 reasoning_effort") != 1:
+                raise Fail(f"the unsupported notice must appear exactly once in the turn that hit the 400, "
+                           f"found {first.count('当前网关不支持 reasoning_effort')}")
+            # 此后本会话不再带该参数（设置仍是 low），也不再重复提示。
+            _settle(z)
+            n0 = len(mock.bodies)
+            z.send("again\r")
+            z.read_until("完成", 60)
+            later = mock.bodies[n0:]
+            if not later:
+                raise Fail("no request reached the gateway on the second turn")
+            if any("reasoning_effort" in b for b in later):
+                raise Fail("reasoning_effort must stay off for the session after a rejection")
+            if "当前网关不支持" in z.buf.decode("utf-8", "replace"):
+                raise Fail("the unsupported notice repeated on a later turn (nothing was retried there)")
+            z.send("/effort\r")
+            z.read_until("当前网关不支持此参数", 10)
+            z.clear_buf()
+            z.send("\x1b")
+            z.read_until("[取消]", 10)
+            quit_and_wait(z)
+            return "400 on reasoning_effort → retried without it, session-wide off, one notice per session, picker says so ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s38_account_limit_backoff():
+    """账户并发占满（429 + 1302）：走 5/15/30/60s 专用梯子而不是 1s/2s 就
+    放弃——一次 429 后等 5s 重试成功，回合完成，没有 [API Error]。重试
+    发出的仍是规划轮（auto → high）：2026-12-06 复查修复——重试的 continue
+    会推进循环的轮次计数，旧实现据此把重试后的首请求当成续轮降到 low。"""
+    mock = _ScriptedGateway("limit_once")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            z.send("hi\r")
+            z.read_until("账户并发已满 — 退避 5s 后自动重试 1/4", 10)
+            z.read_until("完成", 30)
+            if mock.limited != 1 or len(mock.bodies) < 2:
+                raise Fail(f"expected one 429 then a successful retry, bodies={len(mock.bodies)}")
+            efforts = [b.get("reasoning_effort") for b in mock.bodies]
+            if efforts != ["high", "high"]:
+                raise Fail(f"a retried planning round must stay a planning round (high), got {efforts}")
+            if "[API Error" in z.buf.decode("utf-8", "replace"):
+                raise Fail("turn must survive a transient account-concurrency 429")
+            quit_and_wait(z)
+            return "429/1302 → 5s account-limit wait → retry (still the planning round: high) → turn completed ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s39_thinking_guard():
+    """思考护栏（2026-12-06）：auto 档下一轮报告 5000 思考 token → 下一个请求
+    的尾注带提醒；再下一个请求没有（一次性）；转写有一行提示；max 档不提醒。
+    一次性是真的在测：mock 在被提醒的那个请求之后再给一轮轻量工具调用，
+    第 4 个请求必须不带提醒（旧版断言查的是 bodies[3:]——那个列表恒为空）。"""
+    mock = _ScriptedGateway("think_heavy")
+    d, z = _effort_session(mock, {"reasoning_effort": "auto"})
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            mock.mode = "think_heavy"
+            mock.steps = 0
+            z.send("hi\r")
+            z.read_until("完成", 60)
+            bodies = mock.bodies
+            if len(bodies) < 4:
+                raise Fail(f"expected 4 requests (probe, heavy probe, light probe, final), got {len(bodies)}")
+            # 第 1、2 个请求没有提醒；第 3 个（想过头的续轮之后）有；第 4 个没有。
+            if _has_note(bodies[0]) or _has_note(bodies[1]):
+                raise Fail("nudge present before any over-thinking round")
+            if not _has_note(bodies[2]):
+                raise Fail("nudge missing from the request after a 5000-token reasoning round")
+            if "上一轮 5000 tokens" not in _json_dump(bodies[2]):
+                raise Fail("nudge does not name the reasoning token count")
+            if _has_note(bodies[3]):
+                raise Fail("nudge must be one-shot: the request after the nudged one carries none")
+            z.read_until_seen("思考护栏 · 上一轮 5.0K tok", 5)
+            # 未落地时的文案：叫它去落地（"改动已经落地"是写入成功之后才说的）。
+            if "改动已经落地" in _json_dump(bodies[2]) or "现在就落地一个满足验收条件的最小改动" not in _json_dump(bodies[2]):
+                raise Fail("nudge before any write must tell the model to land a change")
+            # max 档：同样的网关行为，不提醒（用户要深想，不打扰）。
+            z.send("/effort max\r")
+            z.read_until("推理强度: max", 10)
+            _settle(z)
+            n0 = len(mock.bodies)
+            mock.steps = 0
+            z.send("again\r")
+            z.read_until("完成", 60)
+            later = mock.bodies[n0:]
+            if len(later) < 4:
+                raise Fail(f"second turn must include the heavy continuation round, got {len(later)} requests")
+            if any(_has_note(b) for b in later):
+                raise Fail("max must not be nudged")
+            if "思考护栏" in z.buf.decode("utf-8", "replace"):
+                raise Fail("max must not print the guard line")
+            quit_and_wait(z)
+            return "auto: 5000-token reasoning round → one-shot nudge on the next request only; max: silent ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _json_dump(obj):
+    import json as _json
+    return _json.dumps(obj, ensure_ascii=False)
+
+
+def s40_dropped_stream_retry():
+    """网关 200 之后一个字节正文都没有就断开（2026-12-06 基准里三次长跑两次
+    撞上）：按瞬时网络错误走 1s/2s 自动重试，回合完成，不再按"空响应"收场。"""
+    mock = _ScriptedGateway("drop_once")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.send("hi\r")
+            z.read_until("网络超时 — 退避 1s 后自动重试 1/2", 15)
+            z.read_until("完成", 30)
+            if mock.dropped != 1 or len(mock.bodies) < 2:
+                raise Fail(f"expected one dropped request then a retry, bodies={len(mock.bodies)}")
+            if "[API Error" in z.buf.decode("utf-8", "replace") or "空响应" in z.buf.decode("utf-8", "replace"):
+                raise Fail("an empty 200 stream must be retried, not reported as an empty response")
+            quit_and_wait(z)
+            return "200 with no stream data → NetworkTimeout → auto retry → turn completed ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _subagent_bodies(bodies):
+    """The requests issued by subagents (their system prompt names them)."""
+    out = []
+    for b in bodies:
+        for m in b.get("messages") or []:
+            c = m.get("content")
+            if m.get("role") == "system" and isinstance(c, str) and "You are a focused subagent" in c:
+                out.append(b)
+                break
+    return out
+
+
+def s41_subagent_effort_live():
+    """子代理的强度跟着活设置走（2026-12-06 闭环修复 G1）：会话中途 /effort
+    换档，下一次 dispatch 的子代理请求就带新档位。旧做法是 REPL 启动时解析
+    一次存进 ctx——换档只改得到主循环，子代理要重启才跟上（会话默认 auto，
+    旧做法下这里的第一个断言会读到 high）。"""
+    mock = _ScriptedGateway("agent_once")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            # 1) /effort low 之后 dispatch：子代理请求带 low。
+            z.send("/effort low\r")
+            z.read_until("推理强度: low", 10)
+            n0 = len(mock.bodies)
+            z.clear_buf()
+            z.send("dispatch one probe\r")
+            z.read_until("完成", 60)
+            subs = _subagent_bodies(mock.bodies[n0:])
+            if not subs:
+                raise Fail(f"no subagent request reached the gateway (bodies={len(mock.bodies) - n0})")
+            got = sorted({str(b.get("reasoning_effort")) for b in subs})
+            if got != ["low"]:
+                raise Fail(f"subagent effort must follow /effort mid-session, got {got}")
+            # 2) /effort auto 之后 dispatch：auto 在 dispatch 时解析 → 首轮 high。
+            z.send("/effort auto\r")
+            z.read_until("推理强度: auto", 10)
+            n0 = len(mock.bodies)
+            z.clear_buf()
+            z.send("dispatch another probe\r")
+            z.read_until("完成", 60)
+            subs = _subagent_bodies(mock.bodies[n0:])
+            got = sorted({str(b.get("reasoning_effort")) for b in subs})
+            if not subs or got != ["high"]:
+                raise Fail(f"auto must resolve at dispatch time (first subagent round = high), got {got}")
+            quit_and_wait(z)
+            return "mid-session /effort low → next dispatch's subagent requests carry low; auto → high ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s42_guard_write_round():
+    """思考护栏看这一轮做了什么（2026-12-06 闭环修复）：写文件的那一轮
+    思考再多也不算空转——不提醒（T3 验证里写模块那轮思考 6,693，旧条件会
+    在下一轮叫它"先落地改动"，而它刚落地完）。写入成功之后再想过头，提醒
+    照发，但文案换成"验证收尾"。"""
+    mock = _ScriptedGateway("heavy_write")
+    d, z = _effort_session(mock, {"reasoning_effort": "auto"})
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            # 1) 续轮写文件 + 5000 思考 token：文件真写出来了，下一轮请求没有提醒。
+            z.send("hi\r")
+            z.read_until("完成", 60)
+            bodies = mock.bodies
+            if len(bodies) < 3:
+                raise Fail(f"expected 3 requests (probe, heavy write, final), got {len(bodies)}")
+            if not os.path.exists(os.path.join(d, "guard-probe.txt")):
+                raise Fail("the scripted FileWrite never landed — the scenario proves nothing without it")
+            if any(_has_note(b) for b in bodies):
+                raise Fail("a write round's thinking is output, not research — it must not arm the guard")
+            if "思考护栏" in z.buf.decode("utf-8", "replace"):
+                raise Fail("guard line printed for a write round")
+            # 2) 先写入成功，下一轮（纯命令）想过头：提醒照发，文案是"验证收尾"。
+            #    先删掉第一阶段的文件——否则下面"文件存在"吃的是上一阶段的残留。
+            mock.mode = "heavy_after_write"
+            mock.steps = 0
+            os.remove(os.path.join(d, "guard-probe.txt"))
+            _settle(z)
+            n0 = len(mock.bodies)
+            z.send("again\r")
+            z.read_until("完成", 60)
+            later = mock.bodies[n0:]
+            if len(later) < 3:
+                raise Fail(f"expected 3 requests (write, heavy probe, final), got {len(later)}")
+            if not os.path.exists(os.path.join(d, "guard-probe.txt")):
+                raise Fail("the scripted FileWrite never landed in turn 2")
+            if not _has_note(later[2]):
+                raise Fail("nudge missing from the request after a 5000-token non-write round")
+            wire = _json_dump(later[2])
+            if "改动已经落地" not in wire or "现在就落地一个满足验收条件的最小改动" in wire:
+                raise Fail("after a successful write the nudge must say 'verify and wrap up', not 'land a change'")
+            z.read_until_seen("思考护栏 · 上一轮 5.0K tok", 5)
+            quit_and_wait(z)
+            return "write round → no guard; heavy non-write round after a landed write → nudge says verify ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s43_esc_stream_cancel():
+    """生成期 Esc（2026-12-06 复查修复）：按 Esc 立刻中断、消息回到输入框、
+    请求不重发。两个窗口各测一次——
+      A 响应头已到、首段数据未到：P46 的断流分支曾把这里的 Esc 当成网关
+        断流，自动重试（被取消的请求被原样重发）；
+      B 数据已在流：自 2026-11-04（a4c1abb）起 Esc 显示成「[API Error:
+        ServerError … ReadFailed]」，输入也不撤回。
+    两者同一个修法：读结束后先查取消标志（provider.cancelRequested）。"""
+    mock = _ScriptedGateway("slow_stream")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+
+            def esc_at(label, offset):
+                mock.mode = "slow_stream"
+                mock.steps = 0
+                n0 = len(mock.bodies)
+                z.send("interrupt me\r")
+                z.read_until("⏳ 第1轮", 15)  # the stream phase has begun
+                for _ in range(300):  # …and the request is on the wire
+                    if len(mock.request_times) > n0:
+                        break
+                    time.sleep(0.01)
+                t_req = mock.request_times[n0]
+                while time.time() - t_req < offset:
+                    time.sleep(0.02)
+                z.clear_buf()
+                z.send("\x1b")
+                out = z.read_until("Esc — 已中断，输入已撤回", 10)
+                z.drain(0.5)
+                served = len(mock.bodies) - n0
+                if served != 1:
+                    raise Fail(f"[{label}] the cancelled request was re-sent (requests={served})")
+                if "自动重试" in out or "API Error" in out:
+                    raise Fail(f"[{label}] a user cancel surfaced as an error/retry")
+                # 被撤回的消息在输入框里：回车即原样重发。
+                mock.mode = "final"
+                n1 = len(mock.bodies)
+                z.send("\r")
+                z.read_until("完成", 30)
+                again = mock.bodies[n1:]
+                if len(again) != 1:
+                    raise Fail(f"[{label}] re-sending the recalled message made {len(again)} requests")
+                c = [m for m in again[0]["messages"] if m.get("role") == "user"][-1].get("content")
+                text = c if isinstance(c, str) else _json_dump(c)
+                if "interrupt me" not in text:
+                    raise Fail(f"[{label}] the cancelled message was not restored into the input: {text!r}")
+                _settle(z)
+
+            esc_at("before the first payload", 1.0)
+            esc_at("after payloads began", 4.5)
+            quit_and_wait(z)
+            return "Esc before the first payload / after payloads began → interrupted, input recalled, nothing re-sent ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s44_plan_mode_policy():
+    """plan 模式 × auto 策略（2026-12-06 复查修复）：plan 模式下每一轮都是
+    规划轮——不降到 low；调研想过头时提醒照发，但叫它通过 plan_approve 呈批
+    计划，而不是"落地改动"（旧文案与同会话注入的「只读、不许写」契约打架）。"""
+    mock = _ScriptedGateway("read_heavy")
+    d, z = _effort_session(mock, {"reasoning_effort": "auto", "permission_mode": "plan"})
+    try:
+        try:
+            with open(os.path.join(d, "notes.txt"), "w", encoding="utf-8") as f:
+                f.write("read-only target\n")
+            z.wait_prompt()
+            z.clear_buf()
+            n0 = len(mock.bodies)
+            z.send("plan a small refactor\r")
+            z.read_until("完成", 60)
+            bodies = mock.bodies[n0:]
+            if len(bodies) < 3:
+                raise Fail(f"expected 3 requests (read, heavy read, final), got {len(bodies)}")
+            efforts = [b.get("reasoning_effort") for b in bodies]
+            if any(e != "high" for e in efforts):
+                raise Fail(f"plan mode must never demote a round to low: {efforts}")
+            if not _has_note(bodies[2]):
+                raise Fail("an over-thinking research round must still be nudged in plan mode")
+            note = _note_text(bodies[2])
+            if "plan_approve" not in note or "落地" in note:
+                raise Fail(f"the plan-mode note must point at plan_approve, not at landing edits: …{note[-110:]!r}")
+            quit_and_wait(z)
+            return "plan mode: every round high; over-thinking → note says present the plan ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s45_frozen_row_full():
+    """回合结束的冻结行打印完整原文（2026-12-06 复查修复）：实时状态缓冲
+    只有 96 字节，真实量级的回合里行尾的「· 思考 N」曾被整个切掉
+    （显示成「… · 总 105ms · 思考」）。in 12345 / out 6789 / 思考 4567 →
+    冻结行以「· 思考 4.6K」结尾。"""
+    mock = _ScriptedGateway("final")
+    mock.final_usage = {"prompt_tokens": 12345, "completion_tokens": 6789,
+                        "completion_tokens_details": {"reasoning_tokens": 4567}}
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            z.send("hi\r")
+            z.read_until("完成", 60)
+            z.drain(0.5)
+            txt = z.buf.decode("utf-8", "replace")
+            # 4567 tokens print compact: 「思考 4.6K」. The LIVE row (96-byte
+            # cap) still ends at a bare 「思考」; the frozen transcript line
+            # must carry the count.
+            if "out 6789" not in txt or "· 思考 4.6K" not in txt:
+                raise Fail(f"the frozen row lost its tail: {txt[-260:]!r}")
+            quit_and_wait(z)
+            return "frozen row keeps 「· 思考 4.6K」 at realistic token counts ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s46_escalate_on_unknown_tool():
+    """升档信号看模型即将看到的工具结果（2026-12-06 复查修复）：模型调了一个
+    不存在的工具——结果是 is_error 的「Tool not found」，下一轮升回 high。
+    旧实现只数"执行过的调用"，这一类报错不升档；effort.zig 的注释一直把
+    "工具不存在"列为触发条件。"""
+    mock = _ScriptedGateway("unknown_tool")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            n0 = len(mock.bodies)
+            z.send("hi\r")
+            z.read_until("完成", 60)
+            bodies = mock.bodies[n0:]
+            if len(bodies) < 2:
+                raise Fail(f"expected 2 requests, got {len(bodies)}")
+            if "Tool not found" not in _json_dump(bodies[1]):
+                raise Fail("the second request does not carry the unknown-tool error result")
+            efforts = [b.get("reasoning_effort") for b in bodies]
+            if efforts != ["high", "high"]:
+                raise Fail(f"an error result the model is about to see must escalate the round (expected high, high): {efforts}")
+            quit_and_wait(z)
+            return "unknown tool → is_error result → next request high ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s47_note_survives_retry():
+    """提醒跟着请求走（2026-12-06 复查修复）：带提醒的那个请求遇到可重试
+    错误（普通 429 → 1s 梯子），重发的请求仍带提醒。旧实现把提醒的"待发"
+    状态在发请求前就清掉了，请求一失败提醒就丢，且没有机制重新装填。"""
+    mock = _ScriptedGateway("heavy_then_429")
+    d, z = _effort_session(mock, {"reasoning_effort": "auto"})
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            z.send("hi\r")
+            z.read_until("自动重试 1/2", 15)
+            z.read_until("完成", 30)
+            bodies = mock.bodies
+            if len(bodies) != 4:
+                raise Fail(f"expected probe, heavy probe, 429'd request, retry (4 requests), got {len(bodies)}")
+            if not _has_note(bodies[2]) or not _has_note(bodies[3]):
+                raise Fail("the note must ride the retry of the request that carried it")
+            quit_and_wait(z)
+            return "request with the note fails → retry carries the same note ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s48_escalation_note():
+    """预算被思考吃光后的重发带提醒（此前没有测试覆盖这条路径）：首轮思考
+    烧光 64 的输出上限、正文为空 → 以 128 的预算重发，重发的请求带提醒，
+    数字是被丢弃的那次尝试（上一轮 60、累计 60）。"""
+    mock = _ScriptedGateway("burn_budget_once")
+    d, z = _effort_session(mock, {"reasoning_effort": "auto", "max_tokens": 64})
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            z.send("hi\r")
+            z.read_until("思考耗尽输出预算", 15)
+            z.read_until("完成", 30)
+            bodies = mock.bodies
+            if len(bodies) != 2:
+                raise Fail(f"expected the burned attempt + one escalation retry, got {len(bodies)}")
+            if _has_note(bodies[0]):
+                raise Fail("the planning round itself carries no note")
+            if bodies[1].get("max_tokens") != 128:
+                raise Fail(f"the retry must double the output budget (128), got {bodies[1].get('max_tokens')}")
+            note = _note_text(bodies[1])
+            if "上一轮 60 tokens，本回合累计 60" not in note or "现在就落地一个满足验收条件的最小改动" not in note:
+                raise Fail(f"the escalation note must name the discarded attempt and tell it to land a change: …{note[-140:]!r}")
+            quit_and_wait(z)
+            return "reasoning burns the output cap → retry at 2× budget carries the note with the discarded attempt's tokens ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -2732,6 +3507,19 @@ SCENARIOS = [
     ("S33 notes mid-turn", s33_notes_midturn),
     ("S34 reply shapes", s34_reply_shapes),
     ("S35 midturn slash cmd", s35_midturn_slash_cmd),
+    ("S36 effort wire", s36_effort_wire),
+    ("S37 effort fallback", s37_effort_fallback),
+    ("S38 account-limit backoff", s38_account_limit_backoff),
+    ("S39 thinking guard", s39_thinking_guard),
+    ("S40 dropped-stream retry", s40_dropped_stream_retry),
+    ("S41 subagent effort live", s41_subagent_effort_live),
+    ("S42 guard write round", s42_guard_write_round),
+    ("S43 Esc stream cancel", s43_esc_stream_cancel),
+    ("S44 plan-mode policy", s44_plan_mode_policy),
+    ("S45 frozen row full", s45_frozen_row_full),
+    ("S46 escalate unknown tool", s46_escalate_on_unknown_tool),
+    ("S47 note survives retry", s47_note_survives_retry),
+    ("S48 escalation note", s48_escalation_note),
 ]
 
 

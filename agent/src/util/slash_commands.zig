@@ -53,6 +53,7 @@ pub const table = [_]CommandSpec{
     .{ .name = "mode", .desc = "Cycle permission mode (persisted)", .group = .model_config },
     .{ .name = "config", .desc = "Interactive configuration menu", .group = .model_config },
     .{ .name = "style", .args = "[name]", .desc = "Output style: default | concise (also Ctrl+T)", .group = .model_config },
+    .{ .name = "effort", .args = "[auto|max|high|low]", .desc = "Reasoning effort picker (arrows+Enter); /effort <level> sets", .group = .model_config },
     // ── Conversation ──
     .{ .name = "compact", .args = "[focus|phi]", .desc = "Summarize older history (LLM); phi = truncate, no LLM", .group = .conversation },
     .{ .name = "clear", .aliases = &.{ "reset", "new" }, .desc = "Clear conversation, start fresh", .group = .conversation },
@@ -218,6 +219,7 @@ test "isKnownCommand matches full commands and aliases" {
     try std.testing.expect(isKnownCommand("/models")); // alias of /model
     try std.testing.expect(isKnownCommand("/bg")); // 2026-11-13 gap fix
     try std.testing.expect(isKnownCommand("/style"));
+    try std.testing.expect(isKnownCommand("/effort")); // 2026-12-06 推理强度
     try std.testing.expect(isKnownCommand("/plan"));
     try std.testing.expect(isKnownCommand("/resume"));
     try std.testing.expect(!isKnownCommand("/mod"));

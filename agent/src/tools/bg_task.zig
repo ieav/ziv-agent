@@ -55,7 +55,8 @@ fn renderStatus(alloc: std.mem.Allocator, id: ?u32) ![]u8 {
         }
         shown += 1;
         if (s.running) {
-            try w.print("[#{d}] running {d}s  {s}\n", .{ s.id, @divTrunc(s.elapsed_ms, 1000), s.command });
+            var eb: [24]u8 = undefined;
+            try w.print("[#{d}] running {s}  {s}\n", .{ s.id, util_time.writeElapsed(&eb, s.elapsed_ms, .coarse), s.command });
         } else if (s.signaled) {
             try w.print("[#{d}] killed  {s}\n", .{ s.id, s.command });
         } else {

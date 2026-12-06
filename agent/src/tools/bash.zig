@@ -138,7 +138,26 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     // tree. Windows: winproc tracks the child in a Job Object (below).
     if (builtin.os.tag != .windows) spawn_opts.pgid = 0;
     if (getStringField(input, "working_directory")) |cwd| {
-        if (cwd.len > 0) spawn_opts.cwd = .{ .path = cwd };
+        // "cwd" / "." / "./" 都表示当前目录。2026-12-06 基准实测：模型按
+        // schema 里 "default: current" 的措辞写了字面量 "cwd"，ziv 照字面
+        // chdir 到一个叫 cwd 的目录，spawn 失败只报 error.FileNotFound——
+        // 模型无从知道错在哪，白花 2–3 轮重试。
+        const dir_path = std.mem.trim(u8, cwd, " \t");
+        if (dir_path.len > 0 and
+            !std.mem.eql(u8, dir_path, ".") and !std.mem.eql(u8, dir_path, "./") and
+            !std.mem.eql(u8, dir_path, "cwd"))
+        {
+            // 先开一次：目录不存在时给出能自纠的报错，而不是 spawn 的裸错误码。
+            var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch {
+                const msg = try alloc.print(
+                    "working_directory '{s}' does not exist (relative to the project directory). Omit working_directory to run in the current directory, or pass a real path",
+                    .{dir_path},
+                );
+                return registry.ToolResult{ .output = msg, .is_error = true };
+            };
+            dir.close(io);
+            spawn_opts.cwd = .{ .path = dir_path };
+        }
     }
 
     const child = std.process.spawn(io, spawn_opts) catch |err| {
@@ -514,6 +533,32 @@ test "bash working_directory is honored" {
     defer std.testing.allocator.free(result.output);
     try std.testing.expect(!result.is_error);
     try std.testing.expectEqualStrings("tmp", std.mem.trim(u8, result.output, " \n"));
+}
+
+test "bash working_directory: 'cwd' and '.' mean the current directory, a missing dir reports itself" {
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    // 字面量 "cwd"（2026-12-06 基准里模型的真实写法）不再 chdir 到同名目录。
+    for ([_][]const u8{ "cwd", ".", "./", "" }) |alias| {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(std.testing.allocator);
+        try obj.put(std.testing.allocator, "command", .{ .string = "basename \"$(pwd)\"" });
+        try obj.put(std.testing.allocator, "working_directory", .{ .string = alias });
+        const result = try execute(std.testing.allocator, .{ .object = obj }, io_state.io());
+        defer std.testing.allocator.free(result.output);
+        try std.testing.expect(!result.is_error);
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trim(u8, result.output, " \n"), "agent")); // 仓库的 agent/ 目录
+    }
+    // 不存在的目录：报错里点名路径与出路，不再是裸 error.FileNotFound。
+    var obj: std.json.ObjectMap = .empty;
+    defer obj.deinit(std.testing.allocator);
+    try obj.put(std.testing.allocator, "command", .{ .string = "true" });
+    try obj.put(std.testing.allocator, "working_directory", .{ .string = "no-such-dir-xyz" });
+    const bad = try execute(std.testing.allocator, .{ .object = obj }, io_state.io());
+    defer std.testing.allocator.free(bad.output);
+    try std.testing.expect(bad.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, bad.output, "working_directory 'no-such-dir-xyz' does not exist") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bad.output, "Omit working_directory") != null);
 }
 
 /// Helper: fire the batch-cancel flag after `delay_ms` (detached thread).

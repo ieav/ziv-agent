@@ -98,8 +98,11 @@ pub const ClaudeProvider = struct {
         defer req.deinit();
         // Stall watchdog: the gateway sometimes never answers — without
         // this the caller blocks in recvmsg forever (see llm_watchdog).
+        // Armed with the cancel flag (2026-12-06): an Esc that lands before
+        // the fd is published below is killed by the watchdog's cooperative
+        // cancel instead of being lost.
         var kill_reason = std.atomic.Value(u8).init(@backingInt(llm_watchdog.KillReason.none));
-        const wd = llm_watchdog.armForBody(&req, &kill_reason, body.len, null);
+        const wd = llm_watchdog.armForBody(&req, &kill_reason, body.len, opts.cancel_flag);
         defer wd.finish();
 
         try req.sendBodyComplete(@constCast(body));
@@ -123,6 +126,9 @@ pub const ClaudeProvider = struct {
         // generates its own; nothing to do here.
         var redirect_buf: [4096]u8 = undefined;
         var response = req.receiveHead(&redirect_buf) catch |e| {
+            // Cause-ordered: a watchdog kill on the cancel flag is a user
+            // interrupt, not a gateway failure.
+            if (wd.cancelledKilled()) return error.EscCancelled;
             // A TTFT kill (gateway never sent even the headers) surfaces
             // here as a transport error — map it so the caller retries.
             if (wd.ttftKilled()) return error.FirstByteTimeout;
@@ -210,6 +216,10 @@ pub const ClaudeProvider = struct {
                 }
             }
         }
+        // User cancel first (cause-ordered, see openai.zig 2026-12-06): the
+        // flag is set before the socket shutdown, so a read that ends right
+        // after it is an interrupt however it ended.
+        if (provider.cancelRequested(opts.cancel_flag)) return error.EscCancelled;
         if (read_err) |e| {
             if (wd.ttftKilled()) return error.FirstByteTimeout;
             const elapsed = @as(f64, @floatFromInt(time_mod.nowMillis() - stream_t0)) / 1000.0;

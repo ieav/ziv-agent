@@ -16,6 +16,7 @@ const std = @import("std");
 const wincompat = @import("../util/wincompat.zig");
 const registry = @import("registry.zig");
 const runtime_registry = @import("runtime_registry.zig");
+const effort_mod = @import("../llm/effort.zig");
 const llm = @import("../llm/mod.zig");
 const subagent = @import("../agent/subagent.zig");
 const tokens = @import("../util/tokens.zig");
@@ -65,7 +66,22 @@ pub const DispatchCtx = struct {
     /// 会让思考模型"想完就没字"（subagent.zig response_budget 注释）。
     /// REPL/oneshot 构造 ctx 时接线；0 = 让 subagent 用默认兜底。
     response_budget: u32 = 0,
+    /// 子代理的推理强度策略——与主循环同一份设置（llm/effort.zig）。指向
+    /// switcher.settings.reasoning_effort 的指针，dispatch 时才解析（effortSettingOf，
+    /// 同 concurrency）：/effort 会话中途换档对下一次 dispatch 生效。启动时
+    /// 读一次存值的旧做法只改得到主循环，子代理要重启才跟上。
+    /// 线程约定：worker 线程在这里读，写方（/effort、/config、设置热重载）
+    /// 只在提示符边界运行——dispatch 期间主线程阻塞在本工具里，回合中敲入
+    /// 的命令排队到回合结束。所以是无数据竞争的单写者场景，不需要原子量。
+    /// null = 未接线（测试/非 REPL 调用）→ max。
+    effort_setting_text: ?*const []const u8 = null,
 };
+
+/// 本次 dispatch 的强度档：读活设置的当前值（见 DispatchCtx.effort_setting_text）。
+pub fn effortSettingOf(ctx: *const DispatchCtx) effort_mod.Setting {
+    const text = ctx.effort_setting_text orelse return .max;
+    return effort_mod.parseSetting(text.*) orelse .max;
+}
 
 /// M4 fork 继承的 token 帽：父历史只取尾部（最新上下文最相关，
 /// 且控制子代理首请求体量）。
@@ -462,6 +478,7 @@ fn runJob(w: *WorkerCtx, idx: usize, provider: llm.Provider, wio: std.Io) void {
         .max_turns = job.max_turns,
         .perm_ctx = w.perm_ctx,
         .response_budget = if (w.ctx.response_budget > 0) w.ctx.response_budget else 4096,
+        .effort_setting = effortSettingOf(w.ctx),
         // F4b：应急折叠阈值随实际模型的窗口走（32K 模型早折，200K 晚折）。
         .context_ceiling = llm.provider.contextEstimate(w.ctx.model, w.ctx.backend),
     });
@@ -488,6 +505,7 @@ fn runJob(w: *WorkerCtx, idx: usize, provider: llm.Provider, wio: std.Io) void {
             .max_turns = job.max_turns,
             .perm_ctx = w.perm_ctx,
             .response_budget = if (w.ctx.response_budget > 0) w.ctx.response_budget else 4096,
+            .effort_setting = effortSettingOf(w.ctx),
             .context_ceiling = llm.provider.contextEstimate(w.ctx.model, w.ctx.backend),
         });
         finishJob(&w.jobs[idx], res2);
@@ -655,6 +673,35 @@ test "dispatch constants stay bounded" {
     // 面的合理上界——20 路并发 LLM 流必撞 429。
     try std.testing.expectEqual(@as(usize, 10), MAX_SUBAGENTS);
     try std.testing.expect(SUMMARY_TOKEN_CAP == 500);
+}
+
+test "subagent effort reads the live setting at dispatch time (2026-12-06 closure fix)" {
+    // 旧做法：REPL 启动时解析一次存进 ctx——会话中途 /effort 换档只改得到
+    // 主循环。现在是取指针：同一个 ctx，设置一变，下一次 dispatch 就跟上。
+    var text: []const u8 = "auto";
+    var conc: u32 = 1;
+    var ctx = DispatchCtx{
+        .alloc = std.testing.allocator,
+        .io = undefined,
+        .tools = undefined,
+        .backend = .openai,
+        .model = "mock-model",
+        .api_key = null,
+        .base_url = null,
+        .ollama_host = "",
+        .concurrency = &conc,
+        .effort_setting_text = &text,
+    };
+    try std.testing.expectEqual(effort_mod.Setting.auto, effortSettingOf(&ctx));
+    text = "low";
+    try std.testing.expectEqual(effort_mod.Setting.low, effortSettingOf(&ctx));
+    text = "High"; // 大小写不敏感，同 parseSetting
+    try std.testing.expectEqual(effort_mod.Setting.high, effortSettingOf(&ctx));
+    text = "junk"; // 设置文件被外部改坏：回落 max（= 原行为）
+    try std.testing.expectEqual(effort_mod.Setting.max, effortSettingOf(&ctx));
+    // 未接线（测试 / 非 REPL 调用）：max。
+    ctx.effort_setting_text = null;
+    try std.testing.expectEqual(effort_mod.Setting.max, effortSettingOf(&ctx));
 }
 
 test "claim order: priority descending, stable within equals" {

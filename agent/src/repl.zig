@@ -68,6 +68,8 @@ const tokens_mod = @import("util/tokens.zig");
 const mpsc_queue = @import("task/mpsc_queue.zig");
 const task_mod = @import("task/mod.zig");
 const agent_dispatch = @import("tools/agent_dispatch.zig");
+const effort_mod = @import("llm/effort.zig");
+const openai_mod = @import("llm/openai.zig");
 
 const knowledge_search = @import("knowledge/search.zig");
 const knowledge_graph = @import("knowledge/graph.zig");
@@ -144,6 +146,62 @@ fn shortDirLabel(out: []u8, cwd: []const u8) []const u8 {
     };
     const parent = parent_part[psep + 1 ..];
     return std.mem.print(out, "{s}/{s}", .{ parent, cur }) catch cur;
+}
+
+/// 退避等待（429/网络类自动重试之间）：200ms 一片，Esc/Ctrl-C 立即中止
+/// （返回 true）。2026-12-06 之前这里是裸 sleepMs——账户并发占满时网关
+/// 要等到"别的请求跑完"（几十秒），退避随之变长，期间既看不到状态、
+/// 也取消不了。等待期终端进 raw：编辑键由编辑器泵消费，不泄漏给 shell。
+fn waitInterruptible(ms: u32, r: ?*std.Io.Reader, w: *std.Io.Writer) bool {
+    if (r) |rr| {
+        var guard = menu.RawGuard{};
+        guard.enterNoSig();
+        if (guard.active) {
+            defer guard.restore();
+            var waited: u32 = 0;
+            while (waited < ms) : (waited += 200) {
+                const slice: i32 = @intCast(@min(@as(u32, 200), ms - waited));
+                if (termio.pollInput(slice) == 1) {
+                    if (lineinput.editorLiveKey(rr, w)) return true;
+                }
+            }
+            return false;
+        }
+    }
+    util_time.sleepMs(ms);
+    return false;
+}
+
+/// 一次请求的尾注文本：代码上下文/相关记忆（overlay_text，借用）+ 会话笔记
+/// （每次现取——回合中途写的笔记下一个请求就要可见）+ 可选的思考提醒
+/// （note，llm/effort.zig 的护栏，排在最后，正文在这里现写）。alloc 持有；
+/// 三者皆无 → null。内存不足一律降级（少一段尾注），不让回合因此失败。
+fn buildIterTail(alloc: std.mem.Allocator, overlay_text: ?[]const u8, note: ?effort_mod.TailNote) !?[]u8 {
+    var base: ?[]u8 = null;
+    errdefer if (base) |b| alloc.free(b);
+    if (session_notes_mod.overlayText(alloc)) |fresh_notes| {
+        if (overlay_text) |ot| {
+            if (alloc.print("{s}\n{s}", .{ ot, fresh_notes })) |joined| {
+                base = joined;
+                alloc.free(fresh_notes);
+            } else |_| {
+                // 拼接失败（OOM）：保住代码上下文，这一迭代丢笔记。
+                alloc.free(fresh_notes);
+                base = alloc.dupe(u8, ot) catch null;
+            }
+        } else {
+            base = fresh_notes;
+        }
+    } else if (overlay_text) |ot| {
+        base = alloc.dupe(u8, ot) catch null;
+    }
+    const n = note orelse return base;
+    var note_buf: [effort_mod.NUDGE_MAX_BYTES]u8 = undefined;
+    const reminder = effort_mod.writeNote(&note_buf, n);
+    // OOM：保住已有的尾注，这一次请求不带提醒（下次请求会重新判定）。
+    const joined = alloc.print("{s}{s}{s}", .{ base orelse "", if (base != null) "\n\n" else "", reminder }) catch return base;
+    if (base) |b| alloc.free(b);
+    return joined;
 }
 
 /// ziv.md hot reload: refresh both layers and swap/append/remove the
@@ -744,6 +802,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     var ttft_sum_ms: u64 = 0;
     var ttft_samples: u32 = 0;
     var ttft_last_ms: i64 = -1;
+    // 思考 token 累计（2026-12-06）：/stats 的 Reasoning 行——优化/写功能类
+    // 任务里它占输出的九成以上，是"时间去哪了"的第一指标。
+    var total_reasoning_tokens: u64 = 0;
 
     // ──── Reflection window (M4: periodic self-review) ────
     var reflector = reflection_mod.ReflectionEngine.init(allocator);
@@ -838,7 +899,14 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .allow_rules = switcher.settings.allow_rules,
         .deny_rules = switcher.settings.deny_rules,
         .ask_rules = switcher.settings.ask_rules,
+        // 子代理与主循环同一套强度策略（llm/effort.zig）：传指针，dispatch
+        // 时才读当前档（同上面的 concurrency）——会话中途 /effort 换档，下
+        // 一次 dispatch 就跟上。启动时解析一次的旧做法只改得到主循环。
+        .effort_setting_text = &switcher.settings.reasoning_effort,
     };
+    // 「当前网关不支持 reasoning_effort」的提示整个会话只打一次（回合循环
+    // 里读；见那里的注释）。
+    var effort_notice_shown = false;
     // T6.4 status: the subagent dispatch tool is ENABLED by default
     // (2026-11-04). The old "intermittent hang after an agent-tool turn"
     // was root-caused on 2026-10-30 (TODO P38): the gateway occasionally
@@ -1194,6 +1262,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .ttft_sum_ms = &ttft_sum_ms,
         .ttft_samples = &ttft_samples,
         .ttft_last_ms = &ttft_last_ms,
+        .total_reasoning_tokens = &total_reasoning_tokens,
         .monitor = &monitor,
         .live_llm_calls = &live_llm_calls,
         .live_llm_429s = &live_llm_429s,
@@ -1266,6 +1335,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 .role = .user,
                 .content = user_blocks,
                 .timestamp = util_time.nowMillis(),
+                // 回合的起点标记（llm/effort.zig scanTurn）：强度与护栏按它
+                // 区分"规划轮"和"续轮"。回合内追进来的 user 消息都不带。
+                .is_prompt = true,
             });
         }
 
@@ -1457,6 +1529,13 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         var turn_llm_calls: u32 = 0;
         var turn_tool_ms: i64 = 0;
         var turn_tool_calls: u32 = 0;
+        // 推理强度（2026-12-06，llm/effort.zig）：每回合读一次设置（提示符间
+        // 可被 /effort 或外部改 settings.json 更新）。本轮用什么强度、要不要
+        // 带思考提醒，都在每次请求前现算（effortForRequest / tailNote 只看
+        // 即将发出的历史）——回合循环里不再保存任何策略状态。
+        const effort_setting = effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max;
+        // 回合累计思考 token：只用于显示（冻结行）和预算重发时提醒里的数字。
+        var turn_reasoning_tokens: u64 = 0;
 
         // The live region (status row + prompt-identical input row) now
         // spans the WHOLE turn: begun once here, ended once after the
@@ -1635,29 +1714,27 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // Stream the response: text deltas print live as they arrive.
             const llm_t0 = util_time.nowMillis();
             var had_thinking = false;
-            // F1: ephemeral code-context tail — request-only, freed with the
-            // iteration. 代码上下文/相关记忆（overlay_text）回合内冻结；
-            // 会话笔记每次迭代现取（修复批 B8：回合中途写的笔记，下一个
-            // 请求就要可见——回合内压缩后尾注是唯一载体。尾消息本就逐轮
-            // 变化，无缓存代价）。
-            var iter_tail: ?[]u8 = null;
-            defer if (iter_tail) |t| allocator.free(t);
-            if (session_notes_mod.overlayText(allocator)) |fresh_notes| {
-                if (overlay_text) |ot| {
-                    if (allocator.print("{s}\n{s}", .{ ot, fresh_notes })) |joined| {
-                        iter_tail = joined;
-                        allocator.free(fresh_notes);
-                    } else |_| {
-                        // 拼接失败（OOM）：保住代码上下文，这一迭代丢笔记。
-                        allocator.free(fresh_notes);
-                        iter_tail = allocator.dupe(u8, ot) catch null;
-                    }
-                } else {
-                    iter_tail = fresh_notes;
-                }
-            } else if (overlay_text) |ot| {
-                iter_tail = allocator.dupe(u8, ot) catch null;
+            // 强度与思考提醒都只看"即将发出的请求"（llm/effort.zig）：
+            //   · 强度：规划轮 / plan 模式 / 待发给模型的工具结果里有报错 → high，
+            //     其余续轮 low；固定档逐字照办（null = 不发参数）。
+            //   · 提醒：上一轮想过头（且不是写文件的那一轮），或累计每满一步。
+            //     它是这一次请求的一次性尾注——请求失败重发时，同一个请求
+            //     重新得到同一条提醒，不存在"装填后丢失"。
+            const view = effort_mod.RequestView{ .msgs = history.items, .plan_mode = current_mode == .plan };
+            const round_effort = effort_mod.effortForRequest(effort_setting, view);
+            const note = effort_mod.tailNote(effort_setting, view);
+            // 这次请求实际带出去的提醒（预算重发时会换成另一条）：产生回应
+            // 时记到助手消息上，护栏的累计计数由此得出。
+            var sent_note: ?effort_mod.TailNote = note;
+            if (note) |n| {
+                var ntb: [16]u8 = undefined;
+                std.Io.Writer.print(ow, "\x1b[2m  [思考护栏 · 上一轮 {s} tok —— 本次请求已带提醒：少想多做]\x1b[0m\n", .{format_mod.writeCompactTokens(&ntb, n.round_tokens)}) catch {};
             }
+            // F1: ephemeral code-context tail — request-only, freed with the
+            // iteration（拼装见 buildIterTail：代码上下文/相关记忆 + 会话
+            // 笔记 + 思考提醒）。
+            const iter_tail: ?[]u8 = try buildIterTail(allocator, overlay_text, note);
+            defer if (iter_tail) |t| allocator.free(t);
             const tail_for_request: ?[]const u8 = iter_tail orelse overlay_text;
             const ctx_overlay: ?[]llm.Message = try codeContextOverlay(allocator, history.items, tail_for_request, turn_t0);
             defer if (ctx_overlay) |ov| freeCodeContextOverlay(allocator, ov);
@@ -1665,6 +1742,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             const first_resp = stream_mod.streamComplete(prov, cron_ptr, req_msgs, .{
                 .max_tokens = switcher.settings.max_tokens,
                 .temperature = 0.7,
+                .reasoning_effort = round_effort,
                 // Declare the tools so the model can actually call them.
                 .tools = reg.toolSpecs(),
                 // Interactive stream: the UI loop's cancel flag (P2) —
@@ -1751,12 +1829,28 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 }
                 // P4 auto-fix ladder (unified): transient errors back off
                 // and retry on their own before anything user-facing.
-                if (error_recovery.backoffPlan(err, switcher.settings.auto_fix, auto_fix_retries)) |plan| {
+                // 账户并发占满（网关 429 + 错误码 1302）等的是"别的请求跑完"，
+                // 不是每分钟配额窗口——走专用长梯子（见 error_recovery）。
+                const account_limited = err == error.RateLimit and error_recovery.isAccountConcurrencyLimit(llm.provider.lastErrorDetail());
+                if (error_recovery.backoffPlanFor(err, switcher.settings.auto_fix, auto_fix_retries, account_limited)) |plan| {
                     auto_fix_retries += 1;
                     if (err == error.RateLimit) _ = live_llm_429s.fetchAdd(1, .monotonic);
-                    std.Io.Writer.print(ow, "\x1b[2m  [{s} — 退避 {d}s 后自动重试 {d}/{d}…]\x1b[0m\n", .{ plan.reason, plan.ms / 1000, auto_fix_retries, error_recovery.MAX_AUTO_RETRIES }) catch {};
+                    const max_retries: usize = if (account_limited) error_recovery.ACCOUNT_LIMIT_WAITS_MS.len else error_recovery.MAX_AUTO_RETRIES;
+                    std.Io.Writer.print(ow, "\x1b[2m  [{s} — 退避 {d}s 后自动重试 {d}/{d}…]\x1b[0m\n", .{ plan.reason, plan.ms / 1000, auto_fix_retries, max_retries }) catch {};
                     try std.Io.File.Writer.flush(&file_writer);
-                    util_time.sleepMs(plan.ms);
+                    if (waitInterruptible(plan.ms, r, w)) {
+                        // Esc during the wait: same restore+rewind path as a
+                        // generation-phase cancel.
+                        lineinput.regionEnd(w);
+                        if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
+                        lineinput.rewind_pending = false;
+                        try std.Io.Writer.print(ow, "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n\n", .{});
+                        lineinput.recall_text = last_sent;
+                        lineinput.prefill_text = last_sent;
+                        lineinput.prefill_pending = true;
+                        try std.Io.File.Writer.flush(&file_writer);
+                        break;
+                    }
                     continue;
                 }
                 lineinput.regionEnd(w);
@@ -1797,6 +1891,16 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 break;
             };
 
+            // 网关不认 reasoning_effort：openai 后端已去参重试成功——整个会话
+            // 提示一次（/effort 菜单里同样会标注"当前模型不支持"）。标志是
+            // 会话级的：按回合存的话，之后每个回合的首轮都会再打一遍"已自动
+            // 去掉该参数重发"，而那个回合根本没有重发。
+            if (round_effort != null and !effort_notice_shown and openai_mod.effortRejected()) {
+                effort_notice_shown = true;
+                std.Io.Writer.print(ow, "\x1b[2m  [当前网关不支持 reasoning_effort —— 已自动去掉该参数重发，本会话按模型默认强度]\x1b[0m\n", .{}) catch {};
+                try std.Io.File.Writer.flush(&file_writer);
+            }
+
             // Reasoning-budget escalation: a thinking model can spend the
             // ENTIRE output cap on reasoning_content — zero visible text,
             // out == max_tokens. Resending at the same cap reproduces the
@@ -1812,13 +1916,30 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     const prev_cap = eff_cap;
                     eff_cap = @min(eff_cap * 2, stream_mod.MAX_OUTPUT_BUDGET);
                     logger.info("budget escalation: out={d} == cap {d} with 0 content blocks, retrying at max_tokens={d}", .{ response.usage.output_tokens, prev_cap, eff_cap });
+                    // 预算被思考吃光 = 想得过头的极端形态：auto 档重发时带上
+                    // 提醒（同一份消息，只多一条尾注）。
+                    var retry_tail: ?[]u8 = null;
+                    defer if (retry_tail) |t| allocator.free(t);
+                    var retry_overlay: ?[]llm.Message = null;
+                    defer if (retry_overlay) |ov| freeCodeContextOverlay(allocator, ov);
+                    var retry_msgs: []const llm.Message = req_msgs;
+                    // 预算被思考吃光 = 想得过头的极端形态：auto 档重发时带上
+                    // 提醒（同一份消息，只多一条尾注）。被丢弃的那次尝试不在
+                    // 历史里——它的思考量、含它在内的回合累计由这里传进去。
+                    if (effort_mod.escalationNote(effort_setting, view, response.usage.reasoning_tokens, turn_reasoning_tokens + response.usage.reasoning_tokens)) |esc| {
+                        sent_note = esc;
+                        retry_tail = try buildIterTail(allocator, overlay_text, esc);
+                        retry_overlay = try codeContextOverlay(allocator, history.items, retry_tail orelse overlay_text, turn_t0);
+                        retry_msgs = retry_overlay orelse history.items;
+                    }
                     std.Io.Writer.print(ow, "\x1b[2m  [思考耗尽输出预算（out={d} = 上限 {d}，正文 0）— 以 {d} tokens 预算重试…]\x1b[0m\n", .{
                         response.usage.output_tokens, prev_cap, eff_cap,
                     }) catch {};
                     try std.Io.File.Writer.flush(&file_writer);
-                    const next = stream_mod.streamComplete(prov, cron_ptr, req_msgs, .{
+                    const next = stream_mod.streamComplete(prov, cron_ptr, retry_msgs, .{
                         .max_tokens = eff_cap,
                         .temperature = 0.7,
+                        .reasoning_effort = round_effort,
                         .tools = reg.toolSpecs(),
                         .cancel_flag = null,
                     }, r, w, ow, &file_writer, allocator, &had_thinking) catch |err2| {
@@ -1835,6 +1956,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     total_input_tokens += response.usage.input_tokens;
                     total_output_tokens += response.usage.output_tokens;
                     total_cached_tokens += response.usage.cached_tokens;
+                    turn_reasoning_tokens += response.usage.reasoning_tokens;
+                    total_reasoning_tokens += response.usage.reasoning_tokens;
                     turn_in += response.usage.input_tokens;
                     turn_out += response.usage.output_tokens;
                     response = next;
@@ -1867,6 +1990,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             total_input_tokens += response.usage.input_tokens;
             total_output_tokens += response.usage.output_tokens;
             total_cached_tokens += response.usage.cached_tokens; // M3.1：前缀缓存命中
+            turn_reasoning_tokens += response.usage.reasoning_tokens;
+            total_reasoning_tokens += response.usage.reasoning_tokens;
             turn_in += response.usage.input_tokens;
             turn_out += response.usage.output_tokens;
             if (response.ttft_ms >= 0) { // streaming path only; -1 = unknown
@@ -1946,6 +2071,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     .role = .assistant,
                     .content = response.content,
                     .timestamp = util_time.nowMillis(),
+                    // 思考护栏的依据记在消息上（llm/effort.zig）：这一轮想了
+                    // 多少、产生它的请求带没带提醒。判定因此只是下一个请求
+                    // 的纯函数，回合循环里不用另存状态。
+                    .reasoning_tokens = response.usage.reasoning_tokens,
+                    .nudged = sent_note != null,
                 });
             } else {
                 // Empty with zero fanfare is the most confusing variant:
@@ -2156,7 +2286,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     }
                     /// Status text with the LIVE turn clock (UI loop side).
                     fn statusText(t0: i64, llm_rounds: u32, n_calls: usize, first_tool: []const u8, buf: []u8) []const u8 {
-                        const tsum = @as(f64, @floatFromInt(util_time.nowMillis() - t0)) / 1000.0;
+                        var eb: [24]u8 = undefined;
+                        const elapsed = util_time.writeElapsed(&eb, util_time.nowMillis() - t0, .precise);
                         // Task progress (②: the task system existed but the
                         // TUI never surfaced it — "长任务进行到哪" answered
                         // at a glance). Empty store → segment omitted.
@@ -2167,9 +2298,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         else
                             "";
                         return if (n_calls == 1)
-                            std.mem.print(buf, "⚙ 工具 {s}{s} · LLM {d}轮 · 回合 {d:.1}s", .{ first_tool, tseg, llm_rounds, tsum }) catch "⚙ 执行工具"
+                            std.mem.print(buf, "⚙ 工具 {s}{s} · LLM {d}轮 · 回合 {s}", .{ first_tool, tseg, llm_rounds, elapsed }) catch "⚙ 执行工具"
                         else
-                            std.mem.print(buf, "⚙ 执行 {d} 个工具（{s}…）{s} · LLM {d}轮 · 回合 {d:.1}s", .{ n_calls, first_tool, tseg, llm_rounds, tsum }) catch "⚙ 执行工具";
+                            std.mem.print(buf, "⚙ 执行 {d} 个工具（{s}…）{s} · LLM {d}轮 · 回合 {s}", .{ n_calls, first_tool, tseg, llm_rounds, elapsed }) catch "⚙ 执行工具";
                     }
                 };
                 var tool_job = ToolJob{};
@@ -2313,6 +2444,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     // into the batch window (wall time, not exclusive).
                     turn_tool_ms += util_time.nowMillis() - batch_t0;
                     turn_tool_calls += @intCast(prepared.items.len);
+                    // 下一轮升不升档不在这里记：强度判定直接读模型即将看到的
+                    // 工具结果里的 is_error（effort.effortForRequest）——工具
+                    // 不存在、被拒、执行出错一视同仁，也不受"本批没有可执行
+                    // 调用"之类的分支影响。
                     // Live decision trace: execution step for this batch.
                     if (live_trace) |*t| {
                         const conf = 1.0 - @as(f64, @floatFromInt(batch_errors)) / @as(f64, @floatFromInt(prepared.items.len));
@@ -2403,16 +2538,39 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         if (lineinput.regionUp()) {
             region_wr.flushTableBlock();
             if (turn_in + turn_out > 0) {
-                const turn_s = @as(f64, @floatFromInt(util_time.nowMillis() - turn_t0)) / 1000.0;
-                var sb: [160]u8 = undefined;
+                var sb: [192]u8 = undefined;
+                var llm_tb: [24]u8 = undefined;
+                var tool_tb: [24]u8 = undefined;
+                var total_tb: [24]u8 = undefined;
+                var think_tb: [40]u8 = undefined;
+                var ctb: [16]u8 = undefined;
+                const think_seg: []const u8 = if (turn_reasoning_tokens > 0)
+                    (std.mem.print(&think_tb, " · 思考 {s}", .{format_mod.writeCompactTokens(&ctb, turn_reasoning_tokens)}) catch "")
+                else
+                    "";
                 // Non-empty fallback: regionStatus("") would erase the
                 // region rows instead of freezing a summary.
-                const summary = std.mem.print(&sb, "✓ 完成 · in {d} → out {d} · LLM {d}次 {d:.1}s · 工具 {d}个 {d:.1}s · 总 {d:.1}s", .{ turn_in, turn_out, turn_llm_calls, @as(f64, @floatFromInt(turn_llm_ms)) / 1000.0, turn_tool_calls, @as(f64, @floatFromInt(turn_tool_ms)) / 1000.0, turn_s }) catch "✓ 完成";
+                // 时长走 util/time.writeElapsed（分/时分级）；思考 token
+                // （2026-12-06）只在 >0 时出现——优化/写功能类任务里它就是
+                // 回合耗时的九成，一眼看出"时间花在想还是花在做"。
+                const summary = std.mem.print(&sb, "✓ 完成 · in {d} → out {d} · LLM {d}次 {s} · 工具 {d}个 {s} · 总 {s}{s}", .{
+                    turn_in,
+                    turn_out,
+                    turn_llm_calls,
+                    util_time.writeElapsed(&llm_tb, turn_llm_ms, .precise),
+                    turn_tool_calls,
+                    util_time.writeElapsed(&tool_tb, turn_tool_ms, .precise),
+                    util_time.writeElapsed(&total_tb, util_time.nowMillis() - turn_t0, .precise),
+                    think_seg,
+                }) catch "✓ 完成";
                 lineinput.regionStatus(w, summary);
-                lineinput.regionFreeze(w);
+                // 冻结进转写的是完整原文：实时状态缓冲只有 96 字节
+                // （lineinput.pending_status_buf），真实量级的回合里行尾的
+                // 「· 思考 N」会被它切掉（2026-12-06 复查实测）。
+                lineinput.regionFreeze(w, summary);
                 // Same numbers into the persistent log — the frozen row
                 // scrolls away; ziv.log is where post-mortems read.
-                logger.info("turn: llm {d} calls {d}ms · tools {d} calls {d}ms · total {d}ms", .{ turn_llm_calls, turn_llm_ms, turn_tool_calls, turn_tool_ms, util_time.nowMillis() - turn_t0 });
+                logger.info("turn: llm {d} calls {d}ms · tools {d} calls {d}ms · reasoning {d} tok · total {d}ms", .{ turn_llm_calls, turn_llm_ms, turn_tool_calls, turn_tool_ms, turn_reasoning_tokens, util_time.nowMillis() - turn_t0 });
             } else {
                 lineinput.regionEnd(w);
                 // Aborted/failed exits (Esc, TTFT give-up, transport error)
@@ -2421,7 +2579,15 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // (2026-11-05 23:51 incident: 157.9s spent, TUI showed
                 // nothing). Same breakdown, as a transcript line instead.
                 if (turn_llm_calls > 0 or turn_tool_calls > 0) {
-                    const abort_s = @as(f64, @floatFromInt(util_time.nowMillis() - turn_t0)) / 1000.0;
+                    var all_llm_tb: [24]u8 = undefined;
+                    var all_tool_tb: [24]u8 = undefined;
+                    var abort_tb: [24]u8 = undefined;
+                    var think_tb: [40]u8 = undefined;
+                    var ctb: [16]u8 = undefined;
+                    const think_seg: []const u8 = if (turn_reasoning_tokens > 0)
+                        (std.mem.print(&think_tb, " · 思考 {s}", .{format_mod.writeCompactTokens(&ctb, turn_reasoning_tokens)}) catch "")
+                    else
+                        "";
                     const ts = task_store.global();
                     var tseg_b: [48]u8 = undefined;
                     const undone = ts.count() -| ts.completedCount();
@@ -2429,8 +2595,16 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         std.mem.print(&tseg_b, " · 未完任务 {d}（/tasks 查看）", .{undone}) catch ""
                     else
                         "";
-                    std.Io.Writer.print(ow, "  \x1b[2m⏱ 中断 · LLM {d}次 {d:.1}s · 工具 {d}个 {d:.1}s · 已进行 {d:.1}s{s} · 逐步耗时见 .ziv/traces/（/trace 直读）\x1b[0m\n", .{ turn_llm_calls, @as(f64, @floatFromInt(turn_llm_ms)) / 1000.0, turn_tool_calls, @as(f64, @floatFromInt(turn_tool_ms)) / 1000.0, abort_s, tseg }) catch {};
-                    logger.info("turn(aborted): llm {d} calls {d}ms · tools {d} calls {d}ms · total {d}ms", .{ turn_llm_calls, turn_llm_ms, turn_tool_calls, turn_tool_ms, util_time.nowMillis() - turn_t0 });
+                    std.Io.Writer.print(ow, "  \x1b[2m⏱ 中断 · LLM {d}次 {s} · 工具 {d}个 {s} · 已进行 {s}{s}{s} · 逐步耗时见 .ziv/traces/（/trace 直读）\x1b[0m\n", .{
+                        turn_llm_calls,
+                        util_time.writeElapsed(&all_llm_tb, turn_llm_ms, .precise),
+                        turn_tool_calls,
+                        util_time.writeElapsed(&all_tool_tb, turn_tool_ms, .precise),
+                        util_time.writeElapsed(&abort_tb, util_time.nowMillis() - turn_t0, .precise),
+                        think_seg,
+                        tseg,
+                    }) catch {};
+                    logger.info("turn(aborted): llm {d} calls {d}ms · tools {d} calls {d}ms · reasoning {d} tok · total {d}ms", .{ turn_llm_calls, turn_llm_ms, turn_tool_calls, turn_tool_ms, turn_reasoning_tokens, util_time.nowMillis() - turn_t0 });
                 }
                 try std.Io.Writer.writeAll(w, "\n");
             }
@@ -2648,7 +2822,11 @@ pub fn traceStepSummary(line: []const u8, buf: []u8) ?[]const u8 {
     const m0 = std.mem.indexOf(u8, line, ms_key) orelse return null;
     const m1 = m0 + ms_key.len;
     const m2 = std.mem.indexOfScalarPos(u8, line, m1, ',') orelse line.len;
-    return std.mem.print(buf, "{s:<18} {s}ms", .{ line[p1..p2], line[m1..m2] }) catch null;
+    const ms = std.fmt.parseInt(i64, line[m1..m2], 10) catch return null;
+    var eb: [24]u8 = undefined;
+    // 步骤耗时走统一口径：< 1 s 保持毫秒（memory_retrieval 0ms、tool 101ms），
+    // 之上换算成秒（llm_generation 5.6s）。
+    return std.mem.print(buf, "{s:<18} {s}", .{ line[p1..p2], util_time.writeElapsed(&eb, ms, .precise) }) catch null;
 }
 
 /// Header row of a trace file: "「query」 · N 步 · 总 X.Ys".
@@ -2674,7 +2852,8 @@ pub fn traceHeaderSummary(header: []const u8, buf: []u8) ![]const u8 {
     const s0 = std.mem.indexOf(u8, header, sk) orelse return error.BadHeader;
     const s1 = s0 + sk.len;
     const s2 = std.mem.indexOfScalarPos(u8, header, s1, ',') orelse header.len;
-    return std.mem.print(buf, "「{s}」 · {s} 步 · 总 {d}.{d}s", .{ query, header[s1..s2], @divTrunc(total_ms, 1000), @divTrunc(@mod(total_ms, 1000), 100) });
+    var eb: [24]u8 = undefined;
+    return std.mem.print(buf, "「{s}」 · {s} 步 · 总 {s}", .{ query, header[s1..s2], util_time.writeElapsed(&eb, total_ms, .precise) });
 }
 
 test "trace line summary: step rows parsed, header skipped" {
@@ -2682,7 +2861,7 @@ test "trace line summary: step rows parsed, header skipped" {
     const step_line = "{\"step\":3,\"phase\":\"llm_generation\",\"ts\":1793893800607,\"ms\":66895,\"conf\":0.90,\"in\":\"history + system prompt\",\"out\":\"content blocks\",\"why\":\"tool_use\"}";
     const s = traceStepSummary(step_line, &buf).?;
     try std.testing.expect(std.mem.indexOf(u8, s, "llm_generation") != null);
-    try std.testing.expect(std.mem.indexOf(u8, s, "66895ms") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "1min 06s") != null); // 66895ms → 统一时长口径
     // Header rows carry no "phase" key — they must yield null, not garbage.
     const header_line = "{\"query\":\"继续\",\"steps\":9,\"total_ms\":157941,\"started_at\":1793893733712}";
     try std.testing.expect(traceStepSummary(header_line, &buf) == null);
@@ -2693,7 +2872,7 @@ test "trace header summary: query, steps, total seconds" {
     const header = "{\"query\":\"继续任务\",\"steps\":9,\"total_ms\":157941,\"started_at\":1793893733712}";
     const s = try traceHeaderSummary(header, &buf);
     try std.testing.expect(std.mem.indexOf(u8, s, "继续任务") != null);
-    try std.testing.expect(std.mem.indexOf(u8, s, "157.9s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "2min 37s") != null); // 157941ms
     // Long CJK queries truncate on a UTF-8 boundary (no mojibake tail).
     const long_header = "{\"query\":\"一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十\",\"steps\":2,\"total_ms\":1000,\"started_at\":1}";
     const s2 = try traceHeaderSummary(long_header, &buf);
