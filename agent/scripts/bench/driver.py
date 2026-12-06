@@ -72,6 +72,39 @@ def make_home(home, port, real_settings, effort, fake=False):
         json.dump(settings, handle, ensure_ascii=False, indent=2)
 
 
+def wait_exit(sess, sink, seconds):
+    """True once ziv is gone. Polls WNOHANG for at most `seconds`, DRAINING the
+    pty throughout, and never blocks: a process killed while nobody reads its
+    controlling terminal can sit in the kernel's exit path indefinitely
+    (2026-12-06: a SIGKILLed ziv sat in state E for 2h+ and the driver's
+    blocking waitpid with it — it finished the moment the master was closed)."""
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            pid, _ = os.waitpid(sess.pid, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if pid:
+            return True
+        sess.pump(0.2, sink)
+    return False
+
+
+def run_checked(argv, cwd, env=None, timeout=180):
+    """subprocess.run with a hard timeout: a broken edit can turn the project's
+    tests or benchmark into an infinite loop, and the driver must not hang on
+    it. On timeout the return code is None (callers record it as a failure)."""
+    try:
+        return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        class _TimedOut:
+            returncode = None
+            stdout = (exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            timed_out = True
+        return _TimedOut()
+
+
 def start_proxy(opts, run_dir):
     port = free_port()
     log = os.path.join(run_dir, "proxy.jsonl")
@@ -80,6 +113,8 @@ def start_proxy(opts, run_dir):
            "--log", log, "--reqs", reqs, "--policy", opts.policy]
     if opts.fake:
         cmd.append("--fake-upstream")
+        if opts.fake_delay:
+            cmd += ["--fake-delay", str(opts.fake_delay)]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     deadline = time.time() + 15
     while time.time() < deadline:
@@ -230,23 +265,33 @@ def run_task(opts, task):
         sess.pump(1.0, transcript)
 
         # ---- quit
-        sess.send("\x03")
-        sess.pump(0.4, transcript)
-        sess.send("/quit\r")
-        end = time.time() + 60
-        while time.time() < end and "Goodbye".encode() not in sess.out:
-            sess.pump(0.2, transcript)
         t_quit = time.time()
-        end = time.time() + 15
-        while time.time() < end:
-            pid, _ = os.waitpid(sess.pid, os.WNOHANG)
-            if pid:
-                break
-            time.sleep(0.2)
+        if state["done_at"]:
+            # The turn completed on its own: the editor is empty, /quit is just
+            # the command (what every earlier bench run did).
+            sess.send("/quit\r")
+            end = time.time() + 60
+            while time.time() < end and "Goodbye".encode() not in sess.out:
+                sess.pump(0.2, transcript)
         else:
+            # The turn did NOT finish (timeout / stall). Its prompt is still in
+            # play: Ctrl-C cancels the generation AND pulls the input back into
+            # the editor — typing "/quit" after it appends to that recalled
+            # prompt, and Enter resubmits the whole task as a fresh turn
+            # (2026-12-06: a validation run burned a second full turn on
+            # "<task>/quit"). Nothing to save here, so stop the process instead
+            # of talking to its editor: SIGTERM — ziv's handler restores the
+            # terminal and exits.
+            os.kill(sess.pid, signal.SIGTERM)
+            result["aborted_by_driver"] = True
+        # Keep draining the pty while waiting (see wait_exit); never block.
+        if not wait_exit(sess, transcript, 20.0):
             os.kill(sess.pid, signal.SIGKILL)
-            os.waitpid(sess.pid, 0)
             result["killed"] = True
+            if not wait_exit(sess, transcript, 10.0):
+                # Closing the master (finally below) is what lets the kernel
+                # finish the exit; record it and move on.
+                result["exit_hung"] = True
         result["exit_s"] = round(time.time() - t_quit, 2)
     finally:
         # 临时 HOME 里有真实 settings 的副本（含 API key）：无论这一跑怎么
@@ -300,15 +345,14 @@ def run_task(opts, task):
 
     # ---- verification (plain environment, no ziv)
     verify_env = dict(os.environ)
-    tests = subprocess.run([sys.executable, "-W", "ignore", "-m", "unittest"], cwd=proj, env=verify_env,
-                           capture_output=True, text=True)
+    tests = run_checked([sys.executable, "-W", "ignore", "-m", "unittest"], proj, verify_env, timeout=180)
     tail = [ln for ln in tests.stderr.splitlines() if ln.startswith(("Ran ", "OK", "FAILED"))]
     result["tests_exit"] = tests.returncode
-    result["tests_summary"] = " | ".join(tail)
+    result["tests_summary"] = " | ".join(tail) if tests.returncode is not None else "timeout after 180s"
     if task == "t2":
-        bench = subprocess.run([sys.executable, "benchmark.py"], cwd=proj, env=verify_env, capture_output=True, text=True)
+        bench = run_checked([sys.executable, "benchmark.py"], proj, verify_env, timeout=120)
         result["benchmark_exit"] = bench.returncode
-        result["benchmark_out"] = (bench.stdout.strip().splitlines() or [""])[-1]
+        result["benchmark_out"] = (bench.stdout.strip().splitlines() or [""])[-1] if bench.returncode is not None else "timeout after 120s"
     if task == "t3":
         result["discounts_module"] = os.path.exists(os.path.join(proj, "shoplite", "discounts.py"))
     status = subprocess.run(["git", "-C", proj, "status", "--porcelain"], capture_output=True, text=True).stdout
@@ -329,6 +373,8 @@ def main():
     parser.add_argument("--tasks", nargs="+", default=["t1", "t2", "t3"])
     parser.add_argument("--policy", default="off")
     parser.add_argument("--fake", action="store_true")
+    parser.add_argument("--fake-delay", type=float, default=0.0,
+                        help="with --fake: mock upstream sleeps this many seconds per answer")
     parser.add_argument("--timeout", type=float, default=1500.0)
     parser.add_argument("--ziv", default=os.path.join(BENCH, "zig-out", "bin", "ziv"))
     parser.add_argument("--effort", default="max", choices=["max", "high", "low", "auto"],

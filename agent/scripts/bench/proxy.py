@@ -132,6 +132,7 @@ class State:
         self.seq = 0
         self.policy = args.policy
         self.fake = args.fake_upstream
+        self.fake_delay = args.fake_delay
         self.upstream_host = args.upstream_host
         self.upstream_path = args.upstream_path
         self.reqs_dir = args.reqs
@@ -232,6 +233,8 @@ class Handler(BaseHTTPRequestHandler):
             out_bytes = json.dumps(forwarded, ensure_ascii=False).encode()
 
         if state.fake:
+            if state.fake_delay:
+                time.sleep(state.fake_delay)
             payload = fake_sse(body)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -426,6 +429,9 @@ def main():
     parser.add_argument("--reqs", required=True)
     parser.add_argument("--policy", default="off")
     parser.add_argument("--fake-upstream", action="store_true")
+    parser.add_argument("--fake-delay", type=float, default=0.0,
+                        help="with --fake-upstream: seconds to sleep before each answer (exercise the "
+                             "driver's turn-timeout path without spending quota)")
     parser.add_argument("--upstream-host", default=UPSTREAM_HOST)
     parser.add_argument("--upstream-path", default=UPSTREAM_PATH)
     args = parser.parse_args()

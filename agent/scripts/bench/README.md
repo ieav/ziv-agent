@@ -46,7 +46,26 @@ python3 scripts/bench/analyze.py base auto
 
 # 单变量对照：把某个真实请求原样重放，只改 reasoning_effort
 python3 scripts/bench/replay.py --req "$TMPDIR/ziv-bench-runs/base/t3/reqs/0009.json" --efforts low max
+
+# 重复验证的汇总：标签取 val-<档位>-<轮次>（如 val-auto-1），每格一行——通过率、
+# 每跑墙钟、中位倍数、护栏提醒 / 截断次数
+python3 scripts/bench/driver.py --tag val-auto-1 --tasks t1 t2 t3 --effort auto --timeout 500
+python3 scripts/bench/summarize.py
 ```
+
+空跑也能走通「回合没做完」的超时路径：`--fake --fake-delay 3 --timeout 1`。
+
+## 驱动器怎么结束一跑
+
+- 回合自己做完（出现 ✓ 完成）：编辑框是空的，敲 `/quit`，等 Goodbye。
+- 回合没做完（超时 / 停滞）：**不发 Ctrl-C 再敲命令**。Ctrl-C 会把输入撤回
+  编辑框，之后敲的 `/quit` 被拼在任务文本后面，回车成了一条新消息——2026-12-06
+  的一次重复验证因此多跑了一整个回合。改为直接 SIGTERM（ziv 的处理器恢复
+  终端后退出），20 秒内没退再 SIGKILL。
+- 等退出期间持续读终端，且最多等 30 秒：被 SIGKILL 的 ziv 在没人读它的控制
+  终端时会卡在内核的退出流程里（状态 E），直到主端关闭。
+- 验收子进程（unittest / benchmark）有超时（180 s / 120 s）：模型改出死循环
+  时驱动器不会跟着挂住，该跑按不通过计。
 
 运行目录默认在系统临时目录（`$TMPDIR/ziv-bench-runs`），**不能放进任何
 ziv 项目树**——ziv 会向上找最近的 `.ziv/` 做项目根，沙盒落在仓库里就会挂到
