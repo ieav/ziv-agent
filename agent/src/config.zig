@@ -34,6 +34,12 @@ pub const Settings = struct {
     /// 输出风格（Concise Output Style）：default = 现行为；concise =
     /// 结果优先（省略开场白/过程叙述/结尾复述）。非法值回落 default。
     output_style: []const u8 = "default",
+    /// 工具输出显示档（2026-12-09 三态）：full = 完整过程（≤50 行 +
+    /// 8 KiB，超出截断标记）；brief = 前 3 行 + 折叠标记；key = 关键
+    /// 链路（工具体 0 行、调用头单行摘要、diff 不展开，只留状态类小
+    /// 输出）。默认 key——"过程刷屏"是既有最大噪音源。Ctrl+O 循环切
+    /// 档即写盘，/config 有同名项；非法值回落 key。
+    tool_output_display: []const u8 = "key",
     allow_rules: []const auth_mode.PermissionRule = &.{},
     deny_rules: []const auth_mode.PermissionRule = &.{},
     ask_rules: []const auth_mode.PermissionRule = &.{},
@@ -252,6 +258,12 @@ fn loadJsonIntoSettings(settings: *Settings, allocator: std.mem.Allocator, io: s
     if (json_helpers.getString(value, "output_style")) |os| {
         if (@import("system_prompt.zig").styleValid(os)) {
             settings.output_style = try allocator.dupe(u8, os);
+        }
+    }
+    if (json_helpers.getString(value, "tool_output_display")) |td| {
+        // 三个合法字面量；非法值回落字段默认 key（与档位原子默认一致）。
+        if (std.mem.eql(u8, td, "full") or std.mem.eql(u8, td, "brief") or std.mem.eql(u8, td, "key")) {
+            settings.tool_output_display = try allocator.dupe(u8, td);
         }
     }
     if (json_helpers.getString(value, "reasoning_effort")) |re| {
@@ -572,6 +584,7 @@ pub fn saveSettings(settings: *const Settings, allocator: std.mem.Allocator, io:
     buf.print(allocator, "  \"mcp_autostart\": {},\n", .{settings.mcp_autostart}) catch {};
     buf.print(allocator, "  \"mcp_trust_readonly_hint\": {},\n", .{settings.mcp_trust_readonly_hint}) catch {};
     buf.print(allocator, "  \"output_style\": \"{s}\",\n", .{settings.output_style}) catch {};
+    buf.print(allocator, "  \"tool_output_display\": \"{s}\",\n", .{settings.tool_output_display}) catch {};
     // reasoning_effort（受控词表，无需转义）
     buf.print(allocator, "  \"reasoning_effort\": \"{s}\",\n", .{settings.reasoning_effort}) catch {};
     // permission_mode

@@ -75,11 +75,38 @@ pub const LastTools = struct {
 /// bytes a dim tail marker points at /last — the ring keeps its full
 /// 8 KiB regardless of what the transcript showed. The byte cut backs
 /// off to a UTF-8 boundary so a mid-汉字 slice can't mojibake.
-/// P3c Ctrl+O 工具输出详细/简要（默认详细=今日行为；Claude Code 同键
-/// 语义）。简要态只出前 3 行 + 折叠标记。只影响后续输出——已打印内容
-/// 终端无法回溯折叠（CC 同此限制）。Atomic、relaxed 即可：UI 线程写、
-/// 工具线程池读，只需无撕裂，无需顺序保证（2026-11-07 审查 B 项加固）。
-pub var verbose_output = std.atomic.Value(bool).init(true);
+/// P3c Ctrl+O 工具输出显示档（2026-12-09 两态升三态，用户诉求"关=只看
+/// 关键链路"）：full=今日行为（≤50 行 + 8 KiB，超出截断标记）；brief=
+/// 前 3 行 + 折叠标记（原两态的"简要"）；key=关键链路——工具体 0 行
+/// （仅 ≤3 行的状态类小输出放行），只留工具头/耗时行。三态也管
+/// printToolCallPreview（key 档长参数收成单行摘要）与 diff 预览（key
+/// 档不展开）。只影响后续输出——已打印内容终端无法回溯折叠。持久化在
+/// settings 的 tool_output_display（config.zig），Ctrl+O 切档即写盘。
+/// Atomic、relaxed 即可：UI 线程写、工具线程池读，只需无撕裂，无需
+/// 顺序保证（2026-11-07 审查 B 项加固）。
+pub const DisplayLevel = enum(u8) { full = 0, brief = 1, key = 2 };
+
+pub var tool_display = std.atomic.Value(u8).init(@intFromEnum(DisplayLevel.key));
+
+pub fn displayLevel() DisplayLevel {
+    return @enumFromInt(tool_display.load(.monotonic));
+}
+
+/// settings 字符串 → 档位（config.zig 解析与 repl 应用共用一份口径；
+/// 非法值回落 key，与字段默认一致）。
+pub fn displayLevelFromSetting(s: []const u8) DisplayLevel {
+    if (std.mem.eql(u8, s, "full")) return .full;
+    if (std.mem.eql(u8, s, "brief")) return .brief;
+    return .key;
+}
+
+pub fn displayLevelName(l: DisplayLevel) []const u8 {
+    return switch (l) {
+        .full => "full",
+        .brief => "brief",
+        .key => "key",
+    };
+}
 
 /// FileRead's output is source code — its language decides highlighting.
 /// Every other tool's body stays plain (dim); null lang = same.
@@ -96,7 +123,31 @@ pub fn langForToolInput(tool_name: []const u8, input: ?std.json.Value) ?ts.Lang 
 
 pub fn printToolBody(w: *std.Io.Writer, raw: []const u8, lang: ?ts.Lang) void {
     const max_lines: usize = 50;
-    if (!verbose_output.load(.monotonic)) {
+    const total = std.mem.count(u8, raw, "\n") + @intFromBool(raw.len > 0 and raw[raw.len - 1] != '\n');
+    if (displayLevel() == .key) {
+        // Key mode (2026-12-09): body suppressed — the ⏺ header + elapsed
+        // row above IS the key link. Status-class outputs (≤3 lines: edit
+        // confirmations, one-line query results) still pass through; hiding
+        // those hides signal and saves nothing. Larger bodies get one dim
+        // marker so the suppression itself is visible.
+        if (total <= 3) {
+            var it = std.mem.splitScalar(u8, raw, '\n');
+            std.Io.Writer.writeAll(w, "\x1b[2m") catch {};
+            var n: usize = 0;
+            while (it.next()) |ln| {
+                if (n >= 3) break;
+                var tb: [4096]u8 = undefined;
+                const line = std.mem.print(&tb, "  {s}\n", .{std.mem.trimEnd(u8, ln, " \t\r")}) catch "  …(单行超 4KiB)\n";
+                std.Io.Writer.writeAll(w, line) catch {};
+                n += 1;
+            }
+            std.Io.Writer.writeAll(w, "\x1b[0m") catch {};
+            return;
+        }
+        std.Io.Writer.print(w, "  \x1b[2m… {d} 行已隐藏（Ctrl+O 切档 · /last 查全文）\x1b[0m\n", .{total}) catch {};
+        return;
+    }
+    if (displayLevel() == .brief) {
         // Brief mode: first 3 lines + fold marker (long single lines fold
         // by bytes instead).
         var it = std.mem.splitScalar(u8, raw[0..@min(raw.len, LastTools.CAP)], '\n');
@@ -109,7 +160,6 @@ pub fn printToolBody(w: *std.Io.Writer, raw: []const u8, lang: ?ts.Lang) void {
             std.Io.Writer.writeAll(w, line) catch {};
             n += 1;
         }
-        const total = std.mem.count(u8, raw, "\n") + @intFromBool(raw.len > 0 and raw[raw.len - 1] != '\n');
         if (total > 3) {
             std.Io.Writer.print(w, "  \x1b[2m… +{d} 行（Ctrl+O 展开 · /last 查全文）\x1b[0m\n", .{total - 3}) catch {};
         }
@@ -140,16 +190,19 @@ pub fn printToolBody(w: *std.Io.Writer, raw: []const u8, lang: ?ts.Lang) void {
         rest = if (nl < rest.len) rest[nl + 1 ..] else "";
     }
     if (!hl) std.Io.Writer.writeAll(w, "\x1b[0m") catch {};
-    const total_lines = std.mem.count(u8, raw, "\n") + @intFromBool(raw.len > 0 and raw[raw.len - 1] != '\n');
     // Byte-cap truncation (one huge line) shows no line-count difference —
     // `cut < raw.len` catches it (review ② 2026-11-06: an 8 KiB slice of a
     // 10 KiB single line printed unmarked).
-    if (shown < total_lines or cut < raw.len) {
-        std.Io.Writer.print(w, "  \x1b[2m…已截断（显示 {d}/{d} 行）· /last 查全文\x1b[0m\n", .{ shown, total_lines }) catch {};
+    if (shown < total or cut < raw.len) {
+        std.Io.Writer.print(w, "  \x1b[2m…已截断（显示 {d}/{d} 行）· /last 查全文\x1b[0m\n", .{ shown, total }) catch {};
     }
 }
 
 test "printToolBody: verbatim body, cap marker, empty" {
+    // 档位是进程级原子——测试必须显式设档，不能依赖默认值（另一测试
+    // 可能已把它切走）。
+    tool_display.store(@intFromEnum(DisplayLevel.full), .monotonic);
+    defer tool_display.store(@intFromEnum(DisplayLevel.key), .monotonic);
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     printToolBody(&aw.writer, "one\ntwo\n", null);
@@ -170,6 +223,35 @@ test "printToolBody: verbatim body, cap marker, empty" {
     printToolBody(&aw.writer, "", null);
     // Empty: just the style wrap pair, no rows.
     try std.testing.expectEqualStrings("\x1b[2m\x1b[0m", aw.written());
+}
+
+test "printToolBody: brief 3-line fold; key hides body but passes status-class output" {
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var buf: [120]u8 = undefined;
+    var f = std.Io.Writer.fixed(&buf);
+    var i: usize = 0;
+    while (i < 6) : (i += 1) std.Io.Writer.print(&f, "l{d}\n", .{i}) catch unreachable;
+
+    tool_display.store(@intFromEnum(DisplayLevel.brief), .monotonic);
+    printToolBody(&aw.writer, f.buffered(), null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "  l0\n") != null); // 3 lines shown
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "  l3\n") == null); // 4th not
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "+3 行") != null); // 6 - 3 fold marker
+
+    // key: 6 行的输出只剩隐藏标记。
+    tool_display.store(@intFromEnum(DisplayLevel.key), .monotonic);
+    aw.clearRetainingCapacity();
+    printToolBody(&aw.writer, f.buffered(), null);
+    const hidden = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "  l0\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, hidden, "6 行已隐藏") != null);
+
+    // key: ≤3 行的状态类输出照常显示（"OK"、单行结果——藏它们只是藏信号）。
+    aw.clearRetainingCapacity();
+    printToolBody(&aw.writer, "Edited src/a.zig\n", null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Edited src/a.zig") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "已隐藏") == null);
 }
 
 test "LastTools: ring order and wrap" {
@@ -213,8 +295,9 @@ pub fn finishToolCall(
     // Colorized code-change preview (TUI-only, shown only on success).
     // Tool output itself stays compact — it feeds LLM history; the diff
     // never does. Render failures must not break tool flow. `ow` keeps
-    // every diff line above the live region.
-    if (!result.is_error and isFileModifyingTool(p.call.tool_name) and !p.old_unavailable) {
+    // every diff line above the live region. key 档不展开——头行的
+    // [FileEdit · 耗时] 就是该次编辑的关键链路（2026-12-09 三态）。
+    if (!result.is_error and isFileModifyingTool(p.call.tool_name) and !p.old_unavailable and displayLevel() != .key) {
         var diff_arena = std.heap.ArenaAllocator.init(allocator);
         defer diff_arena.deinit();
         renderCodeDiff(ow, diff_arena.allocator(), p.call.input, p.old_content) catch {};
@@ -242,6 +325,12 @@ pub fn finishToolCall(
         p.call.tool_name,
         util_time.writeElapsed(&eb, elapsed_ms, .precise),
     }) catch {};
+    // 错误结果是关键链路本身——key 档也不能把报错藏成"N 行已隐藏"
+    //（失败原因看不到，人只能 /last 再挖一次）。错误强制抬到 brief。
+    // finishToolCall 只在主线程回合收尾跑，改-恢复原子无竞态窗口。
+    const finish_level = displayLevel();
+    if (result.is_error and finish_level == .key) tool_display.store(@intFromEnum(DisplayLevel.brief), .monotonic);
+    defer if (result.is_error and finish_level == .key) tool_display.store(@intFromEnum(DisplayLevel.key), .monotonic);
     printToolBody(ow, raw, langForToolInput(p.call.tool_name, p.call.input));
 
     // History copy: the UTF-8-boundary back-off and the truncation marker

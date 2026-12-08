@@ -54,6 +54,7 @@ pub fn runConfigMenu(
         var b11: [64]u8 = undefined;
         var b12: [80]u8 = undefined;
         var b13: [96]u8 = undefined;
+        var b14: [48]u8 = undefined;
         var cwbuf: [24]u8 = undefined;
         const cw_label: []const u8 = if (switcher.settings.context_window > 0)
             (std.mem.print(&cwbuf, "{d} tokens", .{switcher.settings.context_window}) catch "自定义")
@@ -74,6 +75,7 @@ pub fn runConfigMenu(
             try_std_fmt(&b12, "上下文窗口: {s}", .{cw_label}),
             try_std_fmt(&b10, "上下文提炼压缩: {s}", .{if (switcher.settings.auto_deep_compact) "开（LLM 摘要优先，截断兜底）" else "关（压力直落 φ 截断）"}),
             try_std_fmt(&b13, "推理强度: {s}", .{effortLabel(switcher)}),
+            try_std_fmt(&b14, "工具输出显示: {s}", .{switcher.settings.tool_output_display}),
             "退出",
         };
         // 每项一行的 dim 说明（缺陷 A：菜单项此前只有名字没有解释）。
@@ -93,6 +95,7 @@ pub fn runConfigMenu(
             "0=按内置表估；表外模型被按 32K 误算时在此显式指定（如 131072）",
             "上下文快满时先 LLM 摘要（保信息）再截断（有损兜底）",
             "模型每轮想多深：auto 首轮 high / 工具轮 low / 出错升 high；max = 原行为（最慢）。同 /effort",
+            "工具过程输出显示多少：full 完整 / brief 前3行 / key 只留工具头（2026-12-09，同 Ctrl+O）",
             "",
         };
         const picked = (menu.selectWithHints(w, r, file_writer, "=== Ziv 配置 ===", &items, &hints, 0) catch break) orelse break;
@@ -214,7 +217,8 @@ pub fn runConfigMenu(
                 try std.Io.Writer.print(w, "  上下文提炼压缩: {s}\n", .{if (switcher.settings.auto_deep_compact) "开" else "关"});
             },
             13 => try runEffortPicker(w, r, file_writer, switcher, alloc, io),
-            14 => break,
+            14 => try runToolDisplayPicker(w, r, file_writer, switcher, alloc, io),
+            15 => break,
             else => {},
         }
     }
@@ -225,6 +229,39 @@ pub fn runConfigMenu(
 fn effortLabel(switcher: *ModelSwitcher) []const u8 {
     const current = effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max;
     return current.name();
+}
+
+/// 工具输出显示档选择器（2026-12-09）——/config 与 Ctrl+O 同一份设置。
+/// 与 runEffortPicker 同构：光标落在当前档，选中即写盘 + 应用到进程级
+/// 原子（turn_tools.tool_display——正在跑的回合下一把打印就按新档走）。
+pub fn runToolDisplayPicker(
+    w: *std.Io.Writer,
+    r: *std.Io.Reader,
+    file_writer: *std.Io.File.Writer,
+    switcher: *ModelSwitcher,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+) !void {
+    const turn_tools = @import("../turn/tools.zig");
+    const current = turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display);
+    const items = [_][]const u8{
+        "full — 完整过程（≤50 行 + 8 KiB，超出截断标记）",
+        "brief — 前 3 行 + 折叠标记",
+        "key — 关键链路（工具体隐藏，只留工具头/耗时行）",
+    };
+    const hints = [_][]const u8{
+        "排查时看全量输出；长回合刷屏的来源",
+        "折中：看得到开头，长输出折叠",
+        "只关心「正在做什么」：工具头 + 状态行 + 最终回复（默认）",
+    };
+    const order = [_]turn_tools.DisplayLevel{ .full, .brief, .key };
+    var tb: [96]u8 = undefined;
+    const title = try_std_fmt(&tb, "=== 工具输出显示（当前: {s}，会话中 Ctrl+O 可随时切） ===", .{turn_tools.displayLevelName(current)});
+    const picked = (menu.selectWithHints(w, r, file_writer, title, &items, &hints, @intFromEnum(current)) catch null) orelse return;
+    switcher.settings.tool_output_display = turn_tools.displayLevelName(order[picked]);
+    turn_tools.tool_display.store(@intFromEnum(order[picked]), .monotonic);
+    autoSaveSettings(w, file_writer, switcher, alloc, io);
+    try w.print("  工具输出显示: {s}（即时生效）\n", .{switcher.settings.tool_output_display});
 }
 
 /// 推理强度选择器（2026-12-06）——/effort 与 /config 共用：方向键选档，

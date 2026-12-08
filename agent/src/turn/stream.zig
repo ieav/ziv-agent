@@ -17,6 +17,7 @@ const menu = @import("../util/menu.zig");
 const json_tree = @import("../util/json_tree.zig");
 const tokens_mod = @import("../util/tokens.zig");
 const format_mod = @import("../util/format.zig");
+const tools = @import("tools.zig");
 const allocator = std.heap.smp_allocator;
 
 const dupeJsonValue = json_tree.dupeJsonValue;
@@ -163,6 +164,25 @@ fn toolArgPick(input: std.json.Value) ?[]const u8 {
 /// the user could never see what was about to run. JSON-fallback
 /// previews (no interesting field) keep the summarized one-line shape.
 pub fn printToolCallPreview(w: *std.Io.Writer, alloc: std.mem.Allocator, name: []const u8, input: std.json.Value) void {
+    // key 档（2026-12-09 三态）：调用头永远是单行——长参数不再展开成
+    // 头+多行 body（那正是"过程刷屏"的一半来源），收成首行截 96 字节。
+    // full/brief 档保持原行为（长参数全文可见）。
+    if (tools.displayLevel() == .key) {
+        var pb: [256]u8 = undefined; // 96 字节截断 + 名字 + 转义码，128 会挤爆走 fallback
+        const pick = toolArgPick(input) orelse "";
+        var line = pick;
+        if (std.mem.indexOfScalar(u8, line, '\n')) |nl| line = line[0..nl]; // first line only
+        var capped = line;
+        if (capped.len > 96) {
+            capped = capped[0..96];
+            while (capped.len > 0 and (line[capped.len] & 0xC0) == 0x80) capped = capped[0 .. capped.len - 1];
+        }
+        const suffix: []const u8 = if (capped.len < line.len) "…" else "";
+        const one = std.mem.print(&pb, "  \x1b[36m⏺ {s}\x1b[0m\x1b[2m({s}{s})\x1b[0m\n", .{ name, capped, suffix }) catch
+            std.mem.print(&pb, "  \x1b[36m⏺ {s}\x1b[0m\n", .{name}) catch return;
+        lineinput.regionPrintLine(w, one);
+        return;
+    }
     if (toolArgPick(input)) |pick| {
         if (pick.len <= 96 and std.mem.indexOfScalar(u8, pick, '\n') == null) {
             var tb: [192]u8 = undefined;
@@ -342,14 +362,17 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
                 "";
             // 双钟走统一时长口径（util/time.writeElapsed）：不足 1 分钟
             // "12.3s"，之上 "3min 05s"——此前是裸秒数，长回合一行
-            // "累计 185.4s"。
+            // "累计 185.4s"。首字符是 spinner 帧（2026-12-09）：计时数字
+            // 在走但文字不变，视觉上仍像卡死——转起来一眼分明。
             var sb: [192]u8 = undefined;
             var round_tb: [24]u8 = undefined;
             var turn_tb: [24]u8 = undefined;
+            const spin = format_mod.spinnerFrame(self.tick_n);
             const round_txt = util_time.writeElapsed(&round_tb, round_ms, .precise);
             const turn_txt = util_time.writeElapsed(&turn_tb, turn_ms, .precise);
             const st = if (queued > 0)
-                std.mem.print(&sb, "⏳ 第{d}轮 {s} · 累计 {s}{s} · Esc 中断 · Enter 排队 · 已排队 {d} 条", .{
+                std.mem.print(&sb, "{s} 第{d}轮 {s} · 累计 {s}{s} · Esc 中断 · Enter 排队 · 已排队 {d} 条", .{
+                    spin,
                     turn_clock.roundsDone() + 1,
                     round_txt,
                     turn_txt,
@@ -357,7 +380,8 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
                     queued,
                 }) catch "⏳ 等待响应 · Esc 中断 · Enter 排队"
             else
-                std.mem.print(&sb, "⏳ 第{d}轮 {s} · 累计 {s}{s} · Esc 中断 · Enter 排队", .{
+                std.mem.print(&sb, "{s} 第{d}轮 {s} · 累计 {s}{s} · Esc 中断 · Enter 排队", .{
+                    spin,
                     turn_clock.roundsDone() + 1,
                     round_txt,
                     turn_txt,
@@ -771,6 +795,9 @@ test "toolArgSummary picks the informative field and caps length" {
 }
 
 test "printToolCallPreview: short inline untruncated, long becomes header+full body" {
+    // 显式设档（key 是新默认；长参数展开行为属于 full/brief 档）。
+    tools.tool_display.store(@intFromEnum(tools.DisplayLevel.full), .monotonic);
+    defer tools.tool_display.store(@intFromEnum(tools.DisplayLevel.key), .monotonic);
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     // Short: single inline line, the full command visible.
@@ -792,6 +819,18 @@ test "printToolCallPreview: short inline untruncated, long becomes header+full b
     const out = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "| head -20") != null); // tail visible
     try std.testing.expect(std.mem.indexOf(u8, out, "\n  cd ~/temp/chat") != null); // indented body
+
+    // key 档：长命令也只出单行（首行截 96 + …），无 body 展开。
+    tools.tool_display.store(@intFromEnum(tools.DisplayLevel.key), .monotonic);
+    aw.clearRetainingCapacity();
+    printToolCallPreview(&aw.writer, std.testing.allocator, "Bash", .{ .object = o2 });
+    const key_out = aw.written();
+    // 单行形态 = "⏺ Bash" 头 + "(首行截 96…)" 参数段（两段之间隔着
+    // reset/dim 转义码，与 inline 分支同款——断言分段找，别连写）。
+    try std.testing.expect(std.mem.indexOf(u8, key_out, "⏺ Bash") != null);
+    try std.testing.expect(std.mem.indexOf(u8, key_out, "(cd ~/temp/chat") != null);
+    try std.testing.expect(std.mem.indexOf(u8, key_out, "…)") != null); // capped with ellipsis
+    try std.testing.expect(std.mem.indexOf(u8, key_out, "\n  cd ~/temp/chat") == null); // no body
 }
 
 test "StreamAgg TTFT: ticks never count, the first real event does" {

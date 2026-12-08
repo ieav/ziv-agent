@@ -1305,9 +1305,10 @@ fn popupSync() void {
     popupSyncFromDraft();
 }
 
-/// P3c Ctrl+O（与 Claude Code 的 verbose 开关同键）：切换工具输出的
-/// 详细/简要。回调由 repl 装配（layering：util 层不 import turn 层）。
-/// 回调返回新的详细态文案，供此处打印一行转录提示。
+/// P3c Ctrl+O（与 Claude Code 的 verbose 开关同键）：循环工具输出显示档
+/// 全量 → 简要 → 关键链路（2026-12-09 两态升三态）。回调由 repl 装配
+/// （layering：util 层不 import turn 层）。回调返回新档位文案，供此处
+/// 打印一行转录提示。
 pub var on_verbose_toggle: ?*const fn () []const u8 = null;
 
 /// Ctrl+T（Toggle 助记）：输出风格 default ↔ concise 互切。与

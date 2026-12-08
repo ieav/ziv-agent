@@ -52,6 +52,19 @@ pub fn formatPercent(allocator: std.mem.Allocator, value: f64) ![]u8 {
     return allocator.print("{d:.1}%", .{value * 100.0});
 }
 
+/// Spinner frames for status rows (2026-12-09): the elapsed-seconds counter
+/// updates but the TEXT stays identical, which reads as frozen at a glance.
+/// A rotating braille frame makes aliveness unmistakable. Zero-alloc, pure
+/// function of the caller's tick counter (stream tick_n / wait slices /
+/// tool-phase refresh count) — cadence stays on the existing 100–500ms
+/// throttles because regionStatus redraws the whole editor block.
+const SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"; // 10 frames × 3 UTF-8 bytes
+
+pub fn spinnerFrame(n: usize) []const u8 {
+    const i = (n % 10) * 3;
+    return SPINNER_FRAMES[i .. i + 3];
+}
+
 test "formatBytes" {
     const alloc = std.testing.allocator;
     const b1 = try formatBytes(alloc, 500);
