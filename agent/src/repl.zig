@@ -79,6 +79,7 @@ const turn_clock = @import("util/turn_clock.zig");
 const task_store = @import("tools/task_store.zig");
 const session_notes_mod = @import("tools/notes_store.zig");
 const tool_recall_mod = @import("tools/tool_recall.zig");
+const env_context = @import("util/env_context.zig");
 const format_mod = @import("util/format.zig");
 const diff_util = @import("util/diff.zig");
 const cancel_mod = @import("util/cancel.zig");
@@ -152,17 +153,33 @@ fn shortDirLabel(out: []u8, cwd: []const u8) []const u8 {
 /// （返回 true）。2026-12-06 之前这里是裸 sleepMs——账户并发占满时网关
 /// 要等到"别的请求跑完"（几十秒），退避随之变长，期间既看不到状态、
 /// 也取消不了。等待期终端进 raw：编辑键由编辑器泵消费，不泄漏给 shell。
-fn waitInterruptible(ms: u32, r: ?*std.Io.Reader, w: *std.Io.Writer) bool {
+/// 2026-12-09：等待期状态行实时刷新（剩余秒数 + spinner 帧）——最长
+/// 60s 的退避此前是全屏幕静止，用户无从区分"在等"和"卡死"（TODO P45
+/// 登记「退避等待期间状态行不走」即此）。regionStatus 与流式 tick 同一
+/// 通道，回合 region 此时仍在（streamComplete 的错误返回不拆 region）。
+fn waitInterruptible(ms: u32, label: []const u8, r: ?*std.Io.Reader, w: *std.Io.Writer, fw: *std.Io.File.Writer) bool {
     if (r) |rr| {
         var guard = menu.RawGuard{};
         guard.enterNoSig();
         if (guard.active) {
             defer guard.restore();
             var waited: u32 = 0;
+            var frame: usize = 0;
             while (waited < ms) : (waited += 200) {
                 const slice: i32 = @intCast(@min(@as(u32, 200), ms - waited));
                 if (termio.pollInput(slice) == 1) {
                     if (lineinput.editorLiveKey(rr, w)) return true;
+                } else {
+                    var sb: [128]u8 = undefined;
+                    const st = std.mem.print(&sb, "{s} {s} · 剩余 {d}s/{d}s · Esc 取消", .{
+                        format_mod.spinnerFrame(frame),
+                        label,
+                        (ms - waited + 999) / 1000,
+                        (ms + 999) / 1000,
+                    }) catch label;
+                    frame += 1;
+                    lineinput.regionStatus(w, st);
+                    std.Io.File.Writer.flush(fw) catch {};
                 }
             }
             return false;
@@ -385,15 +402,36 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         termio.writeProtocol(false); // pop: terminal left as found
         termio.discardPendingInput(); // 丢队列残留：旧协议编码的按键（9;5u 类）不得泄漏给 shell
     };
-    // P3c: Ctrl+O toggles tool-output verbosity (prompt AND mid-turn).
+    // P3c: Ctrl+O cycles tool-output display level (prompt AND mid-turn).
+    // 2026-12-09 两态升三态（用户诉求"关=只看关键链路"）：full → brief →
+    // key 循环。切档即写盘（settings.tool_output_display），重启不回落；
+    // 复用 style_toggle_ctx 拿 switcher/io（与 Ctrl+T 同一"ctx 在主循环前
+    // 落地、回调只在按键时解引用"契约——此处 on_verbose_toggle 的装配点
+    // 早于 ctx 赋值，按键只会发生在 readLine 内，彼时必然已就绪）。
     lineinput.on_verbose_toggle = struct {
         fn cb() []const u8 {
-            const next = !turn_tools.verbose_output.load(.monotonic);
-            turn_tools.verbose_output.store(next, .monotonic);
-            return if (next)
-                "\x1b[2m[工具输出: 详细（Ctrl+O 切简要）]\x1b[0m"
-            else
-                "\x1b[2m[工具输出: 简要——长输出只出前 3 行（Ctrl+O 切详细）]\x1b[0m";
+            const next: turn_tools.DisplayLevel = switch (turn_tools.displayLevel()) {
+                .full => .brief,
+                .brief => .key,
+                .key => .full,
+            };
+            turn_tools.tool_display.store(@intFromEnum(next), .monotonic);
+            const label: []const u8 = switch (next) {
+                .full => "\x1b[2m[工具输出: 全量——完整过程（Ctrl+O 切简要）]\x1b[0m",
+                .brief => "\x1b[2m[工具输出: 简要——长输出只出前 3 行（Ctrl+O 切关键链路）]\x1b[0m",
+                .key => "\x1b[2m[工具输出: 关键链路——只留工具头与状态行（Ctrl+O 切全量）]\x1b[0m",
+            };
+            if (style_toggle_ctx) |c| {
+                c.switcher.settings.tool_output_display = turn_tools.displayLevelName(next);
+                config_mod.saveSettings(&c.switcher.settings, allocator, c.io) catch |e| {
+                    logger.warning("display-level save failed: {}", .{e});
+                    return label;
+                };
+                // Own save — keep the hot-reload baseline in step (same as
+                // autoSaveSettings), or the next prompt would "reload" it.
+                settings_fp_baseline = config_mod.settingsFingerprint(allocator, c.io);
+            }
+            return label;
         }
     }.cb; // Ctrl-Z manual suspend needs it
     // Ctrl+T toggles output style (default ↔ concise), prompt AND
@@ -698,6 +736,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // settings hot reload compare against it to know when to rebuild.
     var applied_prompt_setting: ?[]const u8 = switcher.settings.system_prompt;
     var applied_output_style: []const u8 = switcher.settings.output_style;
+    // 工具输出显示档（2026-12-09 三态）：settings → 进程级原子。启动时
+    // 应用一次；热重载同点同步（见下方 fingerprint 分支）。
+    turn_tools.tool_display.store(@intFromEnum(turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display)), .monotonic);
     var memory_block: ?[]u8 = null;
     defer if (memory_block) |mb| allocator.free(mb);
     // T1.3 topic-drift re-anchor state: baseline = the topic vector the
@@ -793,6 +834,27 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .content = sys_blocks,
         .timestamp = util_time.nowMillis(),
     });
+    // 环境块（2026-12-08 效率批 A，util/env_context.zig）：工作目录 / OS 与
+    // shell / 项目类型与测试命令 / 目录树快照 / git 状态，作为 system 消息的
+    // 末块。模型此前拿不到任何环境信息——每跑先探查一轮，还有一跑自己给
+    // Bash 填了 working_directory "/home" 后全盘 find（178 s）。
+    // 声明在 history 之后：defer 先于 history.deinit 释放文本（同 plan_block）。
+    var env_block: ?[]u8 = null;
+    defer if (env_block) |eb| allocator.free(eb);
+    var env_git: env_context.GitState = .none;
+    var env_git_slow = false;
+    {
+        const snap = env_context.build(allocator, io);
+        env_block = snap.text;
+        env_git = snap.git;
+        env_git_slow = snap.git_slow;
+        if (env_block) |eb| {
+            if (!turn_history.appendSystemBlock(&history, allocator, eb)) {
+                allocator.free(eb);
+                env_block = null;
+            }
+        }
+    }
 
     // Session token tracking
     var total_input_tokens: u64 = 0;
@@ -1081,6 +1143,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     };
                 }
                 reapplySystemPromptIfNeeded(&applied_prompt_setting, &applied_output_style, &sys_prompt_owned, &sys_prompt, &history, allocator, switcher.settings.system_prompt, switcher.settings.output_style);
+                // 显示档跟随热重载（与 permission_mode 同批即时应用）。
+                turn_tools.tool_display.store(@intFromEnum(turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display)), .monotonic);
                 logger.info("settings reloaded: mode={s}", .{@tagName(current_mode)});
                 try std.Io.Writer.print(w, "  [settings reloaded | mode: {s}]\n\n", .{auth.modeLabel(current_mode)});
                 try std.Io.File.Writer.flush(&file_writer);
@@ -1257,6 +1321,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .facts_block = &facts_block,
         .plan_block = &plan_block,
         .plan_raw_last = &plan_raw_last,
+        .env_block = &env_block,
         .total_input_tokens = &total_input_tokens,
         .total_output_tokens = &total_output_tokens,
         .total_cached_tokens = &total_cached_tokens,
@@ -1485,6 +1550,30 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     full = joined;
                 } else |_| {}
             }
+            // 逐回合 git 状态（2026-12-08 效率批 A，util/env_context.zig）：
+            // 环境块里的改动数是启动快照，这里每个提示符刷新一次，随请求
+            // 尾注下发（回合内冻结——F1 契约不变）。只在仓库里、且启动探测
+            // 不慢时做：提示符前不该为大仓的 untracked 扫描多等几百毫秒。
+            if (env_git == .repo and !env_git_slow) {
+                if (env_context.gitStatus(allocator, io)) |gs| {
+                    defer allocator.free(gs);
+                    const base: []const u8 = full orelse "";
+                    const lead: []const u8 = if (base.len == 0) "Reference context for this turn — not a new request.\n" else "\n";
+                    // status_text 要么是字面量，要么是 status_owned（只有后者要释放）。
+                    var status_owned: ?[]u8 = null;
+                    defer if (status_owned) |so| allocator.free(so);
+                    const status_text: []const u8 = if (std.mem.eql(u8, gs, "clean"))
+                        "Git status: clean (no changes vs HEAD)"
+                    else blk: {
+                        status_owned = allocator.print("Git status (working tree vs HEAD):\n{s}", .{std.mem.trimEnd(u8, gs, "\n")}) catch null;
+                        break :blk status_owned orelse gs;
+                    };
+                    if (allocator.print("{s}{s}{s}", .{ base, lead, status_text })) |joined| {
+                        if (full) |old| allocator.free(old);
+                        full = joined;
+                    } else |_| {}
+                }
+            }
             if (full) |ft| {
                 if (overlay_text) |ot| allocator.free(ot);
                 overlay_text = ft;
@@ -1599,6 +1688,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         deep_compacts += 1;
                         const before_pct = est_eff * 100 / ceiling;
                         std.Io.Writer.print(ow, "\x1b[2m  [上下文 {d}% — 自动提炼压缩（LLM 摘要 + 近5轮原文）…]\x1b[0m\n", .{before_pct}) catch {};
+                        // 压缩是主线程上的同步 LLM 调用（长历史可达数十秒）
+                        // ——状态行先声明在做什么，否则这块是"死屏"窗口
+                        // （2026-12-09；动画做不了，先把"在等"说清楚）。
+                        lineinput.regionStatus(w, "⏳ 提炼压缩中 · LLM 摘要（长历史可能数十秒）· Esc 稍后可中断生成");
+                        std.Io.File.Writer.flush(&file_writer) catch {};
                         try std.Io.File.Writer.flush(&file_writer);
                         turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, &facts_block, "", turn_history.HYBRID_KEEP) catch {};
                         est_ctx = turn_history.estimateHistoryTokens(history.items);
@@ -1613,6 +1707,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         deep_compacts += 1;
                         const before_pct = est_eff * 100 / ceiling;
                         std.Io.Writer.print(ow, "\x1b[2m  [上下文 {d}% — 紧急提炼（摘要 + 近2轮原文）…]\x1b[0m\n", .{before_pct}) catch {};
+                        lineinput.regionStatus(w, "⏳ 紧急提炼中 · LLM 摘要（长历史可能数十秒）");
+                        std.Io.File.Writer.flush(&file_writer) catch {};
                         try std.Io.File.Writer.flush(&file_writer);
                         turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, &facts_block, "", 2) catch {};
                         est_ctx = turn_history.estimateHistoryTokens(history.items);
@@ -1641,6 +1737,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                             deep_compacts += 1;
                             const before_pct = est_eff * 100 / ceiling;
                             std.Io.Writer.print(ow, "\x1b[2m  [压后仍 {d}%（目标 ≤45%）— 收窄再提炼（摘要 + 近2轮原文）…]\x1b[0m\n", .{before_pct}) catch {};
+                            lineinput.regionStatus(w, "⏳ 收窄再提炼中 · LLM 摘要（长历史可能数十秒）");
+                            std.Io.File.Writer.flush(&file_writer) catch {};
                             try std.Io.File.Writer.flush(&file_writer);
                             turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, &facts_block, "", 2) catch {};
                             est_ctx = turn_history.estimateHistoryTokens(history.items);
@@ -1801,11 +1899,24 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         // 2026-11-07: back off between TTFT retries (1s/2s)
                         // — an instant retry hammers a gateway that is
                         // already struggling, and each re-send re-bills the
-                        // full input.
+                        // full input. 2026-12-09: 裸 sleepMs 换可中断等待
+                        // ——Esc 也能撤回（与自动重试梯子同路径）。
                         const backoff_s: u32 = @intCast(ttft_retries);
                         std.Io.Writer.print(ow, "\x1b[2m  [网关 {d}s 无响应 — 退避 {d}s 后自动重试 {d}/2…]\x1b[0m\n", .{ @divTrunc(llm_watchdog.currentTtftMs(), 1000), backoff_s, ttft_retries }) catch {};
                         try std.Io.File.Writer.flush(&file_writer);
-                        util_time.sleepMs(backoff_s * 1000);
+                        var tb_: [64]u8 = undefined;
+                        const ttft_label = std.mem.print(&tb_, "网关无响应，退避后重试 {d}/2", .{ttft_retries}) catch "网关无响应，退避重试";
+                        if (waitInterruptible(backoff_s * 1000, ttft_label, r, w, &file_writer)) {
+                            lineinput.regionEnd(w);
+                            if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
+                            lineinput.rewind_pending = false;
+                            try std.Io.Writer.print(ow, "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n\n", .{});
+                            lineinput.recall_text = last_sent;
+                            lineinput.prefill_text = last_sent;
+                            lineinput.prefill_pending = true;
+                            try std.Io.File.Writer.flush(&file_writer);
+                            break;
+                        }
                         continue;
                     }
                     lineinput.regionEnd(w);
@@ -1848,7 +1959,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     const max_retries: usize = if (account_limited) error_recovery.ACCOUNT_LIMIT_WAITS_MS.len else error_recovery.MAX_AUTO_RETRIES;
                     std.Io.Writer.print(ow, "\x1b[2m  [{s} — 退避 {d}s 后自动重试 {d}/{d}…]\x1b[0m\n", .{ plan.reason, plan.ms / 1000, auto_fix_retries, max_retries }) catch {};
                     try std.Io.File.Writer.flush(&file_writer);
-                    if (waitInterruptible(plan.ms, r, w)) {
+                    var wb: [96]u8 = undefined;
+                    const wait_label = std.mem.print(&wb, "{s} · 重试 {d}/{d}", .{ plan.reason, auto_fix_retries, max_retries }) catch plan.reason;
+                    if (waitInterruptible(plan.ms, wait_label, r, w, &file_writer)) {
                         // Esc during the wait: same restore+rewind path as a
                         // generation-phase cancel.
                         lineinput.regionEnd(w);
@@ -2367,6 +2480,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         // throttle (500 ms) and cron drain keep their own
                         // clocks; 40 wakeups/s while a tool runs is nothing.
                         var last_status: i64 = 0;
+                        var status_frame: usize = 0;
                         while (!tool_job.done.load(.acquire)) {
                             const n = termio.pollInput(25);
                             if (n == 1) {
@@ -2392,15 +2506,25 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                                 const now = util_time.nowMillis();
                                 if (now - last_status >= 500) {
                                     last_status = now;
+                                    status_frame += 1;
+                                    // 2026-12-09：状态行首字符是 spinner 帧
+                                    // ——长 Bash/watch 里文字与计时不变，
+                                    // 转动的帧是"活着"的直接证据。
+                                    const spin = format_mod.spinnerFrame(status_frame);
                                     // 子代理 dispatch 进行中 → 状态行换实时
                                     // 进度（agent 2/5：#1 ✓ · #2 t4 · …），
                                     // 其余工具维持泛化状态行。
                                     var asb: [128]u8 = undefined;
                                     if (agent_dispatch.liveSummary(&asb)) |live| {
-                                        lineinput.regionStatus(w, live);
+                                        var lsb: [144]u8 = undefined;
+                                        const with_spin = std.mem.print(&lsb, "{s} {s}", .{ spin, live }) catch live;
+                                        lineinput.regionStatus(w, with_spin);
                                     } else {
-                                        var sb: [96]u8 = undefined;
-                                        lineinput.regionStatus(w, ToolJob.statusText(turn_t0, turn_llm_calls, prepared.items.len, prepared.items[0].call.tool_name, &sb));
+                                        var sb: [104]u8 = undefined;
+                                        var fb: [112]u8 = undefined;
+                                        const plain = ToolJob.statusText(turn_t0, turn_llm_calls, prepared.items.len, prepared.items[0].call.tool_name, &sb);
+                                        const with_spin = std.mem.print(&fb, "{s} {s}", .{ spin, plain }) catch plain;
+                                        lineinput.regionStatus(w, with_spin);
                                     }
                                     std.Io.File.Writer.flush(&file_writer) catch {};
                                 }
@@ -3203,7 +3327,7 @@ pub fn printHelp(w: *std.Io.Writer) !void {
         \\    Ctrl-A/E 行首/行尾 · Ctrl-B/F 左右移 · Ctrl-U/K 删至行首/行尾
         \\    Ctrl-W 删前一个词 · Ctrl-D 向前删 · Home/End/←→/↑↓ 历史
         \\  Esc / Ctrl-C 中断生成或撤回刚发的消息 · Ctrl-C 快速连按两次退出
-        \\  Ctrl+O 工具输出 详细/简要 切换（提示符与回合中都可切）
+        \\  Ctrl+O 工具输出显示档循环：全量 → 简要(前3行) → 关键链路(仅工具头)（提示符与回合中都可切，写入配置）
         \\  Ctrl+T 输出风格 default/concise 互切（同 /style）
         \\
         \\Example:

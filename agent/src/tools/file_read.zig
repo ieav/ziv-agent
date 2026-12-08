@@ -13,10 +13,14 @@ const code_index = @import("../knowledge/code_index.zig");
 /// 帽。此前全量读会把 ≤1 MiB 的文件整份格式化，再被历史层静默砍到
 /// 4096 字节——模型不知道文件还有后半段，基于残缺视图编辑。现在帽子
 /// 落在本工具内并附带续读标记；字节帽留出余量，使「内容 + 标记」稳
-/// 稳落在 registry.HISTORY_OUTPUT_CAP（16 KiB）之下，历史层的标记对
-/// FileRead 永不重复触发。
-pub const DEFAULT_LINE_CAP: usize = 400;
-pub const SLICE_BYTE_CAP: usize = 15 * 1024;
+/// 稳落在 registry.HISTORY_OUTPUT_CAP 之下，历史层的标记对 FileRead
+/// 永不重复触发。
+///
+/// 2026-12-08 效率批 C：400 行 / 15 KiB → 1000 行 / 46 KiB。基准沙盒里
+/// 446 行与 565 行的两个文件每跑都要翻第二页（各多一轮，≈2 秒首 token
+/// + 一次生成）；单轮最大输入实测 33K token、窗口 131K，余量充足。
+pub const DEFAULT_LINE_CAP: usize = 1000;
+pub const SLICE_BYTE_CAP: usize = 46 * 1024; // 46 KiB + 续读标记 < HISTORY_OUTPUT_CAP（48 KiB）
 
 /// RCA 链 A 修复（2026-11-15）：二进制嗅探——首 8 KiB 内出现 NUL 即判
 /// 二进制（ripgrep 同规则）。原先 .png/.db/.class 原样按行编号进上下
@@ -320,7 +324,7 @@ test "FileRead whole-file read caps at DEFAULT_LINE_CAP with a continuation mark
 
     const tmp = "/tmp/ziv_fileread_cap_test.txt";
     var body_aw: std.Io.Writer.Allocating = .init(alloc);
-    for (1..1001) |i| try body_aw.writer.print("line{d}\n", .{i});
+    for (1..1501) |i| try body_aw.writer.print("line{d}\n", .{i});
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = body_aw.written() });
     defer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
 
@@ -331,22 +335,23 @@ test "FileRead whole-file read caps at DEFAULT_LINE_CAP with a continuation mark
     try obj.put(alloc, "path", .{ .string = tmp });
     const r = try execute(alloc, .{ .object = obj }, io);
     // Exactly the cap's lines shown, plus a marker naming the true total
-    // and the next offset — never a silent cut.
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "  400\tline400") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "  401\t") == null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "showing lines 1-400 of 1000") != null);
-    try std.testing.expect(std.mem.indexOf(u8, r.output, "pass offset=401 to continue") != null);
+    // and the next offset — never a silent cut. (2026-12-08: cap 400 → 1000
+    // lines; a 1500-line file still pages, a 565-line one no longer does.)
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "  1000\tline1000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "  1001\t") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "showing lines 1-1000 of 1500") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.output, "pass offset=1001 to continue") != null);
     // The whole capped output (content + marker) must fit the history cap
     // so the history layer's own marker never double-fires for FileRead.
     try std.testing.expect(r.output.len < registry.HISTORY_OUTPUT_CAP);
     // Slicing continues where the cap stopped.
     var sobj: std.json.ObjectMap = .empty;
     try sobj.put(alloc, "path", .{ .string = tmp });
-    try sobj.put(alloc, "offset", .{ .integer = 401 });
+    try sobj.put(alloc, "offset", .{ .integer = 1001 });
     try sobj.put(alloc, "limit", .{ .integer = 2 });
     const rs = try execute(alloc, .{ .object = sobj }, io);
-    try std.testing.expect(std.mem.indexOf(u8, rs.output, "  401\tline401") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rs.output, "  402\tline402") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rs.output, "  1001\tline1001") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rs.output, "  1002\tline1002") != null);
 }
 
 test "FileRead byte cap trumps an oversized explicit limit, honestly" {
@@ -360,9 +365,10 @@ test "FileRead byte cap trumps an oversized explicit limit, honestly" {
 
     const tmp = "/tmp/ziv_fileread_bytecap_test.txt";
     var body_aw: std.Io.Writer.Allocating = .init(alloc);
-    // 600 lines × ~40 chars ≈ 24 KiB formatted — over SLICE_BYTE_CAP but
-    // under the 400-line cap, so the byte cap is the binding one.
-    for (1..601) |i| try body_aw.writer.print("padding-content-line-number-{d:04}-xxxxxxxx\n", .{i});
+    // 1500 lines × ~48 chars ≈ 70 KiB formatted — over SLICE_BYTE_CAP and
+    // over DEFAULT_LINE_CAP, so the byte cap is the binding one (46 KiB <
+    // 1000 lines × 50 B).
+    for (1..1501) |i| try body_aw.writer.print("padding-content-line-number-{d:04}-xxxxxxxx\n", .{i});
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = body_aw.written() });
     defer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
 

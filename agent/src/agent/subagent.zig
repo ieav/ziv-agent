@@ -16,6 +16,7 @@ const registry = @import("../tools/registry.zig");
 const runtime_registry = @import("../tools/runtime_registry.zig");
 const auth = @import("../tools/auth_mode.zig");
 const hooks_mod = @import("../hooks/hooks.zig");
+const env_context = @import("../util/env_context.zig");
 
 /// F4a（2026-11-15）：10→16。委派的编码任务（读 N 文件 + grep + 写 + 验
 /// 证）在 10 轮内经常做不完——触顶即半途而废（#4 修复保住了报告，任务
@@ -172,8 +173,13 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
     defer history.deinit(alloc); // blocks live in the arena, freed above
     // system (+ fork 继承) + task
     {
-        const sb = try ba.alloc(llm.ContentBlock, 1);
+        // 环境块（2026-12-08 效率批 A，util/env_context.zig）：子代理同样
+        // 从「我在哪、项目长什么样、怎么跑测试」开始——此前它和主会话一样
+        // 拿不到环境信息，第一轮先探查。arena 分配，随回合堆一起释放。
+        const env_text: ?[]u8 = env_context.build(ba, cfg.io).text;
+        const sb = try ba.alloc(llm.ContentBlock, if (env_text != null) 2 else 1);
         sb[0] = .{ .text = cfg.system_prompt orelse headless_system_prompt };
+        if (env_text) |et| sb[1] = .{ .text = et };
         try history.append(alloc, .{ .role = .system, .content = sb, .timestamp = 0 });
         if (cfg.inherited) |inh| {
             // 借用块：只追加、永不单独释放（arena 只管新块）——安全。

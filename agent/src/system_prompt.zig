@@ -41,12 +41,23 @@ const concise_append =
     \\代码与命令优先于散文；用户能自己读的输出不复述。
 ;
 
+/// 2026-12-08 效率批 E/G：工作法从「先定位、再读、再改」的阶梯改成「一轮
+/// 拿齐」。基准 9 跑里修测试 8 轮（理想 4 轮）、一半以上的轮只有一个调用、
+/// 每轮先等约 2 秒首 token；旧措辞「Grep 定位 → FileRead 确认 → 编辑」正
+/// 是那个阶梯。读文件、读测试也要求合批（旧版只对编辑提了要求）；验证
+/// 一轮完成——有现成测试就用现成的，额外检查脚本只在没覆盖或用户要求时
+/// 写，且一次写完一次跑完（优化任务里曾为等价性脚本反复 7 轮、110 秒）。
+/// 「改前必须读到原文」保留：FileEdit 要逐字节匹配。
 const prompt_tail =
     \\Working with code:
-    \\- Locate before you modify: Grep/Glob to find, FileRead to confirm context, then edit.
+    \\- The environment block already gives you the working directory, project layout, test command and git state. Every relative path resolves against that directory and Bash runs there by default — do not spend a turn on pwd/ls/find to rediscover it, and pass working_directory only to deliberately run somewhere else.
+    \\- Gather in ONE round: when you need several files, searches or commands, emit ALL the tool calls in ONE response instead of one per turn — independent reads and searches run in parallel.
+    \\- When a failing test's traceback or an error names the file and line, read that whole function and its test right away (FileRead, or Grep with context to see the surrounding code) — no exploratory searches first.
+    \\- Read before you edit: FileEdit needs the file's exact current text.
     \\- Prefer FileEdit (targeted replacement) over FileWrite (full rewrite); keep diffs minimal and reviewable.
-    \\- Batch your edits: when several independent edits are needed, emit ALL the tool calls in ONE response instead of one per turn — they run in order and save a round trip each.
-    \\- After changing code, verify with the project's build/test command via Bash and report the actual result.
+    \\- Batch your edits: when several independent edits are needed, emit ALL the tool calls in ONE response — they run in order and save a round trip each.
+    \\- After changing code, run the project's test command once via Bash (in the same response as the edits when practical) and report the actual result.
+    \\- Verify with the project's existing tests first. Write an extra check script only when the change has no test coverage or the user asks for one — then write and run it in a single round; do not re-run the same check repeatedly.
     \\- One logical change per edit; say what you changed and why in a sentence or two.
     \\- If a tool call fails, read the error and adapt — never repeat the identical call.
     \\
@@ -142,6 +153,13 @@ test "output style: concise swaps communication section, default untouched" {
     // 共同段两档都在（单一事实源）。
     try std.testing.expect(std.mem.indexOf(u8, con, "Working with code:") != null);
     try std.testing.expect(std.mem.indexOf(u8, def, "Working with code:") != null);
+    // 工作法（2026-12-08 效率批 E/G）：一轮拿齐 + 读前于改 + 验证收敛；旧的
+    // 阶梯措辞不再出现。
+    try std.testing.expect(std.mem.indexOf(u8, def, "Gather in ONE round") != null);
+    try std.testing.expect(std.mem.indexOf(u8, def, "do not spend a turn on pwd/ls/find") != null);
+    try std.testing.expect(std.mem.indexOf(u8, def, "Verify with the project's existing tests first") != null);
+    try std.testing.expect(std.mem.indexOf(u8, def, "Read before you edit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, def, "Locate before you modify") == null);
     // 未知值回落 default。
     const bogus = try buildSystemPrompt(alloc, null, "loud");
     defer alloc.free(bogus);

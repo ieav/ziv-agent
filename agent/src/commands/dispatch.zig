@@ -48,6 +48,7 @@ const knowledge_graph = @import("../knowledge/graph.zig");
 const reflection_mod = @import("../memory/reflection.zig");
 const denial_tracker_mod = @import("../tools/denial_tracker.zig");
 const repl_mod = @import("../repl.zig");
+const env_context = @import("../util/env_context.zig");
 const ModelSwitcher = repl_mod.ModelSwitcher;
 const rules_mod = @import("../rules/ziv_md.zig");
 const allocator = std.heap.smp_allocator; // same stateless global as repl.zig
@@ -107,6 +108,9 @@ pub const ReplCtx = struct {
     facts_block: *?[]u8,
     plan_block: *?[]u8,
     plan_raw_last: *?[]u8,
+    /// 环境块槽位（util/env_context.zig）：/clear 重建 system 消息时带上——
+    /// 它是项目状态，换对话不换项目（重建前先刷新一次）。
+    env_block: *?[]u8,
     total_input_tokens: *u64,
     total_output_tokens: *u64,
     total_cached_tokens: *u64,
@@ -777,6 +781,14 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // the expansion valve must cover manual /run too.
             turn_tools.LastTools.push(tool_name, result.output);
 
+            // /run 是显式"给我看输出"的命令——key 档（关键链路，藏工具体）
+            // 不该连它一起藏。临时抬到至少 brief（/run 只在提示符态执行，
+            // 无并发工具批次，改-恢复这个原子没有竞态窗口）。full/brief
+            // 保持所选档不变（2026-12-09 三态）。
+            const run_level = turn_tools.displayLevel();
+            if (run_level == .key) turn_tools.tool_display.store(@intFromEnum(turn_tools.DisplayLevel.brief), .monotonic);
+            defer if (run_level == .key) turn_tools.tool_display.store(@intFromEnum(turn_tools.DisplayLevel.key), .monotonic);
+
             if (result.is_error) {
                 try std.Io.Writer.print(ctx.w, "  \x1b[31mERROR:\x1b[0m\n", .{});
                 turn_tools.printToolBody(ctx.w, result.output, turn_tools.langForToolInput(tool_name, parsed));
@@ -936,6 +948,8 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             //   · 关键事实块丢掉并清空槽位——那是被清掉的对话的事实。旧实现
             //     已把它从 system 消息里丢掉，槽位却还留着，下次截断式压缩又
             //     合并回来。
+            //   · 环境块刷新后保留（2026-12-08 效率批 A）——工作目录、目录树、
+            //     git 分支是项目状态；刷新一次是因为两段对话之间项目可能变了。
             // defer 负责释放 sys_prompt_owned 持有的旧值，这里的换装保持单一所有权。
             // 先分配、再释放（第五轮复审 Y-2）：新 prompt 与新块数组都到手之后
             // 才释放旧 prompt——此前先释放再 try alloc，内存不足时 history[0] 的
@@ -944,7 +958,8 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             const fresh_count: usize = 1 +
                 @as(usize, @intFromBool(ctx.skill_manifest != null)) +
                 @as(usize, @intFromBool(ctx.rules_text != null)) +
-                @as(usize, @intFromBool(ctx.plan_block.* != null));
+                @as(usize, @intFromBool(ctx.plan_block.* != null)) +
+                @as(usize, @intFromBool(ctx.env_block.* != null));
             const fresh_blocks = allocator.alloc(llm.ContentBlock, fresh_count) catch |e| {
                 if (fresh_prompt) |fp| allocator.free(fp);
                 return e;
@@ -962,12 +977,41 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 fresh_blocks[fi] = .{ .text = rt };
                 fi += 1;
             }
-            if (ctx.plan_block.*) |pb| fresh_blocks[fi] = .{ .text = pb };
+            if (ctx.plan_block.*) |pb| {
+                fresh_blocks[fi] = .{ .text = pb };
+                fi += 1;
+            }
+            // 环境块在重建后的块表里的下标（槽位为空 = 这次没带）。
+            const env_idx: ?usize = if (ctx.env_block.* != null) fi else null;
+            if (ctx.env_block.*) |eb| fresh_blocks[fi] = .{ .text = eb };
             if (ctx.history.items.len > 0) {
                 allocator.free(ctx.history.items[0].content);
                 ctx.history.items[0].content = fresh_blocks;
             } else {
                 allocator.free(fresh_blocks);
+            }
+            // 环境块刷新（2026-12-08 效率批 A）——放在块表分配并换装**之后**
+            // （审查更正：此前先释放旧文本、再分配新块表，分配失败时 system
+            // 消息还指着已释放的文本，违反本函数「先分配、再释放」的规矩）。
+            // 建不出来（内存不足）就留着旧块，不让 system 消息少一块。
+            {
+                const snap = env_context.build(allocator, ctx.io);
+                if (snap.text) |fresh_env| {
+                    const old_env = ctx.env_block.*;
+                    var adopted = true;
+                    if (env_idx) |bi| {
+                        if (ctx.history.items.len > 0) fresh_blocks[bi] = .{ .text = fresh_env };
+                    } else if (ctx.history.items.len > 0) {
+                        // 启动时没建出来、现在有了：补挂到 system 消息末尾。
+                        adopted = turn_history.appendSystemBlock(ctx.history, allocator, fresh_env);
+                    }
+                    if (adopted) {
+                        ctx.env_block.* = fresh_env;
+                        if (old_env) |oe| allocator.free(oe);
+                    } else {
+                        allocator.free(fresh_env);
+                    }
+                }
             }
             // 记忆块、事实块、注入状态、会话笔记、epoch、recall 起点已在
             // closeConversation 里处理；上面的重建丢掉了旧块数组。没摘掉的
@@ -1003,22 +1047,22 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // 的建议直接给出一键动作文案，人按不按都在他——自动改配置
             // 不做（越权风险），「动得了」落在可执行指引而非暗改。
             const mon = ctx.monitor;
-                mon.syncLiveStats();
-                var failures: std.ArrayList(runtime_monitor.FailedCheck) = .empty;
-                defer failures.deinit(allocator);
-                mon.runChecks(&failures) catch {};
-                if (failures.items.len > 0) {
-                    try std.Io.Writer.writeAll(ctx.w, "  检测规则:\n");
-                    for (failures.items) |f| {
-                        try std.Io.Writer.print(ctx.w, "    ⚠ [{s}] {s}\n", .{ f.rule_id, f.message });
-                        for (f.suggested_fixes) |fix| {
-                            const mark: []const u8 = if (fix.auto_fixable) "可自动" else "需确认";
-                            try std.Io.Writer.print(ctx.w, "      → ({s}) {s}\n", .{ mark, fix.description });
-                        }
+            mon.syncLiveStats();
+            var failures: std.ArrayList(runtime_monitor.FailedCheck) = .empty;
+            defer failures.deinit(allocator);
+            mon.runChecks(&failures) catch {};
+            if (failures.items.len > 0) {
+                try std.Io.Writer.writeAll(ctx.w, "  检测规则:\n");
+                for (failures.items) |f| {
+                    try std.Io.Writer.print(ctx.w, "    ⚠ [{s}] {s}\n", .{ f.rule_id, f.message });
+                    for (f.suggested_fixes) |fix| {
+                        const mark: []const u8 = if (fix.auto_fixable) "可自动" else "需确认";
+                        try std.Io.Writer.print(ctx.w, "      → ({s}) {s}\n", .{ mark, fix.description });
                     }
-                } else {
-                    try std.Io.Writer.writeAll(ctx.w, "  检测规则: 全部通过\n");
                 }
+            } else {
+                try std.Io.Writer.writeAll(ctx.w, "  检测规则: 全部通过\n");
+            }
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/trace")) {
@@ -1183,7 +1227,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 const template = std.mem.print(&tp, "# 计划：{s}\n\n- [ ] （补充步骤；勾选为 [x] 后，system 注入的摘要自动更新）\n", .{plan_arg}) catch "";
                 if (template.len > 0) {
                     var zr3: [std.fs.max_path_bytes]u8 = undefined;
-                std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = zivroot.sub(&zr3, "plan.md"), .data = template }) catch {
+                    std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = zivroot.sub(&zr3, "plan.md"), .data = template }) catch {
                         try std.Io.Writer.writeAll(ctx.w, "  写入 .ziv/plan.md 失败\n\n");
                         try std.Io.File.Writer.flush(ctx.file_writer);
                         return .handled;
@@ -1595,7 +1639,6 @@ fn truncFor(s: []const u8, max: usize) []const u8 {
     if (s.len <= max) return s;
     return s[0 .. max - 1];
 }
-
 
 // ── /model 参数校验（2026-11-20 双事故）─────────────────────────────
 

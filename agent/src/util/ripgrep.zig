@@ -89,9 +89,14 @@ pub fn search(
     io: std.Io,
 ) !GrepResult {
     return switch (resolveBackend(allocator, io)) {
+        // -H / --with-filename：搜索目标是单个文件时 rg 与 grep 默认都不打印
+        // 文件名（"3:text"），解析器要的是 "path:line:text"——此前整行被丢，
+        // 模型拿到 "No matches found."（2026-12-08 效率批 D 的测试撞出来的
+        // 原有 bug：对单个文件的 Grep 从来搜不到东西）。
         .rg => searchWith(rg_path_buf[0..rg_path_len], &.{
             "--no-heading",
             "--line-number",
+            "--with-filename",
             "--color=never",
             // Per-file match cap: bounds pathological single files so the
             // child's own output stays sane alongside the capture limit.
@@ -101,7 +106,7 @@ pub fn search(
             path,
         }, allocator, io),
         .grep => searchWith(grep_path_buf[0..grep_path_len], &.{
-            "-rn",
+            "-rnH",
             "--color=never",
             "-E",
             "-m",

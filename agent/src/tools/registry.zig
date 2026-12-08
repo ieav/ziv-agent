@@ -279,7 +279,10 @@ pub fn getBool(input: std.json.Value, key: []const u8) ?bool {
 /// seen (2026-11-15 长链路/多文件排查, fix #1/#5). Under the cap the
 /// input slice is returned as-is (no copy, ownership unchanged); over it
 /// a fresh allocation comes back (caller frees the original).
-pub const HISTORY_OUTPUT_CAP: usize = 16 * 1024;
+/// 2026-12-08 效率批 C：16 KiB → 48 KiB。基准里测试输出、git log、构建日志
+/// 一超 16K 就被砍，模型要么收窄重跑要么 ToolRecall 翻页——各多一轮。
+/// 单轮最大输入实测 33K token、窗口 131K；压缩时 >1 KiB 的结果照旧瘦身。
+pub const HISTORY_OUTPUT_CAP: usize = 48 * 1024;
 
 /// `recall_tool_name`：主会话里传 "ToolRecall"（截断标记会多给一条取回
 /// 全文的出路——修复批 C7），子代理传 null（它看不到 ToolRecall，提示
@@ -426,7 +429,7 @@ pub const bash_tool: ToolDefinition = .{
 
 pub const file_read_tool: ToolDefinition = .{
     .name = "FileRead",
-    .description = "Read a file with 1-based line numbers. Whole-file reads cap at 400 lines / 15 KiB — the tail marker names the file's true line count and the next offset; page large files with offset (starting line) + limit (line count).",
+    .description = "Read a file with 1-based line numbers. Whole-file reads cap at 1000 lines / 46 KiB — the tail marker names the file's true line count and the next offset; page large files with offset (starting line) + limit (line count).",
     .input_schema =
     \\{"type":"object","properties":{"path":{"type":"string","description":"File path"},"offset":{"type":"integer","description":"Starting line number, 1-based inclusive (default 1 = whole file from the top)"},"limit":{"type":"integer","description":"Maximum number of lines to return (use with offset for large files)"}},"required":["path"]}
     ,
@@ -486,9 +489,9 @@ pub const dir_tree_tool: ToolDefinition = .{
 
 pub const grep_tool: ToolDefinition = .{
     .name = "Grep",
-    .description = "Search file contents for a pattern",
+    .description = "Search file contents for a regular expression. Hits are `path:line: text`; pass context (lines before and after each hit) to read the surrounding code directly instead of a follow-up FileRead.",
     .input_schema =
-    \\{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for"},"path":{"type":"string","description":"Directory or file to search in"},"maxResults":{"type":"integer","description":"Maximum number of results"}},"required":["pattern"]}
+    \\{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression to search for"},"path":{"type":"string","description":"Directory or file to search in"},"maxResults":{"type":"integer","description":"Maximum number of results (default 100)"},"context":{"type":"integer","description":"Lines to show before and after each hit (default 0; 3-5 shows the surrounding code without a follow-up FileRead; a shared byte budget applies — extra hits fall back to one line each)"}},"required":["pattern"]}
     ,
     .execute_fn = @import("grep.zig").execute,
     .is_read_only = true,

@@ -346,11 +346,15 @@ pub fn escalationNote(setting: Setting, view: RequestView, discarded_tokens: u32
 //
 // 预算（2026-12-06 基准数据）：auto/low 的续轮里思考 ≥ 3,000 的轮次——调研式
 // 空转从 5,726 起到 16,132；产出型的重思考（写文件的那一轮）最高 6,693
-// （T3 新写折扣码模块）。预算取 10,000：高于实测到的所有写入轮，只砍一万
-// 以上的空转。样本很小，阈值随重复验证的数据再校准。
+// （T3 新写折扣码模块）。预算原取 10,000；每档 3 次的重复验证（2026-12-06）
+// 里 3 次截断各先白烧 65–80 秒才到阈值，而 auto 的 9 跑里跑完的重思考轮最高
+// 5,884（写入轮最高 4,918）——2026-12-08 效率批 F 降到 8,000：仍高于
+// 实测到的所有写入轮，每次
+// 截断少烧 15–20 秒。余量偏薄（约 2,000 token），误截的代价是带提醒重发
+// 一次（已验证被截的 3 跑全部通过）；随基准数据再校准。
 
 /// 普通续轮本轮思考的预算（估算 token）。
-pub const ROUND_BUDGET_TOKENS: u32 = 10_000;
+pub const ROUND_BUDGET_TOKENS: u32 = 8_000;
 
 pub const CutNote = struct { kind: NoteKind, budget_tokens: u32 };
 
@@ -731,7 +735,7 @@ test "effort: streaming cut budget — plain continuation rounds only, wording f
 
     // 规划轮：不截断（规划本来就该想）。
     try std.testing.expect(roundBudget(.auto, .{ .msgs = tHistory(a, "x", &.{}) }) == null);
-    // 普通续轮：预算 10,000，提醒叫它去落地。
+    // 普通续轮：预算 8,000，提醒叫它去落地。
     {
         const b = roundBudget(.auto, .{ .msgs = tHistory(a, "x", &.{.{ .id = "c1" }}) }).?;
         try std.testing.expectEqual(NoteKind.land, b.kind);
@@ -752,7 +756,7 @@ test "effort: streaming cut budget — plain continuation rounds only, wording f
 
     var buf: [NUDGE_MAX_BYTES]u8 = undefined;
     const land = writeCutNote(&buf, .{ .kind = .land, .budget_tokens = ROUND_BUDGET_TOKENS });
-    try std.testing.expect(std.mem.startsWith(u8, land, "[ziv] 本轮思考已超过 10000 tokens，已中止"));
+    try std.testing.expect(std.mem.startsWith(u8, land, "[ziv] 本轮思考已超过 8000 tokens，已中止"));
     try std.testing.expect(std.mem.endsWith(u8, land, NUDGE_TAIL));
     const plan = writeCutNote(&buf, .{ .kind = .plan, .budget_tokens = ROUND_BUDGET_TOKENS });
     try std.testing.expect(std.mem.endsWith(u8, plan, NUDGE_TAIL_PLAN));

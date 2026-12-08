@@ -94,7 +94,7 @@ fn ensureCleanupRegistered() void {
     cleanup.register("bash-tool-groups", ActiveGroups.killAll) catch {};
 }
 /// Output capture ceiling per stream. finishToolCall truncates tool results
-/// to 16 KiB for history anyway — 256 KiB headroom is plenty for display
+/// to 48 KiB for history anyway — 256 KiB headroom is plenty for display
 /// while a runaway producer (`yes`, `cat /dev/zero`) cannot OOM us.
 const OUTPUT_LIMIT: usize = 256 * 1024;
 
@@ -142,6 +142,12 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     // Own process group (posix): the watchdog can kill(-pgid) the whole
     // tree. Windows: winproc tracks the child in a Job Object (below).
     if (builtin.os.tag != .windows) spawn_opts.pgid = 0;
+    // 目录护栏（2026-12-08 效率批 B）：非 null = 命令将在一个**不是项目目录**
+    // 的现存目录里执行，结果首行标注实际执行目录。基准实测（val-auto-2 t1）：
+    // 模型自己填了 working_directory "/home"——macOS 上该目录存在但是空的，
+    // 测试输出 `Ran 0 tests … OK`（假通过），模型随后两次全盘 find（178 s vs
+    // 24 s）。目录不存在有报错，存在但不对却是静默的；标注让模型一眼看出。
+    var foreign_cwd: ?[]const u8 = null; // 借用 input 里的 dir_path
     if (getStringField(input, "working_directory")) |cwd| {
         // "cwd" / "." / "./" 都表示当前目录。2026-12-06 基准实测：模型按
         // schema 里 "default: current" 的措辞写了字面量 "cwd"，ziv 照字面
@@ -154,11 +160,22 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
         {
             // 先开一次：目录不存在时给出能自纠的报错，而不是 spawn 的裸错误码。
             var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch {
+                // 报错里带上项目目录（2026-12-08）：模型此前只知道「不存在」，
+                // 不知道自己其实在哪儿，下一轮往往再猜一个。
+                var proj_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const msg = try alloc.print(
-                    "working_directory '{s}' does not exist (relative to the project directory). Omit working_directory to run in the current directory, or pass a real path",
-                    .{dir_path},
+                    "working_directory '{s}' does not exist (the project directory is {s}; relative paths resolve against it). Omit working_directory to run in the project directory, or pass a real path",
+                    .{ dir_path, projectDir(io, &proj_buf) },
                 );
                 return registry.ToolResult{ .output = msg, .is_error = true };
+            };
+            // 同一个目录的别名（绝对路径、符号链接）不算外来：比 inode。
+            foreign_cwd = blk: {
+                // statFile(".") 而不是 Dir.stat()：cwd 句柄是 AT_FDCWD，fstat 它是
+                // EBADF（debug 下 std 直接 panic）。
+                const opened = dir.statFile(io, ".", .{}) catch break :blk dir_path;
+                const project = std.Io.Dir.cwd().statFile(io, ".", .{}) catch break :blk dir_path;
+                break :blk if (std.meta.eql(opened.inode, project.inode)) null else dir_path;
             };
             dir.close(io);
             spawn_opts.cwd = .{ .path = dir_path };
@@ -194,8 +211,13 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
             };
             return registry.ToolResult{ .output = try alloc.dupe(u8, msg), .is_error = true };
         };
+        var where_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+        const where: []const u8 = if (foreign_cwd) |fc|
+            std.mem.print(&where_buf, "（在 {s} 执行——不是项目目录）", .{fc}) catch ""
+        else
+            "";
         return registry.ToolResult{
-            .output = try alloc.print("[后台任务 #{d} 已启动] {s}\n输出: .ziv/tasks/{d}.log · /bg 查看/停止", .{ id, command, id }),
+            .output = try alloc.print("[后台任务 #{d} 已启动] {s}{s}\n输出: .ziv/tasks/{d}.log · /bg 查看/停止", .{ id, command, where, id }),
         };
     }
 
@@ -268,6 +290,10 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     // 留，异常说明以标记追加。
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
+    if (foreign_cwd) |fc| {
+        var proj_buf: [std.fs.max_path_bytes]u8 = undefined;
+        out.print(alloc, "[ziv] 本命令在 {s} 执行——不是项目目录（{s}）；相对路径按前者解析。本意是项目目录就省略 working_directory。\n", .{ fc, projectDir(io, &proj_buf) }) catch {};
+    }
     out.appendSlice(alloc, out_reader.buf.items) catch {};
     if (err_reader.buf.items.len > 0) {
         if (out.items.len > 0) out.append(alloc, '\n') catch {};
@@ -325,6 +351,11 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
         .output = try out.toOwnedSlice(alloc),
         .is_error = signaled or exit_code != 0,
     };
+}
+
+/// 进程的当前（项目）目录，取不到给占位——只进报错/标注文案。
+fn projectDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+    return if (std.process.currentPath(io, buf)) |n| buf[0..n] else |_| "(unknown)";
 }
 
 /// Drains one pipe into a growable buffer until EOF, the capture cap, or
@@ -572,7 +603,54 @@ test "bash working_directory is honored" {
     const result = try execute(std.testing.allocator, .{ .object = obj }, io_state.io());
     defer std.testing.allocator.free(result.output);
     try std.testing.expect(!result.is_error);
-    try std.testing.expectEqualStrings("tmp", std.mem.trim(u8, result.output, " \n"));
+    // /tmp 不是项目目录：结果首行是目录护栏的标注（2026-12-08），正文在后。
+    try std.testing.expect(std.mem.startsWith(u8, result.output, "[ziv] 本命令在 /tmp 执行"));
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trim(u8, result.output, " \n"), "tmp"));
+}
+
+test "bash foreign working_directory is announced; the project dir under another name is not" {
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator(); // 断言用的拼接串
+    var proj_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const proj = proj_buf[0..try std.process.currentPath(io, &proj_buf)];
+
+    // 子目录：是别的目录 → 首行标注实际执行目录与项目目录。
+    for ([_][]const u8{ "src", "./src" }) |dir| {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(std.testing.allocator);
+        try obj.put(std.testing.allocator, "command", .{ .string = "basename \"$(pwd)\"" });
+        try obj.put(std.testing.allocator, "working_directory", .{ .string = dir });
+        const r = try execute(std.testing.allocator, .{ .object = obj }, io);
+        defer std.testing.allocator.free(r.output);
+        try std.testing.expect(!r.is_error);
+        try std.testing.expect(std.mem.startsWith(u8, r.output, "[ziv] 本命令在 "));
+        const want = try std.mem.concat(a, u8, &[_][]const u8{ "不是项目目录（", proj, "）" });
+        try std.testing.expect(std.mem.indexOf(u8, r.output, want) != null);
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trim(u8, r.output, " \n"), "src"));
+    }
+    // 项目目录的绝对路径：同一个目录（inode 相同）→ 不标。
+    var same: std.json.ObjectMap = .empty;
+    defer same.deinit(std.testing.allocator);
+    try same.put(std.testing.allocator, "command", .{ .string = "true" });
+    try same.put(std.testing.allocator, "working_directory", .{ .string = proj });
+    const r2 = try execute(std.testing.allocator, .{ .object = same }, io);
+    defer std.testing.allocator.free(r2.output);
+    try std.testing.expect(!r2.is_error);
+    try std.testing.expectEqualStrings("", r2.output);
+    // 不存在的目录：报错点明项目目录。
+    var bad_obj: std.json.ObjectMap = .empty;
+    defer bad_obj.deinit(std.testing.allocator);
+    try bad_obj.put(std.testing.allocator, "command", .{ .string = "true" });
+    try bad_obj.put(std.testing.allocator, "working_directory", .{ .string = "no-such-dir-xyz" });
+    const bad = try execute(std.testing.allocator, .{ .object = bad_obj }, io);
+    defer std.testing.allocator.free(bad.output);
+    try std.testing.expect(bad.is_error);
+    const want_err = try std.mem.concat(a, u8, &[_][]const u8{ "the project directory is ", proj, ";" });
+    try std.testing.expect(std.mem.indexOf(u8, bad.output, want_err) != null);
 }
 
 test "bash working_directory: 'cwd' and '.' mean the current directory, a missing dir reports itself" {

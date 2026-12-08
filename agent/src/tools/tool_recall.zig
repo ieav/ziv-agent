@@ -16,12 +16,12 @@ const registry = @import("registry.zig");
 const op_log = @import("../checkpoint/op_log.zig");
 const time_mod = @import("../util/time.zig");
 
-pub const DESCRIPTION = "Recall the FULL output of an earlier tool call in this session. History keeps only a truncated copy (16 KiB on entry, about 512 B after compaction), but the full text stays available here until the session ends. Call with list=true (or no arguments) to list recent tool calls, then read one by id (stable across turns — preferred) or by n (POSITIONAL: 1 = most recent; numbers shift as new calls arrive, so an n from an older list may point elsewhere). Page long outputs with offset/limit. Use it instead of re-running a command or re-reading a file when you only need to see an earlier output again.";
+pub const DESCRIPTION = "Recall the FULL output of an earlier tool call in this session. History keeps only a truncated copy (48 KiB on entry, about 512 B after compaction), but the full text stays available here until the session ends. Call with list=true (or no arguments) to list recent tool calls, then read one by id (stable across turns — preferred) or by n (POSITIONAL: 1 = most recent; numbers shift as new calls arrive, so an n from an older list may point elsewhere). Page long outputs with offset/limit. Use it instead of re-running a command or re-reading a file when you only need to see an earlier output again.";
 pub const SCHEMA =
     \\{"type":"object","properties":{"list":{"type":"boolean","description":"true: list the most recent tool calls, newest first (id/n/offset/limit ignored)"},"id":{"type":"string","description":"Stable handle of the call to read (the id column of the list) — preferred over n; does not shift as new calls arrive"},"n":{"type":"integer","description":"Which call to read, newest first: 1 = most recent. POSITIONAL: numbers shift as new calls arrive"},"offset":{"type":"integer","description":"Byte offset into the stored output (default 0)"},"limit":{"type":"integer","description":"Max bytes to return per call (default 12000, max 15000, min 256)"}}}
 ;
 
-/// 单次返回的字节上限。加头行和续读标记后必须落在 HISTORY_OUTPUT_CAP（16 KiB）
+/// 单次返回的字节上限。加头行和续读标记后必须落在 HISTORY_OUTPUT_CAP（48 KiB）
 /// 之下——否则这次取回本身又会被截一道。
 const DEFAULT_LIMIT: usize = 12_000;
 const MAX_LIMIT: usize = 15_000;
