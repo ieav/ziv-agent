@@ -2375,20 +2375,28 @@ fn notePendingUnusableReply(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocato
 /// 或上一次尝试中途被打断。**不计振**——环境问题时间可能治得好，按退避表
 /// 排下一次可试的时间（`<stem>.retry`）；退避表走完又失败 → 放弃。返回是否
 /// 落了盘。
-fn notePendingDeferred(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, stem: []const u8) bool {
+fn notePendingDeferred(dir: std.Io.Dir, io: std.Io, alloc: std.mem.Allocator, stem: []const u8, reason: []const u8, detail: []const u8) bool {
     var b: [PENDING_NAME_MAX + 16]u8 = undefined;
     const name = sidecarName(&b, stem, ".retry") orelse return false;
     const st = readPendingRetry(dir, io, alloc, name);
     const next = st.count + 1;
     if (next > RETRY_DELAYS_MS.len) {
-        logger.warning("pending extraction: gateway/transport failed {d} times across the backoff schedule — giving up", .{next});
+        if (detail.len > 0) {
+            logger.warning("pending extraction: gateway/transport failed {d} times across the backoff schedule (err={s}, detail={s}) — giving up", .{ next, reason, detail });
+        } else {
+            logger.warning("pending extraction: gateway/transport failed {d} times across the backoff schedule (err={s}) — giving up", .{ next, reason });
+        }
         return markPendingGaveUp(dir, io, stem, .transport);
     }
     if (!writePendingRetry(dir, io, name, next, &RETRY_DELAYS_MS)) {
         logger.warning("pending extraction: could not record the backoff ({s}) — archive will be retried next loop", .{name});
         return false;
     }
-    logger.info("pending extraction: gateway/transport failure (attempt {d}/{d}) — retry in {d}s", .{ next, RETRY_DELAYS_MS.len, @divTrunc(RETRY_DELAYS_MS[next - 1], 1000) });
+    if (detail.len > 0) {
+        logger.info("pending extraction: gateway/transport failure (attempt {d}/{d}, err={s}, detail={s}) — retry in {d}s", .{ next, RETRY_DELAYS_MS.len, reason, detail, @divTrunc(RETRY_DELAYS_MS[next - 1], 1000) });
+    } else {
+        logger.info("pending extraction: gateway/transport failure (attempt {d}/{d}, err={s}) — retry in {d}s", .{ next, RETRY_DELAYS_MS.len, reason, @divTrunc(RETRY_DELAYS_MS[next - 1], 1000) });
+    }
     return true;
 }
 
@@ -2583,7 +2591,7 @@ fn pendingWorker(ctx: *PendingWorkerCtx) void {
             return;
         }
         deletePendingSidecars(dir, io2, ctx.stem, &.{".attempt"});
-        const recorded = notePendingDeferred(dir, io2, alloc, ctx.stem);
+        const recorded = notePendingDeferred(dir, io2, alloc, ctx.stem, "stale_attempt", "");
         notePendingLocalWrite(recorded);
         return;
     }
@@ -2601,7 +2609,7 @@ fn pendingWorker(ctx: *PendingWorkerCtx) void {
         const recorded = if (isUnusableReply(err))
             notePendingUnusableReply(dir, io2, alloc, ctx.stem)
         else
-            notePendingDeferred(dir, io2, alloc, ctx.stem);
+            notePendingDeferred(dir, io2, alloc, ctx.stem, @errorName(err), llm.provider.lastErrorDetail());
         notePendingLocalWrite(recorded);
         return;
     };
@@ -2611,8 +2619,8 @@ fn pendingWorker(ctx: *PendingWorkerCtx) void {
     // 回复落不了盘（目录被删 / 磁盘满）：与传输失败同样暂缓——否则每轮
     // 循环都重付一次完整的模型调用。这本身就是一次本地写失败（第三轮复审
     // N3：暂缓文件写得出来也照样计，"每进程最多白付 3 次"才成立）。
-    @import("../util/fs_ops.zig").writeFileAtomic(io2, std.mem.print(&path_buf, "{s}.reply", .{ctx.base}) catch return, reply_text, alloc) catch {
-        _ = notePendingDeferred(dir, io2, alloc, ctx.stem);
+    @import("../util/fs_ops.zig").writeFileAtomic(io2, std.mem.print(&path_buf, "{s}.reply", .{ctx.base}) catch return, reply_text, alloc) catch |werr| {
+        _ = notePendingDeferred(dir, io2, alloc, ctx.stem, @errorName(werr), "");
         notePendingLocalWrite(false);
         return;
     };
@@ -5500,7 +5508,7 @@ test "pending worker notes: transport failures back off without striking and giv
 
     // 网关不通：不计振（没有 .fails），排 60 秒后再试。
     const t0 = util_time.nowMillis();
-    try std.testing.expect(notePendingDeferred(dir, io, alloc, PENDING_OLD_STEM));
+    try std.testing.expect(notePendingDeferred(dir, io, alloc, PENDING_OLD_STEM, "ConnectionRefused", ""));
     {
         const fc = try pendingRead(alloc, io, pendingStemName(PENDING_OLD_STEM, ".retry", &b));
         defer alloc.free(fc);
@@ -5516,7 +5524,7 @@ test "pending worker notes: transport failures back off without striking and giv
     }
     // 退避表走到头又失败 → 放弃：写标记（记原因）、清暂缓、.txt 留给主线程兜底。
     try pendingPut(io, PENDING_OLD_STEM ++ ".retry", try std.mem.print(&b, "{d} 0", .{RETRY_DELAYS_MS.len}));
-    try std.testing.expect(notePendingDeferred(dir, io, alloc, PENDING_OLD_STEM));
+    try std.testing.expect(notePendingDeferred(dir, io, alloc, PENDING_OLD_STEM, "RateLimit", "openai: status=429"));
     {
         const files = try pendingListing(alloc, io);
         defer alloc.free(files);

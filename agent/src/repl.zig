@@ -650,13 +650,14 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .ctx = @ptrCast(&health_ctx),
     }) catch {};
     // P5 π 周期图谱扫描：启动即扫一次（/knowledge 立即有数据），此后
-    // 每 π 小时刷新孤立节点/断边报告。
+    // 每 π 小时刷新孤立节点/断边报告。last_run 置为当前时刻，避免 cron
+    // 启动后 200ms 内立刻把刚扫完的图谱再扫一遍。
     var graph_scan_ctx = memory_ops.GraphScanCtx{ .kg = if (kgraph) |*g| g else null };
     memory_ops.runGraphScan(if (kgraph) |*g| g else null);
     cron.addTask(.{
         .name = "graph_scan",
         .interval_ms = graph_scan_interval_ms,
-        .last_run = std.atomic.Value(i64).init(0),
+        .last_run = std.atomic.Value(i64).init(util_time.nowMillis()),
         .enabled = std.atomic.Value(bool).init(true),
         .task_fn = memory_ops.graphScanTask,
         .ctx = @ptrCast(&graph_scan_ctx),
@@ -2497,6 +2498,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     .timestamp = util_time.nowMillis(),
                 });
             }
+            // P3b（2026-12-08）：长回合中途增量落盘——SessionStore.flush 只追加
+            // self.persisted..history.len，避免数小时多步回合异常中断时整轮丢失
+            // （主线程执行，遵守 SQLite THREADSAFE=0）。
+            if (sess_store) |st| st.flush(history.items);
 
             // Esc-cancelled or internally-failed batch: the turn stops
             // HERE, with valid history — the tool results (cancelled /

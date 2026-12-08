@@ -13,12 +13,17 @@ const registry = @import("registry.zig");
 const util_time = @import("../util/time.zig");
 const cancel = @import("../util/cancel.zig");
 const cleanup = @import("../util/cleanup.zig");
+const logger = @import("../util/log.zig");
 const bg_tasks = @import("bg_tasks.zig");
 
 /// Hard ceiling for one command; explicit timeouts clamp to this.
 const MAX_TIMEOUT_S: i64 = 300;
 /// Applied when the caller does not specify a timeout.
 const DEFAULT_TIMEOUT_S: i64 = 30;
+/// 两段式终止宽限（2026-12-08）：超时先发 SIGTERM 让进程组清理锁文件并
+/// flush stdout，宽限期满仍未退出再升级 SIGKILL；Esc 取消给短宽限兼顾响应。
+const SIGTERM_GRACE_MS: i64 = 1500;
+const CANCEL_GRACE_MS: i64 = 500;
 /// Grace for the pipe readers after the shell is reaped: an in-group
 /// descendant holding the write-end gets group-killed; if EOF STILL
 /// hasn't arrived by the end of this window the readers are forced off
@@ -270,6 +275,8 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     }
 
     if (timed_out.load(.acquire)) {
+        var preview_buf: [84]u8 = undefined;
+        logger.warning("Bash timed out after {d}s (killed): {s}", .{ timeout_s, commandPreview(command, &preview_buf) });
         // D 第二层（实测）：原先 cat 大文件 = 读端到帽停读 → 写端堵满管
         // 道 → 30s 超时被杀 → 本分支把已捕获的 256 KiB 全部丢弃（零内容
         // + 纯等待）。读端已改转排水（PipeReader），有限写手毫秒级自然
@@ -391,16 +398,33 @@ const Watchdog = struct {
         while (true) {
             if (self.done.load(.acquire)) return;
             if (cancel.toolBatchCancelled()) {
-                self.killGroup();
                 self.user_cancelled.store(true, .release);
+                self.terminateGracefully(CANCEL_GRACE_MS, false);
                 return;
             }
             if (self.deadline_ms != 0 and util_time.nowMillis() >= self.deadline_ms) {
-                self.killGroup();
                 self.timed_out.store(true, .release);
+                self.terminateGracefully(SIGTERM_GRACE_MS, true);
                 return;
             }
             sleepMs(25);
+        }
+    }
+
+    /// 两段式终止（2026-12-08）：先发 SIGTERM 给进程组，在宽限期内轮询
+    /// `self.done`（主线程 waitpid 返回即置 true）；若进程优雅退出则无需
+    /// SIGKILL，超宽限仍存活（或超时宽限期间收到 Esc 取消）再升级 SIGKILL。
+    fn terminateGracefully(self: *Watchdog, grace_ms: i64, escalate_on_cancel: bool) void {
+        wincompat.termGroup(self.pid);
+        wincompat.termOne(self.pid);
+        const grace_end = util_time.nowMillis() + grace_ms;
+        while (util_time.nowMillis() < grace_end) {
+            if (self.done.load(.acquire)) return;
+            if (escalate_on_cancel and cancel.toolBatchCancelled()) break;
+            sleepMs(25);
+        }
+        if (!self.done.load(.acquire)) {
+            self.killGroup();
         }
     }
 
@@ -411,6 +435,22 @@ const Watchdog = struct {
         wincompat.killOne(self.pid);
     }
 };
+
+/// 单行截断预览（≤80 字节，UTF-8 安全），供超时告警日志使用。
+fn commandPreview(cmd: []const u8, buf: *[84]u8) []const u8 {
+    var end = @min(cmd.len, 80);
+    while (end > 0 and end < cmd.len and (cmd[end] & 0xC0) == 0x80) end -= 1;
+    var n: usize = 0;
+    for (cmd[0..end]) |ch| {
+        buf[n] = if (ch == '\n' or ch == '\r' or ch == '\t') ' ' else ch;
+        n += 1;
+    }
+    if (end < cmd.len) {
+        @memcpy(buf[n .. n + 3], "...");
+        n += 3;
+    }
+    return buf[0..n];
+}
 
 fn sleepMs(ms: u32) void {
     wincompat.sleepMs(ms);
@@ -642,4 +682,47 @@ test "ActiveGroups killAll on a bogus pid is a harmless no-op" {
     ActiveGroups.put(999_999);
     ActiveGroups.killAll(); // ESRCH swallowed
     ActiveGroups.take(999_999);
+}
+
+test "bash timeout sends SIGTERM first and escalates to SIGKILL when ignored" {
+    if (builtin.os.tag == .windows) return;
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+
+    // 1) Process traps SIGTERM, prints cleanup marker and exits: output is preserved.
+    {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(std.testing.allocator);
+        try obj.put(std.testing.allocator, "command", .{ .string = "trap 'echo CAUGHT_SIGTERM; exit 0' TERM; sleep 10 & wait" });
+        try obj.put(std.testing.allocator, "timeout", .{ .integer = 1 });
+        const result = try execute(std.testing.allocator, .{ .object = obj }, io_state.io());
+        defer std.testing.allocator.free(result.output);
+        try std.testing.expect(result.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "CAUGHT_SIGTERM") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "超时被杀") != null);
+    }
+
+    // 2) Process ignores SIGTERM: watchdog escalates to SIGKILL after SIGTERM_GRACE_MS.
+    {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(std.testing.allocator);
+        try obj.put(std.testing.allocator, "command", .{ .string = "trap '' TERM; sleep 30" });
+        try obj.put(std.testing.allocator, "timeout", .{ .integer = 1 });
+        const t0 = util_time.nowMillis();
+        const result = try execute(std.testing.allocator, .{ .object = obj }, io_state.io());
+        defer std.testing.allocator.free(result.output);
+        const elapsed = util_time.nowMillis() - t0;
+        try std.testing.expect(result.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, result.output, "timed out") != null);
+        try std.testing.expect(elapsed >= 2_000 and elapsed < 10_000);
+    }
+}
+
+test "commandPreview collapses whitespace and caps UTF-8 safely" {
+    var buf: [84]u8 = undefined;
+    try std.testing.expectEqualStrings("a b c", commandPreview("a\nb\tc", &buf));
+    const long_cmd = "echo 012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+    const prev = commandPreview(long_cmd, &buf);
+    try std.testing.expectEqual(@as(usize, 83), prev.len);
+    try std.testing.expect(std.mem.endsWith(u8, prev, "..."));
 }

@@ -223,7 +223,18 @@ fn learnAlwaysRule(switcher: *ModelSwitcher, tool_name: []const u8, pattern: ?[]
             }
         }
     }
-    if (!already_present) {
+    if (already_present) {
+        // 规则已在运行时 allow_rules 里却仍触发了 ask（如链式命令未全段覆盖、
+        // 受保护路径或 ask 规则优先）——不再重复落盘或刷 always-allow learned 日志。
+        if (pattern) |ptn| {
+            std.Io.Writer.print(ow, "  [rule already active: {s}({s}) — allowed once]\n", .{ tool_name, ptn }) catch {};
+        } else {
+            std.Io.Writer.print(ow, "  [rule already active: {s} — allowed once]\n", .{tool_name}) catch {};
+        }
+        std.Io.File.Writer.flush(file_writer) catch {};
+        return;
+    }
+    {
         // 复审修正（2026-11-19）：任何分配失败整条丢弃（一次性放行）——
         // 原 dupe(pattern) 失败静默落成「无 pattern 裸规则」= fail-open
         // 放行该工具全部调用，与「失败只降级为一次性放行」的声明相反。
@@ -366,6 +377,13 @@ pub fn permissionGate(
                 // 可复用 pattern 时退化为一次性放行。
                 if (auth.synthesizeAllowRule(alloc, tool_def.name, input)) |rule| {
                     learnAlwaysRule(switcher, rule.tool_name, rule.content_pattern, ow, file_writer);
+                } else if (registry.getStringField(input, "command")) |cmd| {
+                    if (std.mem.indexOfAny(u8, cmd, ";&|\n") != null) {
+                        try std.Io.Writer.writeAll(ow, "  [chained command — allowed once only (allow rules require every segment to be covered)]\n");
+                    } else {
+                        try std.Io.Writer.writeAll(ow, "  [no reusable pattern in this input — allowed once only]\n");
+                    }
+                    try std.Io.File.Writer.flush(file_writer);
                 } else {
                     try std.Io.Writer.writeAll(ow, "  [no reusable pattern in this input — allowed once only]\n");
                     try std.Io.File.Writer.flush(file_writer);

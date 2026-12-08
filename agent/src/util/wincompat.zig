@@ -112,6 +112,25 @@ fn idAsI64(id: anytype) i64 {
     };
 }
 
+pub fn termGroup(id: anytype) void {
+    if (builtin.os.tag == .windows) {
+        @import("winproc.zig").killTree(id);
+    } else {
+        const p: i32 = @intCast(idAsI64(id));
+        _ = std.c.kill(-p, .TERM);
+    }
+}
+
+pub fn termOne(id: anytype) void {
+    if (builtin.os.tag == .windows) {
+        const h: std.os.windows.HANDLE = @ptrFromInt(@as(usize, @intCast(idAsI64(id))));
+        _ = win32.terminate(h, 1);
+    } else {
+        const p: i32 = @intCast(idAsI64(id));
+        _ = std.c.kill(p, .TERM);
+    }
+}
+
 pub fn killGroup(id: anytype) void {
     if (builtin.os.tag == .windows) {
         @import("winproc.zig").killTree(id);

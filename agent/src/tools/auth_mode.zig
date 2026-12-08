@@ -204,6 +204,17 @@ pub fn checkToolPermission(
 /// Allow-rule matching shared by Step 2a (auto, explicit grants outrank the
 /// classifier) and Step 2b (default mode).
 fn allowRulesMatch(rules: []const PermissionRule, tool: anytype, input: std.json.Value) bool {
+    if (registry.getStringField(input, "command")) |cmd| {
+        if (std.mem.indexOfAny(u8, cmd, ";&|\n") != null) {
+            // 链式命令（2026-12-08 修订）：支持多条 allow 规则联合覆盖各段
+            // （如同时允许 `cd /repo*` 与 `g++ *` 时放行 `cd /repo && g++ a.cpp`），
+            // 但任意一段未被覆盖仍 fail-closed 回落 ask。
+            for (rules) |rule| {
+                if (tool.matchesName(rule.tool_name) and rule.content_pattern == null) return true;
+            }
+            return allSegmentsCoveredByRules(rules, tool, cmd);
+        }
+    }
     for (rules) |rule| {
         if (tool.matchesName(rule.tool_name)) {
             if (rule.content_pattern) |pattern| {
@@ -216,11 +227,12 @@ fn allowRulesMatch(rules: []const PermissionRule, tool: anytype, input: std.json
     return false;
 }
 
-/// T2.2 always-allow 规则合成（2026-11-19）：ask 门选「a」时从工具入参
-/// 提取最窄可复用 pattern。保守原则——
-///   · command 类（Bash）：首个链段的前两个 token + `*`
-///     （`git push origin main` → `git push*`）。allow 是全段 glob：链式
-///     命令的其余段不被该 pattern 覆盖 → 仍会询问（fail-closed 不变）。
+/// T2.2 always-allow 规则合成（2026-11-19；2026-12-08 链式命令修正）：ask 门
+/// 选「a」时从工具入参提取最窄可复用 pattern。保守原则——
+///   · command 类（Bash）：单段命令取前两个 token + `*`
+///     （`git push origin main` → `git push*`）。链式命令（含 `;&|\n`）不
+///     再截首段合成：此前对 `cd /dir && g++ ...` 合成 `cd /dir*`，但 allow
+///     要求全段被覆盖，规则永远无法命中同类链式命令、反复弹窗 9 次。
 ///   · path 类（文件工具）：原值精确匹配（无通配 = 只放行这个文件）。
 ///   · 无 command/path 字段：不合成（调用方退化为一次性放行）。
 /// 返回的字符串分配在 alloc 上，调用方随 settings 生命周期持有。
@@ -228,19 +240,19 @@ pub fn synthesizeAllowRule(alloc: std.mem.Allocator, tool_name: []const u8, inpu
     if (input != .object) return null;
     if (registry.getStringField(input, "command")) |cmd| {
         if (cmd.len == 0) return null;
-        const seg = firstChainSegment(cmd);
+        if (std.mem.indexOfAny(u8, cmd, ";&|\n") != null) return null;
         // 复审加固（2026-11-19）：两类「盲切出过宽规则」不合成——
-        // ① 首段含引号：分隔符在引号内会被切开（`sh -c 'a && b'` 切出
+        // ① 含引号：分隔符在引号内会被切开（`sh -c 'a && b'` 切出
         //   `sh -c` → `sh -c*` = 永久放行任意 sh 命令，fail-open）；
         // ② 首 token 是解释器/提权器：`sh -c git push`（无引号形态）
         //   同样合成 `sh -c*`，其后任意载荷全部命中。
         // 两者都退化为一次性放行（用户本次明确允许的只是这一条命令）。
-        if (std.mem.indexOfAny(u8, seg, "\"'`") != null) return null;
-        var tit = std.mem.tokenizeAny(u8, seg, " \t");
+        if (std.mem.indexOfAny(u8, cmd, "\"'`") != null) return null;
+        var tit = std.mem.tokenizeAny(u8, cmd, " \t");
         if (tit.next()) |t1| {
             if (interpreterToken(t1)) return null;
         }
-        var it = std.mem.tokenizeAny(u8, seg, " \t");
+        var it = std.mem.tokenizeAny(u8, cmd, " \t");
         const t1 = it.next() orelse return null;
         const pat = if (it.next()) |t2|
             alloc.print("{s} {s}*", .{ t1, t2 }) catch return null
@@ -273,16 +285,6 @@ fn interpreterToken(t: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(t, h)) return true;
     }
     return false;
-}
-
-/// 链式命令取首段（与 inputMatchesPatternAny 的分段符一致子集）。
-fn firstChainSegment(cmd: []const u8) []const u8 {
-    var seg = cmd;
-    const seps = [_][]const u8{ "&&", "||", ";", "|", "&" };
-    for (seps) |s| {
-        if (std.mem.indexOf(u8, seg, s)) |i| seg = seg[0..i];
-    }
-    return seg;
 }
 
 /// Pattern match for deny/ask rules: the whole operative field, or — for
@@ -340,6 +342,40 @@ fn allSegmentsMatch(pattern: []const u8, cmd: []const u8) bool {
         rest = rest[i..];
     }
     return true;
+}
+
+/// 链式命令联合覆盖检查：每一非空链段都必须至少命中一条 allow 规则，
+/// 任意一段未覆盖则 fail-closed 返回 false；全分隔符空串返回 false。
+fn allSegmentsCoveredByRules(rules: []const PermissionRule, tool: anytype, cmd: []const u8) bool {
+    var rest = cmd;
+    var any_seg = false;
+    while (rest.len > 0) {
+        const cut = std.mem.indexOfAny(u8, rest, ";&|\n") orelse rest.len;
+        const seg = std.mem.trim(u8, rest[0..cut], " \t");
+        if (seg.len > 0) {
+            any_seg = true;
+            var covered = false;
+            for (rules) |rule| {
+                if (!tool.matchesName(rule.tool_name)) continue;
+                if (rule.content_pattern) |pattern| {
+                    if (glob_match.match(pattern, seg)) {
+                        covered = true;
+                        break;
+                    }
+                } else {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) return false;
+        }
+        var i = cut;
+        while (i < rest.len) : (i += 1) {
+            if (rest[i] != '&' and rest[i] != ';' and rest[i] != '|' and rest[i] != '\n') break;
+        }
+        rest = rest[i..];
+    }
+    return any_seg;
 }
 
 /// Check if the input contains references to protected paths.
@@ -493,6 +529,27 @@ test "chained commands cannot smuggle past pattern rules (P28)" {
         try ok.put(std.testing.allocator, "command", .{ .string = "git status; git status -s" });
         const decision_ok = checkToolPermission(&registry.bash_tool, .{ .object = ok }, &ctx);
         try std.testing.expect(decision_ok == .allow);
+
+        // Multi-rule union: each segment covered by a distinct allow rule is allowed,
+        // while any uncovered segment still falls back to ask.
+        const multi_rules = [_]registry.PermissionRule{
+            .{ .source = .user_settings, .behavior = .allow, .tool_name = "Bash", .content_pattern = "cd /repo*" },
+            .{ .source = .user_settings, .behavior = .allow, .tool_name = "Bash", .content_pattern = "g++ *" },
+        };
+        const multi_ctx = PermissionContext{
+            .mode = .default,
+            .allow_rules = &multi_rules,
+            .deny_rules = &.{},
+        };
+        var ok_multi: std.json.ObjectMap = .empty;
+        defer ok_multi.deinit(std.testing.allocator);
+        try ok_multi.put(std.testing.allocator, "command", .{ .string = "cd /repo && g++ -O2 main.cpp" });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = ok_multi }, &multi_ctx) == .allow);
+
+        var bad_multi: std.json.ObjectMap = .empty;
+        defer bad_multi.deinit(std.testing.allocator);
+        try bad_multi.put(std.testing.allocator, "command", .{ .string = "cd /repo && g++ main.cpp && rm -rf /tmp/x" });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = bad_multi }, &multi_ctx) == .ask);
     }
 }
 
@@ -673,16 +730,12 @@ test "T2.2 synthesizeAllowRule: conservative pattern extraction" {
         try std.testing.expectEqualStrings("make*", r.content_pattern.?);
     } else return error.NoRule;
 
-    // 链式：只取首段（`git push && rm -rf /` → `git push*`，其余段不被
-    // 覆盖 → 链式命令仍会询问）
+    // 链式命令不合成单条规则（2026-12-08 RCA：只取首段生成的规则无法匹配
+    // 同类链式命令，导致重复弹窗和日志刷屏）。
     const chain = parseInputForTest(a, "{\"command\":\"git push && rm -rf /\"}");
-    if (synthesizeAllowRule(alloc, "Bash", chain)) |r| {
-        defer {
-            alloc.free(r.tool_name);
-            alloc.free(r.content_pattern.?);
-        }
-        try std.testing.expectEqualStrings("git push*", r.content_pattern.?);
-    } else return error.NoRule;
+    try std.testing.expect(synthesizeAllowRule(alloc, "Bash", chain) == null);
+    const cd_chain = parseInputForTest(a, "{\"command\":\"cd /repo && g++ main.cpp\"}");
+    try std.testing.expect(synthesizeAllowRule(alloc, "Bash", cd_chain) == null);
 
     // path：精确原值（无通配 = 只放行这个文件）
     const path_in = parseInputForTest(a, "{\"path\":\"/tmp/notes/a.txt\"}");
