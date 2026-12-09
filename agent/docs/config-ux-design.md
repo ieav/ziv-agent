@@ -65,6 +65,9 @@ API Keys 子菜单（Key 掩码、Host 明文显示）
 | 权限/检查点/自动修复/提炼压缩 | 开关 | 无输入 | — | — |
 | 系统提示词 | 新值类 | 单字段 | — | 取消 |
 | 输出风格 | 菜单选择（default/concise 两项） | output_style | — | 取消；/style 命令直达（2026-11-09） |
+| 上下文窗口（2026-12-09 对账补登） | 编辑类（数值校验，0=自动） | context_window | — | 未更改 |
+| 推理强度（2026-12-09 对账补登） | 菜单选择（auto / max / high / low，带说明行） | reasoning_effort | — | 取消；/effort 命令直达（2026-12-06） |
+| 工具输出显示（2026-12-09 对账补登） | 菜单选择（full / brief / key，带说明行） | tool_output_display | — | 取消；Ctrl+O 循环切档（2026-12-09） |
 
 两字段会话的**写入时点唯一**：Key 与 Base URL 都读完后才写 settings、
 才重建 provider 缓存、才落盘。任一字段取消 = 两个字段都没发生过。

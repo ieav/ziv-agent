@@ -5,6 +5,8 @@
 > S6 抖动、/resume 吞输入、历史 diff-preview 类）同属一族：屏幕没有
 > 统一仲裁。本文是修复的完整逻辑模型。
 
+> **状态（2026-12-09 对账）**：§2 的目标状态机与不变量清单是**现行有效的契约**（改动须同步本文）。§1「现状模型（问题所在）」描述的是 2026-11-09 立项**之前**的屏幕状态，不是现在；§3「实现拆解」的 B 步已落地——`modalEnter/modalExit` 在 `util/lineinput.zig:1952` / `:1956`，由 `menu.select` 以 `lineinput.modalEnter(w); defer lineinput.modalExit(w)` 调用（`util/menu.zig:334-335`），而不是建在 menu.zig 里。2026-12-09 起状态行首字符是 spinner 帧、退避等待与自动压缩也走 `regionStatus`（见 USAGE「TUI v2」节）。
+
 ## 1. 现状模型（问题所在）
 
 **屏幕状态（隐式，无状态机）**：

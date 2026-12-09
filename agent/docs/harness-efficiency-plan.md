@@ -45,7 +45,7 @@
 
 - S13 锁定后台三 invariant：立返不阻塞、面板可停、退出零孤儿
 - 收敛不变量测试锁定 75% 起点不撑爆（12 轮压测 <4200 tokens）
-- ToolRegistry count = 13（WebFetch 入册）
+- ToolRegistry count = 18（2026-12-09 对账更正：此前写 13；`src/tools/registry.zig` 的 `default_tools` 现为 18 个内置工具，其数量断言测试同步为 18）
 
 ## 5. 后续迭代（触发条件）
 

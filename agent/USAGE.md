@@ -23,9 +23,10 @@
 |------|------|------|
 | Zig | 0.17.0 | 编译器 |
 | SQLite3 | amalgamation | 已内置于 `deps/sqlite3/`（含 sqlite-vec） |
-| OpenSSL | 系统 | HTTPS 请求 (macOS 使用 Security.framework) |
 | C 编译器 | clang/gcc | SQLite / sqlite-vec / tree-sitter C 编译 |
 | ripgrep (可选) | 系统 | Grep 工具优先使用 rg，不可用时回退到内置搜索 |
+
+（2026-12-09 对账：此前本表还有一行「OpenSSL | 系统 | HTTPS 请求」——源码与 build.zig 里没有 openssl 或 Security.framework 的引用，HTTPS 走 Zig 标准库的 `std.http.Client`，不需要系统 OpenSSL。）
 
 ## 2. 构建与运行
 
@@ -182,7 +183,7 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 | `\` + Enter | 行尾反斜杠续行（回车前删掉 `\` 并换行）——所有终端可用 |
 | Ctrl+J | 字面换行符 |
 | Option/Alt + Enter | 发送 `ESC+CR` 的终端（macOS Terminal 等） |
-| **粘贴多行文本** | 自动走 bracketed paste：整段作为**一条**输入（不会被逐行执行），CRLF/CR 归一为 LF；**超过 8 行或 1 KiB 的大段自动折叠**为一枚青色 pill（`[📄 粘贴 · N 行 · B]`），pill 前后可继续打字，退格一次整枚删除，回车提交时自动展开，模型收到完整原文（同一提示下最多 4 枚 pill，超出按原文粘贴） |
+| **粘贴多行文本** | 自动走 bracketed paste：整段作为**一条**输入（不会被逐行执行），CRLF/CR 归一为 LF；**超过 3 行或 512 字节的大段自动折叠**（2026-12-09 对账更正：此前写作 8 行 / 1 KiB；`util/lineinput.zig:361-362` 的 `PASTE_FOLD_LINES=3` / `PASTE_FOLD_BYTES=512`）为一枚青色 pill（`[📄 粘贴 · N 行 · B]`），pill 前后可继续打字，退格一次整枚删除，回车提交时自动展开，模型收到完整原文（同一提示下最多 4 枚 pill，超出按原文粘贴） |
 
 多行缓冲的编辑体验：**整个缓冲区全文可见**——每条逻辑行都渲染出来，超宽行按显示宽度**软折行**（宽字符不跨行拆分，utf8proc 判宽，歧义宽度字符整类 bug 已根治）；内容超出 16 行的窗口预算时，显示以光标为中心的窗口，上下边缘灰色 `↟ +N 行` / `↡ +N 行` 提示被折叠的行数。↑/↓ 在多行缓冲的行间移动（首行↑/末行↓仍走历史）；超过 4 KiB 的粘贴自动扩容（上限 1 MiB）。多行输入一律作为消息发给模型（不会被当作斜杠命令）；多行内容仅本会话内 ↑ 召回，不写入跨会话历史文件。
 
@@ -200,7 +201,7 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 
 - **IDLE**：region 武装，**输入区常驻屏幕底部**（不再与输出混流），上方一行 hint（当前模式/模型提示）
 - **TURN**：回合进行中，同一输入块保持 pinned 底部、全程可编辑（见下节），meta 行变为状态行（当前工具/子代理进度）。**状态行首字符是 spinner 帧**（2026-12-09，流式 ~100ms/工具期 500ms 随既有节拍轮换）——计时数字在走但文字不动，视觉上像卡死；转动的帧是"活着"的直接证据。**退避等待也走状态行**（2026-12-09）：429/超时自动重试与 TTFT 重试的等待期显示 `⠹ <原因> · 剩余 Ns/Ms · Esc 取消`，此前最长 60s 的账户并发等待整屏静止；自动提炼压缩期间状态行声明 `⏳ 提炼压缩中（长历史可能数十秒）`。**时长显示统一分级**（2026-12-06）：< 1 s 报毫秒 `101ms`，< 1 分钟 `4.6s`，之上 `3min 05s`，≥ 1 小时 `1h 20min 30s`；回合结束的冻结行 `✓ 完成 · in … → out … · LLM N次 … · 工具 N个 … · 总 … · 思考 N`（思考 token 为 0 时省略；`/trace`、`/stats`、`/bg`、反思行同口径）
-- **MODAL**：菜单/面板（/config、/resume、/bg、模型选择器…）打开时 region 解除、菜单流内自绘；**退出必经统一收口**——清残留 → 重 arm region → 输入块规范重画。菜单退出后不再有字符残留/输入被吞
+- **MODAL**：菜单/面板（/config、/resume、/bg、模型选择器…）打开时 region 解除、菜单流内自绘；**退出必经统一收口**——清残留（流位置以下 `\x1b[J`），region **维持解除**、由下一次 readLine 进入时重建并规范重画输入块（2026-12-09 对账更正：此前写作「退出时重 arm region」，自 2026-11-13 起不再如此——重 arm 会把调用方随后的业务写打进输入区，见 docs/tui-architecture.md）。菜单退出后不再有字符残留/输入被吞
 
 工具调用在对话记录中呈现**统一工具头** `⏺ Name(args)`（/run 与 agent 回合同一格式）；工具输出暗色显示，**Ctrl+O 循环切换显示档**（2026-12-09 起三态，**默认 key**）：**key** 关键链路（工具体 0 行只留隐藏标记、长参数调用头收成单行摘要、diff 不展开；≤3 行的状态类小输出与报错结果照常显示）→ **brief** 前 3 行 + `… +N 行` 折叠提示 → **full** 完整过程（≤50 行 + 8 KiB，超出打截断标记）。切档即写盘（settings `tool_output_display`，重启不回落；热重载即时生效；`/config` 有同名项），提示符下与回合中都可按；错误结果与 `/run` 不受 key 档压制（至少 brief，报错永远可见）。**Ctrl+T 互切输出风格** default/concise（同 `/style`，同样两处可按，切换反馈行即时打印）。完整输出用 `/last` 回看。表格渲染用实心制表线（`┌─┬─┐` 全框），歧义宽度字符（em dash 等）按窄列对齐不劈叉。
 
@@ -302,7 +303,7 @@ ziv -p "..." || echo "回合失败"
 - **进度可见**（v0.9.1）：dispatch 期间状态行实时显示各 agent 状态
 - **Ctrl-C 协作取消**：未开始的 job 直接跳过，**进行中的 LLM 请求由看护狗在 250ms 内击杀 socket**（取消即时生效，不再等超时）；取消结果折叠为 `(canceled by user)` 不计失败
 - **输出预算与主会话同源**：子代理每轮输出预算跟随 `settings.max_tokens`（默认 16384）——思考型模型的思考 token 计入输出预算，固定小值会"想完就没字"
-- **禁入工具**：TaskCreate/TaskList/TaskUpdate/TaskGet（会话级任务跟踪）、AskUserQuestion（交互提问）、BgTask（全局后台任务管理）、agent（防递归 fan-out）
+- **禁入工具**（11 个，`agent/subagent.zig:37` 的 `deny_tools`）：TaskCreate/TaskList/TaskUpdate/TaskGet（会话级任务跟踪）、AskUserQuestion（交互提问）、BgTask（全局后台任务管理）、agent（防递归 fan-out）、plan_approve（出环门只属于主会话）、ScheduleWakeup（定时唤醒只属于主会话）、ToolRecall（读的是主会话操作日志）、SessionNotes（主会话便签，并发写会互相覆盖）。**注意子代理路径没有检查点快照、不进 op_log**（`subagent.zig:568-614`）——`-p` 模式在 bypass / accept_edits 下真写文件，但这些改动 `/rewind` 回滚不了、ToolRecall 也取不回
 - 每个 LLM 请求由看护狗保护（默认 180s 空闲超时，持续出数据的长流不杀，`ZIV_LLM_TIMEOUT_MS` 可调）
 
 ### 权限模式 (Permission Modes)
@@ -316,7 +317,7 @@ Ziv 内置 6 种授权执行模式，通过 `/mode` 命令切换：带参直切�
 | **Plan** | `ziv[plan]>` | 只读模式，所有写操作被阻止 |
 | **Bypass** | `ziv[bypass]>` | 跳过所有权限检查 |
 | **Don't Ask** | `ziv[dontask]>` | 自动拒绝所有需要确认的操作 |
-| **Auto** | `ziv[auto]>` | 分类器自动决定；ask 级操作交 LLM 分类，失败降级规则；判定按 (工具+入参) 缓存 |
+| **Auto** | `ziv[auto]>` | 分类器自动决定：只读自动允许、破坏性自动阻止、**非破坏性写操作交 LLM 分类**，判定按 (工具+入参) 缓存。⚠️ **分类器调用失败时是放行，不是降级询问**（`tools/classifier.zig:71` 的 `catch .allow`；2026-12-09 对账更正——此前写作「失败降级规则」，而 `turn/ask.zig` 里那段「Fail CLOSED」挂在不可达分支上）。deny / ask 规则仍然优先 |
 
 权限管道 6 步检查：
 1. **Deny rules** — 全局拒绝规则
@@ -434,14 +435,16 @@ ziv> /model glm-4.6         # 识别不了的自定义名 + 已配网关 → 询
   检查点: 开
   系统提示词: (默认)
   输出风格: default
-  工具输出显示: key
   自动错误修复: 开（429/超时退避重试）
   回合工具轮上限: 50
+  上下文窗口: 自动（按模型名估）
   上下文提炼压缩: 开（LLM 摘要优先，截断兜底）
+  推理强度: auto
+  工具输出显示: key
   退出
 ```
 
-保存目标 `~/.config/ziv/settings.json`。自动错误修复关掉后，429/超时/溢出等错误直接进**错误选择器**（重试/换模型/压缩/放弃，人工裁决）。
+保存目标 `~/.config/ziv/settings.json`。自动错误修复关掉后，429/超时/溢出等错误**不再自动重试**，回合直接以一行红色 `[API Error: … — 当前模型: …]` 结束（2026-12-09 对账更正：早期版本的四选项「错误选择器」自 2026-11-13 起已无生产调用方，`/config` 菜单里「关（直接出选择器）」的文案同样过时）；下一步由你发起——Esc 撤回重发、`/model` 换模型、`/compact` 压缩。
 
 两类瞬时故障的退避（2026-12-06，开关同为 `auto_fix`）：
 - **账户并发占满**（网关 429 + 错误码 1302）：等的是「同一账户上别的请求跑完」，通用梯子 1 s/2 s 必然耗尽——改走 5 / 15 / 30 / 60 s 专用梯子（共 4 次，状态行写明「账户并发已满」），等待期间 **Esc 可取消**。同时开着 Claude Code 与 ziv 且共用一个 GLM 账户时最常见。
@@ -488,7 +491,7 @@ Ziv Agent v0.9.3
 ├── turn/           回合子系统 (流式/工具/历史压缩/ask)
 ├── commands/       斜杠命令分发 (dispatch/config_menu/history_cmds)
 ├── session/        会话存储/模型切换/记忆操作/输入历史
-├── hooks/          M6 Pre/PostToolUse 外部钩子
+├── hooks/          Pre/PostToolUse + Stop/PreCompact/SessionStart 生命周期钩子
 ├── mcp/            MCP 客户端 (stdio + Streamable HTTP)
 ├── skills/         SKILL.md 加载器 (tools 门)
 ├── task/           异步任务系统 (线程池, MPSC队列, 事件总线, 定时任务)
@@ -606,7 +609,7 @@ comptime 泛型注册，零运行时开销。每个工具支持并发安全检�
 
 - `"Bash"` — 匹配所有 Bash 调用；`"Bash(git status)"` — glob 匹配命令；`"Bash(*)"` — 通配
 - **链式命令分段匹配**：`cd x && git push --force` 会被 deny `git push*` 命中（任一段命中即拒绝）；allow 则要求**每一段**都被覆盖
-- auto 模式分类器：安全白名单（FileRead/Glob/Grep/ToolSearch/TaskList）始终允许，只读自动允许，破坏性自动阻止，灰区交 LLM 分类（缓存）
+- auto 模式分类器：安全白名单（FileRead/Glob/Grep/ToolSearch/TaskList）始终允许，只读自动允许，破坏性自动阻止，灰区交 LLM 分类（缓存）；**LLM 分类失败 → 放行**（fail-open，见上方权限模式表的 Auto 行）。同一决策在 `auth_mode.zig` 与 `turn/ask.zig` 各有一份实现
 - 拒绝追踪器：连续自动拒绝超过阈值自动回退提示模式，防死循环
 
 ### 5.6 消息压缩（提炼梯子）
@@ -626,7 +629,7 @@ comptime 泛型注册，零运行时开销。每个工具支持并发安全检�
 
 | 组件 | 说明 |
 |------|------|
-| **ThreadPool** | e 控制并发上限的工作线程池 |
+| **ThreadPool** | **已退役**（2026-12-09 对账）：`task/thread_pool.zig` 只剩 re-export 与测试收集，二进制里零符号；工具批次改为每批 `std.Thread.spawn` + detach（`tools/orchestration.zig`） |
 | **BoundedMPSC** | 无锁多生产者单消费者队列 (容量 256) |
 | **EventBus** | 事件发布/订阅，pi ring buffer 存储 |
 | **CronScheduler** | 定时任务；`cron.drainDue()` 在提示符循环顶 + 回合 UI 空闲片排水（马拉松回合不饿死） |
@@ -733,15 +736,15 @@ ziv 的项目规则 = **`ziv.md` 单一事实源**（锚定根，ziv 可读写�
 
 ### 6.1 配置文件层级
 
-5 层配置源，后者覆盖前者：
+配置来自三层文件，后者覆盖前者（2026-12-09 对账更正：此前写作「5 层」，其中 `cli_args → 命令行参数` 与 `session` 两层从未实现——`config.zig` 文件头写明；命令行只有 `--version` / `--help` / `-p` / `--print`，不改任何设置）：
 
 ```
 user_settings    → ~/.config/ziv/settings.json
 project_settings → <项目根>/.ziv/settings.json
 local_settings   → <项目根>/.ziv/settings.local.json
-cli_args         → 命令行参数
-session          → 运行时设置
 ```
+
+另外两类非文件来源：API Key 与网关地址在三层文件都没给时才回落环境变量（`OPENAI_API_KEY` / `OPENAI_BASE_URL` / `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `BRAVE_API_KEY`；取自环境的字段不会写回文件）；其余字段取内置默认值。
 
 （项目级两层的「项目根」= 2.3 节的锚定根——子目录启动共享上级项目的配置。）
 
@@ -799,7 +802,7 @@ session          → 运行时设置
 | `tool_output_display` | string | `"key"` | 工具过程输出显示档（2026-12-09 三态）：**full** 完整过程（≤50 行 + 8 KiB，超出打截断标记）/ **brief** 前 3 行 + 折叠标记 / **key** 关键链路（工具体 0 行、调用头单行摘要、diff 不展开——只留 `⏺ 头行 + 耗时`、状态行与最终回复；错误结果与 `/run` 强制至少 brief，报错永远可见）。**Ctrl+O** 循环切档即写盘（提示符与回合中都可按），`/config` 有同名项，热重载即时生效；非法值回落 key。完整输出始终可 `/last` 回看 |
 | `reasoning_effort` | string | `"auto"` | 推理强度（2026-12-06）：**auto**（首轮 high / 工具轮 low / 工具结果有报错后升 high / plan 模式每轮 high / 思考过头时提醒，写文件的那一轮不算；普通续轮单轮思考超过 8,000 token 当场中止并带提醒重发——2026-12-08 起，此前 10,000）/ `max`（不发参数，= 原行为）/ `high` / `low`；`/effort` 选择菜单或 `/config` 切换；非法值回落 auto。主循环每回合读、子代理每次 dispatch 读——会话中途换档即刻生效。仅对认 `reasoning_effort` 的模型生效（GLM-5.2+；其它网关 400 后本会话自动停用）。真模型基准（每档 3 次，2026-12-06）：auto 9/9 完成、max 6/9；中位墙钟 auto/max——修测试 28 s/30 s、优化 212 s/500 s（max 三次全部超时）、写模块 116 s/186 s。思考强度只在「调研空转」型任务上带来 2 倍以上，修 / 写类要再快得靠减少轮数——见 `scripts/bench/README.md` 与 TODO P46 |
 | `mcp_autostart` | boolean | `true` | 启动自动连接已配置的 MCP 服务器 |
-| `auto_fix` | boolean | `true` | 自动错误恢复（429/超时退避重试、溢出自动压缩）；关 → 错误直接进选择器 |
+| `auto_fix` | boolean | `true` | 自动错误恢复（429/超时退避重试、溢出自动压缩）；关 → 不重试，回合以一行红标签结束（**没有选择器**——它自 2026-11-13 起是死代码，`/config` 里「关（直接出选择器）」的文案过时） |
 | `auto_deep_compact` | boolean | `true` | 上下文压力下自动 LLM 提炼压缩（摘要+最近轮原文）；关 → 压力直落 φ 截断 |
 | `agent_loop_limit` | integer | `50` | 每回合 LLM 迭代上限（clamp 1..200）；到限预填「继续」 |
 | `context_window` | integer | `0` | 模型上下文窗口覆盖（tokens，0=按内置表估）。表外模型一律被按 32K 算（真窗口更大 → 会话被过早压缩）；表内但实际窗口更小的变体会撞 400——显式配置最准。提示符 % 与压缩梯子共用此口径（2026-11-15） |
@@ -823,7 +826,7 @@ session          → 运行时设置
 | `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` | — | Anthropic 后端凭据/网关 |
 | `BRAVE_API_KEY` | — | Brave 搜索 |
 | `ZIV_LLM_TIMEOUT_MS` | 180000 | LLM 请求**空闲**看护狗（距上一字节无数据才算超时；下限 1000） |
-| `ZIV_TTFT_TIMEOUT_MS` | 30000 | 首字节预算（预算随请求体伸缩；三连败入选择器；下限 5000） |
+| `ZIV_TTFT_TIMEOUT_MS` | 30000 | 首字节预算（预算随请求体伸缩；连败三次回合以红标签结束——不弹选择器；下限 5000） |
 | `ZIV_AGENT_TOOL` | 1 | `0`/`false` 关闭 agent 子代理工具 |
 | `ZIV_MCP_AUTOSTART` | 1 | `0` 关闭 MCP 启动自动连接 |
 | `ZIV_MCP_AUTOSTART_TIMEOUT_MS` | 3000 | 自动连接握手短预算 |
@@ -847,7 +850,7 @@ var ollama = llm.OllamaProvider.init(allocator, ollama_cfg);
 const provider = ollama.toProvider();
 ```
 
-数据库路径（`data/ziv.db`）、定时任务间隔（`task/cron.zig`）、工作记忆容量（`memory/working.zig` max_entries=50）、线程池并发（`e_growth.zig` logistic）均为源码级配置。
+数据库路径（经项目根锚定落在 `.ziv/memory.db` / `sessions.db` / `index.db`，见 §2.3；2026-12-09 对账更正：此前写作 `data/ziv.db`，该路径在源码里不存在）、定时任务间隔（`task/cron.zig`）、工作记忆容量（`memory/working.zig` max_entries）均为源码级配置。（同句曾列「线程池并发」——线程池已退役，见 §5.7。）
 
 ---
 
@@ -863,6 +866,10 @@ const provider = ollama.toProvider();
 | `USAGE.md` | 本文件 |
 | `TODO.md` | 待办事项 |
 | `docs/` | 专题文档（tui-architecture / ziv-project-root / harness-efficiency-plan / config-ux-design / bug-patterns / ziv-roadmap 等） |
+| `scripts/` | 开发脚本：`pty_suite.py`（54 个场景的 pty 端到端测试，TUI 行为改动的验收标准）、`bench/`（真模型效率基准：录制代理 / pty 驱动 / 沙盒 / 分析） |
+| `release.sh` / `deps/` | 出包脚本（多目标交叉编译）与 vendored C 依赖（sqlite3 / sqlite-vec / tree-sitter / utf8proc） |
+
+完整目录导览（含 git 跟踪状态、`.ziv/` 内部布局）见 `docs/repo-layout.md`。**注意：仓库没有 CI**——单测与 pty 套件都只在本地手跑。
 
 ### 7.1 源码结构（`src/`）
 
@@ -871,24 +878,24 @@ const provider = ollama.toProvider();
 | `llm/` | LLM 后端（Claude/OpenAI/Ollama、流式、压缩） |
 | `tools/` | 18 内置工具 + 注册器 + 权限 + 编排 + agent 派发（+ 会话笔记存储 notes_store） |
 | `agent/` | 子代理执行器（subagent）+ -p 一发模式（oneshot） |
-| `turn/` | 回合子系统：stream（流式+工具头）/ tools（执行+LastTools）/ history（压缩/计划锚点）/ ask（权限门）/ error_recovery |
-| `commands/` | 斜杠命令：dispatch（分发链）/ config_menu / history_cmds |
-| `session/` | session_store（sessions.db）/ model_switcher / memory_ops（提取/反思）/ input_history |
-| `hooks/` | M6 Pre/PostToolUse 外部钩子 |
+| `turn/` | 回合子系统：stream（流式+工具头）/ tools（执行+LastTools+显示档）/ history（压缩梯子、折叠、事实块、计划块、环境块；2293 行）/ ask（权限门）/ error_recovery |
+| `commands/` | 斜杠命令：dispatch（1675 行、37 分支的 `else if` 分发链）/ config_menu / history_cmds |
+| `session/` | session_store（sessions.db）/ model_switcher / input_history / **memory_ops**（7088 行：提取、反思、cron 任务体、`/memory` `/research` `/diagnose` 命令体） |
+| `hooks/` | 外部钩子：PreToolUse / PostToolUse（三个工具执行口齐全）+ Stop / PreCompact / SessionStart 生命周期钩子（仅 REPL）。**PreCompact 只覆盖 2/4 条压缩路径**（`turn/history.zig:339` 的 `compactHistoryKeep`；自动 φ 截断与 `/compact phi` 不触发，2026-12-09 对账）。**钩子失败语义是 fail-open**：PreToolUse 超时、非 0/非 2 退出、spawn 失败都放行，只有 `exit 2` 阻断——不要把它当安全边界 |
 | `mcp/` | MCP 客户端（stdio + HTTP） |
 | `skills/` | SKILL.md 加载器 + 工具门 |
-| `task/` | 线程池 / MPSC / 事件总线 / cron |
+| `task/` | MPSC / 事件总线 / cron（线程池已退役，见 §5.7） |
 | `storage/` | SQLite / 向量存储 |
-| `memory/` | 三层记忆 + 反思 + 提取 |
-| `knowledge/` | 知识图谱 + 搜索 |
+| `memory/` | 三层记忆 + 反思 + 提取 + 事实查重（fact_dedup） |
+| `knowledge/` | 知识图谱 graph + Web 搜索 search + 代码索引 code_index（FTS5） |
 | `runtime/` | 检测规则 / 监控 / 自诊断 / 决策链 |
 | `research/` | 优化研究引擎 |
 | `checkpoint/` | 文件快照 / 操作日志 / 回滚引擎 |
 | `math/` | pi/e/phi 算法 |
-| `util/` | 40+ 工具（lineinput 多行编辑器、menu、zivroot 锚定、uwidth utf8proc 宽度、treesitter、turn_clock 遥测、llm_watchdog…） |
+| `util/` | 50 个文件（lineinput 多行编辑器 + live-region 协议，5608 行、menu、zivroot 锚定、uwidth utf8proc 宽度、treesitter、turn_clock 遥测、llm_watchdog、env_context 会话环境块…） |
 | `tests/` | E2E（agent_e2e）+ 集成测试 |
-| `config.zig` | 五层配置层级 |
-| `repl.zig` | REPL + TUI v2 状态机 |
+| `config.zig` | 设置加载/保存（三层文件 + 环境变量兜底 + 默认值；见 §6.1） |
+| `repl.zig` | REPL + TUI v2 状态机 + 回合循环（压缩决策、错误恢复、工具批次 UI 循环）；3340 行，最近 60 笔提交有 21 笔动过——改它前先看 TODO P49 的结构结论 |
 | `system_prompt.zig` | 系统提示词（输出风格/工具清单动态生成） |
 
 ---

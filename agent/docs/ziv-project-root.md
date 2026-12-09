@@ -13,6 +13,13 @@
 - **存储共享**：memory.db / sessions.db / index.db / checkpoints /
   logs / traces / tasks / pending_extract / plan.md / input_history /
   skills（项目级）全部挂在锚点下——子目录会话与根会话同一套记忆。
+  **例外（2026-12-09 对账）**：后台任务日志 **`tasks/` 没有挂在锚点下**——
+  `src/tools/bg_tasks.zig:81` 与 `:215` 用的是 cwd 相对字面量
+  `.ziv/tasks/`，没走 zivroot。后果有两个：① 在子目录会话里跑后台任务，
+  日志落到 `sub/.ziv/tasks/`，并因此在子目录里**造出一个新的 `.ziv`**，
+  下次就近锚定就永久指向它，与根目录的记忆/会话/索引静默分家；
+  ② 日志文件名只含进程内从 1 起的任务 id（`:46`）、覆盖写、从不删除，
+  重启后任务 #1 会盖掉上一会话任务 #1 的日志。未修，登记在 TODO P49。
 - **cwd 不变**：Bash/工具仍在用户所在目录执行（不 chdir）；会话行的
   cwd 列记录真实 cwd，/resume 展示可区分。
 - **路径安全**（不发生错误操作的前提，已核实）：代码索引与检查点存的是
@@ -27,6 +34,8 @@
 探测 `.ziv`，最多到文件系统根）；静态保存锚点；`sub(buf, "memory.db")`
 生成锚点相对路径。28 处字面 `.ziv/...` 站点全部改走 zivroot（含
 memory_ops 的 PENDING_DIR、skills 的项目根、dispatch 的 plan.md）。
+（2026-12-09 对账：并非「全部」——`tools/bg_tasks.zig:81`、`:215` 的
+`.ziv/tasks` 仍是字面量，见上节「例外」。）
 
 ## 明确不做
 

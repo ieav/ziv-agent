@@ -1,5 +1,7 @@
 # Windows 支持可行性分析（2026-10-30，仅分析未实施）
 
+> **状态更新（2026-12-09 对账）：本文的「仅分析、暂不动」已过时**——Windows 移植已于 **2026-11-12 落地**（交叉编译、Job Object 进程治理、PowerShell 引用、控制台 VT/UTF-8 初始化分别见 `src/util/wincompat.zig`、`winproc.zig`、`shell_quote.zig`、`termio.zig`），`release.sh` 出包含 Windows 目标，使用说明见 USAGE §10「Windows 支持（beta）」。下文保留为立项前的评估快照；文中的「待拍板决策」以 USAGE §10 为准。
+
 > 状态：**已记录，暂不动**。本文是评估快照，动工前按 L1→L5 顺序出实施计划。
 
 ## 一、现状盘点

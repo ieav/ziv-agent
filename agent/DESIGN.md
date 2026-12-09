@@ -24,14 +24,16 @@
 | 项目根锚定（子目录共享上级 .ziv） | S15：横幅提示 + 根记忆子目录可见；docs/ziv-project-root.md |
 | MCP 启动自动连接（mcp_autostart） | 配置即连，ZIV_MCP_AUTOSTART=0 可关 |
 | Skill 工具门（tools: 声明强制） | 真机：声明 FileRead 的 skill 请求 Bash 被拒→收敛纯文本 |
-| harness 效率批次计划与迭代队列 | docs/harness-efficiency-plan.md（M1/M2/M3 done，M4-M7 排期） |
-| tree-sitter 战略位（方案已定待开工） | 里程碑 1=编辑后语法校验 → 2=符号索引 → 3=按需语法 |
+| harness 效率批次计划与迭代队列 | docs/harness-efficiency-plan.md（2026-12-09 对账：M7 `-p` 与 M6 Hooks 已于 2026-11-08 完成、M4 后台化明确延期、M5 Workflow 仍是 spike——此前写的「M4-M7 排期」已过时） |
+| tree-sitter 战略位 | 里程碑 1（编辑后语法校验，六语法）**已完成**（2026-11-08，`util/treesitter.zig` + `deps/tree-sitter/`）；里程碑 2（符号索引进 FTS5）、3（按需语法加载）未做。2026-12-09 对账：此前写「方案已定待开工」已过时 |
 | 记忆修复批次（2026-11-27）：注入即续期 + 首条消息注入 + 按问题检索 + 关键事实全覆盖 + ToolRecall / SessionNotes | docs/memory-fix-plan.md：单测 476 pass / 5 skip，pty 29/29（新增 S28/S29）；schema 未动 |
 | 记忆修复续批（2026-11-27）：事实查重+ 分窗提取覆盖完整对话 + `/memory` 子命令与置顶 + 用户层（跨项目）+ 多窗口可见性修复 | docs/memory-fix-plan.md §6：单测 492 pass / 5 skip，pty 30/30（新增 S30）；schema 未动（置顶复用 `scope` 列） |
 | 记忆修复批的代码审查与再修（2026-11-27）：审查查出 /skill reload 越界 panic、截断回复丢档、查重丢真事实等；修复后二次复审又查出修复引入的回归并再修 | docs/memory-fix-plan.md §7（含 §7.8 二次复审）：单测 504 pass / 5 skip，pty 33/33（新增 S31-S33）；schema 未动 |
 | 记忆修复批的三～五轮复审与再修（2026-11-28）：Linux / Windows 的存档目录 iterate、提取回复按窗解析、查重不丢符号、重试链有界且认时间、积压按旧 → 新入库、旧存档的改口不覆盖新说法、同义否定各留一行、单位首字母大小写保留 | docs/memory-fix-plan.md §7.9–§7.12 + §8（按代码的现状逻辑）：单测 559 pass / 5 skip（564），pty 34/34（新增 S34）；schema 未动；真模型行为与 Linux / Windows 实跑未验证 |
 | 效率批 P46（2026-12-06）：推理强度按轮次分配（`/effort` 菜单，auto 默认）+ 思考护栏 + 思考 token 观测 + 账户并发退避 + 断流重试 + 时长显示分级；真模型效率基准入仓 | scripts/bench/（README 含纪律与边界）；强度/护栏判定为请求的纯函数（2026-12-06 结构重做）+ 思考护栏流式截断（重复验证每档 3 次：auto 9/9、max 6/9）；pty S36–S49；TODO P46（基线 / 对照 / n=3 重复验证、闭环复查记录） |
 | 效率批 P47（2026-12-08）：工作流 RCA——ziv 自身开销可忽略，慢在轮数 × 首 token 与生成量；第一批 ziv 侧改动：会话环境块（system 末块 + 逐回合 git 尾注，子代理同带）、Bash 目录护栏、读上限 1000 行 / 46 KiB 与工具输出 48 KiB、Grep 上下文行、工作法提示（一轮拿齐 / 验证收敛）、截断阈值 8,000；顺带修单文件 Grep 永远无命中 | util/env_context.zig（仓库可控文本清洗、git 调用带 fsmonitor 关闭——自审后修）；单测 595 pass / 5 skip；pty S49–S54；TODO P47（含 178 s 跑偏的更正：模型自填 working_directory）；真模型 n=3 验证待跑 |
+| 显示与活性批 P48（2026-12-09）：工具输出显示档三态（full / brief / **key**，默认 key 关键链路；Ctrl+O 循环切档即写盘，`/config` 同名项，热重载即时生效；错误结果与 `/run` 至少 brief）、状态行 spinner 帧、退避等待走状态行（账户并发 5/15/30/60 s 等待可视可取消；TTFT 重试的裸 sleep 换可中断）、自动提炼压缩期间状态行声明 | turn/tools.zig（`tool_display` 三态）+ turn/stream.zig + repl.zig `waitInterruptible`；单测 598 pass / 5 skip（603）；真二进制 pty 冒烟（Ctrl+O 三连切档落盘、重启读回、`/config` 项、key 档 `/run` 抬升）；spinner / 退避状态行的真模型观感未验；TODO P48 |
+| **结构体检（2026-12-09，只查不改）**：本表 v3 的三处承诺已与代码不符，详见行内更正——§四 的四选项错误选择器自 `238b204`（2026-11-13）起无生产调用方；§二 的 ThreadPool 已被按批次 `std.Thread.spawn` 取代（二进制零符号）；§五 的「repl ≤ 2000 行」验收达成后回涨到 3340 行，且抽出物 `session/memory_ops.zig` 长到 7088 行。其余结论（单模块无分层约束、下层反向依赖 repl.zig、无 CI）登记在 TODO P49 | 锚点：turn/error_recovery.zig:70（DEAD CODE NOTICE）、tools/orchestration.zig:77、`git log --oneline -60 --name-only`（repl.zig 21/60 笔）、build.zig:58（唯一 root module）、`nm zig-out/bin/ziv` |
 
 **v3 原表（承诺兑现核对，保持不变）：**
 
@@ -41,9 +43,10 @@
 | §一 向量旋转编码（RoPE 启发） | 嵌入旋转存储 | ✅ 已实现并实证裁决（P5）：全局同构旋转对 cosine 排序零影响（正交变换，逐对断言锁定），不翻存储格式；检索质量实际收益由 stem-lite 屈折归并达成（MRR 对比胜出）。裁决依据留档于 embedding 离线对比测试 |
 | §一 知识图谱 π 周期扫描 | π 周期巡检 | ✅ P5：scanHealth（孤立节点/断边）+ cron π 小时 + /knowledge 报告 |
 | §一 经验回放采样 | π-均匀回放 | ✅ P5：piSample（π 抖动全史跨度采样）喂反思与 LLM 提示，窗口 20→256 |
-| §二 异步任务系统 | MPSC/线程池/事件总线/cron | ✅ 全落地且已接线（含回合中排水） |
-| §三 运行时检测 7 规则 | 规则框架 + 监控 | ✅ 落地，且按证据治理：无数据源规则已删、速率告警改真实 429 驱动——规则数与设计不同是有意为之 |
-| §四 错误处理与用户反馈 | 分类分析 + 编号建议 + 用户选择 | ✅ P4 补完交互半边：四选项选择器（重试/压缩后重试/换模型/忽略）+ 自动修复梯子（429/网络退避、溢出自压缩、TTFT 重试统一收口）+ /config 开关 |
+| §二 异步任务系统 | MPSC/线程池/事件总线/cron | ✅ 落地，但**线程池已退役**（2026-12-09 对账）：`task/thread_pool.zig` 只剩 `task/mod.zig` 的 re-export 与测试收集，二进制里零符号——工具批次自 P4 起每批 `std.Thread.spawn` + detach（tools/orchestration.zig:77 注释）；MPSC 用于流式事件泵与通知收件箱，cron 由提示符循环与回合空闲片排水 |
+| §三 运行时检测 7 规则 | 规则框架 + 监控 | ✅ 落地，且按证据治理：无数据源规则已删、速率告警改真实 429 驱动——规则数与设计不同是有意为之。监控**线程**（`RuntimeMonitor.start/monitorLoop`）从未启动（二进制零符号）；规则实际由 60 s 健康检查 cron 驱动 `runChecks`（session/memory_ops.zig:1713） |
+| §四 错误处理与用户反馈 | 分类分析 + 编号建议 + 用户选择 | ⚠️ **半边已拆**（2026-12-09 对账）：自动修复梯子仍在（429/网络退避、溢出自压缩、TTFT 重试统一收口 + `/config` 开关）；**四选项交互选择器自 `238b204`（2026-11-13）起没有生产调用方**——错误面改为「一行红标签 + Esc 撤回输入」，`selectorEligible/offerMenu` 保留为死代码（turn/error_recovery.zig:70 的 DEAD CODE NOTICE 写明重新接线时须先 `regionBegin` 重 arm region）。USAGE 与 `/config` 文案里「关掉自动修复会弹选择器」的说法已过时 |
+| §五 项目结构 | 目录骨架 | ✅ 且超出，但**一次性验收已回涨**：2026-11-06 拆分时 repl.zig 7103 → 1835 行（验收 ≤ 2000）；2026-12-09 复查为 **3340 行**（最近 60 笔提交里 21 笔动过它），同期抽出的 `session/memory_ops.zig` 长到 **7088 行**（135 个顶层函数，其中约 3000 行是测试）、`util/lineinput.zig` 5608 行。拆分没有护栏，巨石换了个文件继续长 |
 | §五 项目结构 | 目录骨架 | ✅ 且超出：mcp/ skills/ turn/ session/ commands/ knowledge/——repl 巨石 7103→2004 行，十模块各安其位 |
 | §六 多模型切换 | 三后端运行时切换 | ✅ 且超出：keep-alive 重试、TTFT 三重试、流式全路径 |
 | §七 权限系统 | 6 模式 6 步管道 | ✅ 且超出：auto 分类器 + 缓存 |
@@ -888,6 +891,10 @@ pub const RuntimeMonitor = struct {
 
 ## 四、错误处理与用户反馈
 
+> **实现现状（2026-12-09 对账，优先于本节原文）**：本节是原始设计稿。实际错误面分两层——
+> - **自动层（在用）**：`turn/error_recovery.zig` 的退避策略（429/网络类 1 s/2 s × 2；账户并发 429+1302 走 5/15/30/60 s 专用梯子）+ TTFT 首字节三重试 + 溢出先压缩再重试；`auto_fix` 关掉则不重试。
+> - **交互层（已拆）**：下图的「搜索知识库 / 联网分析根因 / 生成 1–4 个方案 / 用户选择」从未按此实现；曾经有过的四选项选择器自 `238b204`（2026-11-13）起无生产调用方，现状是回合以一行红标签 `[API Error: … — 当前模型: …]` 结束，下一步（Esc 撤回重发、`/model` 换模型、`/compact`）由用户自己发起。死代码保留位置与重新接线的注意事项见 `error_recovery.zig:70`。
+
 ### 错误反馈流程
 
 ```
@@ -1015,6 +1022,27 @@ fn analyzeError(repl: *Repl, err: *const TaskError) ErrorAnalysis {
 ---
 
 ## 五、更新后的项目结构
+
+> **实现现状（2026-12-09 对账，优先于下方原始树）**：下面的目录树是立项时的设计稿，与实际出入很大——
+> **树里不存在**的：`memory/semantic.zig`、`knowledge/extractor.zig`、`knowledge/updater.zig`、`embedding/`、`task/scheduler.zig`、`task/task_types.zig`、`runtime/diagnostics.zig`、`runtime/fix_engine.zig`、`repl/`（error_handler / progress_reporter / choice_prompt）、`storage/migrations.zig`、`storage/json_store.zig`、`http/`、`cli/`、`util/arena.zig`、`data/migrations/*.sql`、`data/prompts/*`；工程名也早已不是 `zage`。
+> **实际有而树里没有**的：`turn/`（stream / tools / history / ask / error_recovery）、`session/`（session_store / model_switcher / input_history / **memory_ops**）、`commands/`（dispatch / config_menu / history_cmds）、`mcp/`、`skills/`、`hooks/`、`rules/`、`research/`、`llm/effort.zig`；工具是 18 个内置（`tools/registry.zig` 的 `default_tools`）+ MCP 动态注册，不是「12 工具」。
+> **真实目录与每个文件的职责**以 `docs/repo-layout.md` 与 USAGE §7.1 为准。下表是 2026-12-09 的量测（`git ls-files` + `wc -l`）：
+>
+> | 目录 | 行数 | 备注 |
+> |---|---|---|
+> | `util/` | 13,170（50 文件） | 其中 `lineinput.zig` 5608 行：编辑器 + live-region 协议 + RegionWriter + 补全弹层 + 粘贴折叠 + 历史搜索 |
+> | `tools/` | 7,736（32 文件） | 权限管道 `auth_mode.zig`、编排 `orchestration.zig`、子代理派发 `agent_dispatch.zig` |
+> | `session/` | 8,353（4 文件） | **`memory_ops.zig` 7088 行**：提取 / 反思 / cron 任务体 / `/memory` `/research` `/diagnose` 命令体 |
+> | `llm/` | 5,043（10 文件） | 三后端 + 流式 + 压缩 + 推理强度 |
+> | `turn/` | 4,308（5 文件） | `history.zig` 2293 行：折叠 / 压缩梯子 / 事实块 / 计划块 |
+> | 根（`repl.zig` 等 4 文件） | 4,985 | **`repl.zig` 3340 行**：提示符循环 + 回合循环 + 压缩决策 + 错误恢复 + 工具批次 UI 循环 |
+> | `commands/` | 2,820（3 文件） | `dispatch.zig` 1675 行：37 分支的 `else if` 命令链 |
+| `memory/` `mcp/` `knowledge/` `runtime/` `agent/` `checkpoint/` `task/` `storage/` `hooks/` `skills/` `rules/` `research/` `math/` | 合计约 13,800（53 文件） | — |
+| `tests/` | 1,562（2 文件） | e2e + 集成 |
+>
+> **结构层面的三个事实**（决定上面这些数字为什么会长回来，详见 TODO P49）：① 整个 `src/` 是**单个 Zig module**（build.zig:58），目录之间随便 `../` 互引都合法，量出 40 多组目录级循环依赖；② 下层反向依赖 `repl.zig`——`turn/ask.zig`、`turn/history.zig`、`commands/*`、`session/memory_ops.zig` 经 `repl_mod` 取 `ModelSwitcher`（其实定义在 `session/model_switcher.zig`）、`settings_fp_baseline`、`reloadRulesBlock` 等 13 个符号；③ 仓库**没有 CI**，598 个单测 + 54 个 pty 场景只在本地手跑。
+
+### 原始设计稿（2026 年初，仅作愿景参照）
 
 ```
 zage/

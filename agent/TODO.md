@@ -732,3 +732,131 @@ LLM 空闲看门狗 180s（`ZIV_LLM_TIMEOUT_MS`）+ TTFT 30s 子预算，`shutdo
 - 流式期间用户持续打字时 tick 不触发、状态行暂不刷新（既有行为，打字本身就是活信号）
 - 压缩的同步 LLM 调用无法动画（只静态提示）；要动画需把压缩搬进 worker，超出本批
 - 工作区同时压着 P47 未提交改动（repl.zig/bash.zig 等同文件）——提交时按问题拆分需要 `git add -p` 级精度或合并提交，用户裁定
+
+## P49（2026-12-09 登记）结构体检——框架层面的弊端盘点 —— ⬜ 待裁定（只查不改，代码一行未动）
+
+**背景**：用户要求从框架/结构上检查整个项目有没有大弊端，先查不改；文档落后于代码的，当场更正文档。量测口径：`git ls-files` + `wc -l`（163 个 .zig 文件，61,355 行）、`@import` 关系图、`nm zig-out/bin/ziv` 符号表（Debug 构建，判断哪些代码真的进了二进制）、`git log -60 --name-only`（变更热点）。**四路深挖（并发/所有权、后端重复度、SQLite 治理、hooks 覆盖）的子代理报告没有回传，以下只写我自己核实过的；未核实的单列在末尾。**
+
+### 结论一览（按「是不是大弊端」排序）
+
+| # | 弊端 | 量测 | 量级 |
+|---|---|---|---|
+| 1 | **拆分没有护栏，巨石换文件继续长** | repl.zig 1835（11-06 验收 ≤2000）→ **3340**；`session/memory_ops.zig` **7088**；`util/lineinput.zig` 5608；`commands/dispatch.zig` 1675；`turn/history.zig` 2293。最近 60 笔提交 repl.zig 被动 21 笔（35%） | 大 |
+| 2 | **没有 CI** | 仓库零 workflow / Makefile；598 个单测 + 54 个 pty 场景只在一台 Mac 上手跑；发布物覆盖 mac / Linux musl / Windows 三平台 | 大 |
+| 3 | **整个 `src/` 是单个 Zig module，没有分层约束** | build.zig:58 只建一个 `root_mod`；目录级循环依赖 40+ 组；下层反向 import `repl.zig` 的有 6 个文件 | 根因 |
+| 4 | **回归保护偏斜在最常改的代码上** | `commands/` 2820 行 / 3 个 test；repl.zig 3340 行 / 3 个；dispatch.zig 1675 行 / 1 个。对照：util 156、tools 84、lineinput 一个文件 53 | 中大 |
+| 5 | **文档描述落后于代码**（已更正，见下） | 错误选择器、线程池、配置层数、DESIGN §五 目录树、repl 行数、pty 场景数 | 已处理 |
+| 6 | 退役 / 死代码不清 | 约 3000 行整文件没进二进制（不含测试）+ 选择器等局部死代码 | 小 |
+
+### 1. 拆分回涨的细节
+
+- `repl.zig` 的 `run()` 同时负责：提示符循环、settings/hooks/rules 热重载、回合循环、上下文压力与三处提炼压缩决策、错误恢复与退避、工具批次 UI 循环、退出收尾。P48（显示档）又往里加了七八十行——**沿用既有写法最省事，这正是它会一直长的原因**
+- `session/memory_ops.zig`：文件头自述是「从 repl.zig 抽出的 reflection/extraction 簇」，实际装了会话事实提取、反思与后台收件箱、cron 任务体、`/memory` `/research` `/diagnose` 命令体；135 个顶层函数，`test` 从 4037 行起（约 3000 行是测试，生产代码约 3700 行）。命令体放在 session 层是职责错位
+- `util/lineinput.zig`：编辑器、live-region 协议（regionBegin/Status/PrintLine/Freeze、modalEnter/Exit）、RegionWriter、斜杠补全弹层、粘贴折叠、历史搜索，同一个文件
+- 重复块：「Esc 中断 → 撤回输入」（`regionEnd` + `on_takeback` + `recall_text` + `prefill_*`）在 repl.zig 有 **4 份**（:1885 / :1913 / :1970 / :2107），第 2 份是 P48 照既有写法加的
+
+### 2. 分层的具体断点
+
+- **下层 → `repl.zig`**（6 个文件、13 个符号；2026-12-09 二次更正：首稿写 9 个，是把 import `config.zig` / `system_prompt.zig` 的也数了进来——`agent/oneshot.zig`、`session/model_switcher.zig`、`session/session_store.zig` 并不依赖 repl.zig）：`turn/ask.zig:14`、`turn/history.zig:19`、`commands/config_menu.zig:17`、`commands/dispatch.zig:52`、`session/memory_ops.zig:35` 都写 `const ModelSwitcher = repl_mod.ModelSwitcher`——而这个类型**定义在 `session/model_switcher.zig:14`**，repl.zig:35 只是 re-export（注释自己写着「re-export: memory_ops/config_menu alias via repl_mod」）。另取 `settings_fp_baseline`（ask.zig、dispatch.zig、config_menu.zig）、`reloadRulesBlock`、`reapplySystemPromptIfNeeded`、`findMcpSession`、`connectMcpServer`、`traceStepSummary` / `traceHeaderSummary`、`printHelp`、`printKnowledge`、`pushSkillsToPopup`、`effectiveContextCeiling`（均在 dispatch.zig）。后果：`ModelSwitcher` 所在的 session 层测试离不开最上层的 repl.zig；`settings_fp_baseline` 这个全局被 5 处写（dispatch.zig:815/829、config_menu.zig:28/724、ask.zig:77/276）、repl.zig:1140 读
+- **util → 上层**：`util/env_context.zig:21-22` import `tools/bash.zig`、`tools/dir_tree.zig`；`util/attachment.zig:14` import `task/mod.zig`。lineinput.zig 的注释还写着「layering：util 层不 import turn 层」——这条线已经在 env_context 处破了（P47 引入）
+- **其他逆向边**：`llm/effort.zig:36` → `tools/registry.zig`（llm ⇄ tools 成环，反向 8 条）；`tools/agent_dispatch.zig:21` 与 `rules/ziv_md.zig:28` → `agent/subagent.zig`
+- `commands/dispatch.zig` 是 37 分支的 `else if (std.mem.startsWith…)` 链；命令名与说明另存 `util/slash_commands.zig`，那边的测试只查表自身完整性，**不查两处是否一致**（今天人工比对是一致的，`exit/new/q/reset/h` 是别名）
+
+### 3. 没进二进制的代码（`nm` 零符号，非推断）
+
+- 整文件：`task/thread_pool.zig`（164 行，工具批次已改按批 `std.Thread.spawn`，`tools/orchestration.zig:77` 注释）、`runtime/error_handler.zig`、`runtime/rules.zig`、`util/{shell_quote,path,string_utils,memoize,semver,lockfile,http_client,tempfile,subprocess,platform,binary_check}`、`storage/{vector,sqlite_c}`、`memory/types.zig`、`mcp/probe_real.zig`、`math/constants.zig`
+- 局部：`turn/error_recovery.zig` 的 `selectorEligible` / `offerMenu`（:70 的 DEAD CODE NOTICE，自 `238b204` 无调用方）；`runtime/monitor.zig` 的 `start` / `stop` / `monitorLoop` / `stats`（监控线程从未启动，规则由 `memory_ops.zig:1713` 的 cron 健康检查驱动 `runChecks`）
+- Windows 专用分支（`util/wincompat.zig`、`util/winproc.zig`）在 mac 构建里零符号属正常
+
+### 4. 今天更正的文档（代码未动）
+
+- `DESIGN.md`：对账表 §二 / §四 / §五 三行改为实际状态；新增 P48 行与「结构体检」行；§四、§五 各加「实现现状」块（§五 原始树标为「原始设计稿」，列出不存在的 16 项与漏掉的 9 个目录）
+- `USAGE.md`：§交互式配置、`auto_fix` 行、`ZIV_TTFT_TIMEOUT_MS` 行的「选择器」说法；§6.1「5 层配置源」→ 三层文件 + 环境变量兜底 + 默认值（`config.zig:4` 自述 cli_args / session 层从未实现）；§5.7 ThreadPool 标退役；§7.0 补 `scripts/`、`release.sh`、无 CI 提示；§7.1 多行补全
+- `docs/repo-layout.md`：pty 场景 34 → 54、补 `scripts/bench/`、session / turn / commands / knowledge / task 行补全
+- `docs/tui-architecture.md`：顶部加状态块（§1 是立项前的现状、modalEnter/Exit 实际在 `util/lineinput.zig:1952/1956`）
+- `docs/ziv-roadmap.md`：状态表下加复查块（P1 阈值回涨、P4 选择器已拆）
+
+### 待裁定 / 待做
+
+- **代码侧过时文案**：`commands/config_menu.zig:73` 与 `:93` 仍写「关（直接出选择器）」「关=弹出选择器人工决定」——是代码，本批没动
+- 护栏候选（择一即可，都很便宜）：① `zig build test` 里加一条「下层不得 import repl.zig / util 不得 import tools|task」的 import 图测试；② 把 `ModelSwitcher` 等改为直接从 `session/model_switcher.zig` 取，repl.zig:35 的 re-export 删除；③ GitHub Actions：三平台 `zig build` + `zig build test`
+- `memory_ops.zig` 拆分候选边界：命令体（`/memory` `/research` `/diagnose`）→ `commands/`；cron 任务体 → 留在 session；提取 / 反思 → `memory/`
+- Esc 撤回四份 → 一个 `takebackOnInterrupt()` 助手
+- dispatch ↔ slash_commands 一致性测试
+
+
+### 续：四路深挖报告（2026-12-09 晚到）—— 真·缺陷清单（代码未动，按严重度）
+
+四路子代理（并发/所有权、主循环单体、子系统、文档对账）的报告在首稿发出后才回传。**下列标 ✅ 的 10 条我自己读码复核过，全部属实**；其余为子代理读码结论，未逐条复核（标 ○）。全部是静态读码，没有一条实跑复现过。
+
+**A. 内存与并发**
+
+1. ✅ **`llm_watchdog` 释放后仍被请求线程写**（`util/llm_watchdog.zig:211-218`、`:230-243` 对 `:98-100`）：看门狗在 kill 路径 `shutdownFd` 之后立刻 `destroy(s)` 返回；请求线程的读随之失败、栈展开执行 `defer wd.finish()` → 对已释放的 State 写 `done`；`wd.firstByte()` 同理。**每次 Esc 取消、每次空闲超时强杀都走这条路**。文件头「no use-after-free window」只对正常完成路径成立。修法：State 改由请求线程释放（看门狗只置标志），或延迟一个 tick 再 destroy
+2. ○ **`subagent.run` 三处无界泄漏**（`agent/subagent.zig:231` 每轮响应的 DOM arena 从不释放——`:251-255` 注释说「结束时回收」，run 末尾没有；`:607-611` 工具输出 dupe 后原串不释放；`:298-304` 历史里的 tool_result content 不释放）。粗估 10 个子代理 × 20 轮 × 每轮读一个 50 KiB 文件 ≈ 每次 dispatch 泄 20 MB 量级；全局 `smp_allocator` 无泄漏检测，所以一直是静默的。注意 `:303` 的 `dupe(tu.id) catch tu.id` 兜底指向 DOM——修泄漏时会变成悬垂，要一起改
+3. ✅ **SQLite 以 `-DSQLITE_THREADSAFE=0` 编译**（`build.zig:71`、`:114`），而 `knowledge/code_index.zig:37-39` 的单连接被并行 FileRead 在工具线程上写（`tools/file_read.zig:151`）、同时主线程在工具阶段跑 cron 的 SQLite 任务（`repl.zig:2505`）——项目自己写的「DB 写永不出主线程」契约（`memory_ops.zig:3070`）被打破。实际崩溃概率未测
+4. ○ `session/memory_ops.zig:3222` 的 `reflect_inflight: bool` 被 detached 反思线程写、主线程读写，非原子（后果：单飞闸多放/少放一次）
+5. ○ `util/html_md.zig:168`、`:254` 的静态缓冲被并行的 WebFetch 共用（`registry.zig:542` 标 always-concurrency-safe）——输出会串
+6. ○ `llm/provider.zig:218-243` 的错误详情是**进程级单槽**（有锁但无归属）：后台提取/反思线程的报错会覆盖主线程要显示的网关原因
+
+**B. 安全 / 权限语义**
+
+7. ✅ **auto 模式分类器 fail-open**（`tools/classifier.zig:71` `catch .allow`）：LLM 分类不可达或无回复时，灰区写操作**被放行**。`turn/ask.zig:319-321` 写着「Fail CLOSED」的那段挂在不可达分支上（`classify` 永不返回错误）。同一决策还有第二份实现（`auth_mode.zig:169-189`）。修法：`catch` 改 `.ask`、删掉一份实现、加故障注入测试
+8. ✅ **钩子也是 fail-open**（`hooks/hooks.zig:90-101`、`:191`）：PreToolUse 超时按非阻断处理，非 0 / 非 2 退出与 spawn 失败都放行，只有 `exit 2` 阻断
+9. ○ ○ **`agent` 工具在 auto 模式下 `write:true` 恒等于只读**：`tools/agent_dispatch.zig:243-244` 把 auto 降级成 default，写操作落到 ask，而无头路径 ask 即拒（`subagent.zig:600-602`）；`ziv -p`（`oneshot.zig:86-94`）不降级。同一个模式在三种执行上下文里两种语义，且与工具描述（`repl.zig:992`「writes/Bash allowed」）不符
+10. ✅（零引用交叉核实）**子代理 / `-p` 路径没有检查点快照、不进 op_log**（`subagent.zig:568-614`，全文件无 `trackEdit` / `op_log` 引用）：`-p` 在 bypass / accept_edits 下真写文件，但 `/rewind` 回滚不了、ToolRecall 取不回。四条工具执行入口（REPL 回合 / `/run` / 子代理 / `-p`）的权限门、Pre/Post 钩子、快照、op_log 覆盖面各不相同
+
+**C. 数据丢失 / 配置**
+
+11. ✅ **会话转录静默丢失三处**（`session/session_store.zig`）：`:185-187` 先推进 `persisted = seq` 再 `COMMIT catch {}`，提交失败的消息不再重试；○ `:136` `BEGIN catch return` 无日志，上次事务没关掉时本会话后续 flush 全部静默失效；○ `:252` `/clear` 时 `insertSession` 失败直接 return，新对话走「历史变短」分支删掉旧会话消息后覆盖
+12. ○ **配置损坏静默清空安全设置**：`config.zig:132-134`、`:200-210` settings.json 损坏 / 超 1 MiB 时整文件静默丢弃——deny_rules、ask_rules、hooks 全部失效且无日志；`:569-646` 保存是全程 `catch {}` 的手写拼接（仅 OOM 会出坏文件）
+13. ○ **权限模式「(已保存)」可能没保存**：`dispatch.zig:814/828`、`ask.zig:75` 的 `saveSettings catch {}` 之后照常打印已保存——用户收紧到 plan / default 但未落盘，下次启动回到更宽松的模式
+14. ✅ **`api_keys.ollama_host` 只写不读**：`config.zig:634` 写出，`:300-306` 的解析没有这一项——在 settings.json 里改它永远不生效（/config 菜单那条路径另算）。首稿里我写「Settings 解析/保存对称」是错的，只核对了顶层字段
+15. ○ `saveSettings` 整文件从 struct 重建，用户手写的未知键在下一次任何保存时被清掉；而 `appendAllowRuleAtPath`（`:685` 起）对同一文件却是「其他键原样回写」
+16. ✅（代码事实）**`/style` 与 Ctrl+T 落盘后不刷新热重载基线**（`dispatch.zig:143-157` `applyOutputStyle`）：7 个 `saveSettings` 调用点里 6 个跟了基线刷新，它没有。○ 推演后果（未实跑）：`/model X`（不落盘）后 `/style concise` → 下个提示符指纹不等 → `repl.zig:1140-1144` 把模型回卷到默认模型并打印「settings reloaded」
+
+**D. 持久化与路径**
+
+17. ✅ **`.ziv/tasks/` 绕过项目根锚定**（`tools/bg_tasks.zig:81`、`:215` 用 cwd 相对字面量）：子目录会话会在子目录造出新的 `.ziv`，此后就近锚定、与根目录的记忆/会话/索引静默分家；○ 日志文件名只含进程内从 1 起的 id（`:46`）、覆盖写、不删除——重启后跨会话覆盖
+18. ○ **没有 schema 版本化**：4 个库、4 个建表点（`storage/database.zig:108-216`、`session_store.zig:62-86`、`code_index.zig:62-80`、`vec_dedup.zig:23`），无 `PRAGMA user_version`、无 ALTER——「迁移」= `CREATE TABLE IF NOT EXISTS`，已有库无法演进列（DESIGN 里反复出现的「schema 未动」「复用 scope 列」是它的后果）；`database.zig:190-215` 的去重块每次启动都跑并取写锁；`:84` 出错走 `std.debug.print`，TUI 下看不见
+
+**E. 扩展点与后端**
+
+19. ✅ **PreCompact 钩子只覆盖 2/4 条压缩路径**（仅 `turn/history.zig:339` 的 `compactHistoryKeep`；自动 φ 截断与 `/compact phi` 不触发），而 `:337-338` 与 `hooks.zig:415-416` 的注释都说「挂在本函数单点即全覆盖」
+20. ○ `ToolSearch` 只查内置表（`tools/tool_search.zig:8`），搜不到 MCP 工具、ToolRecall、ScheduleWakeup；`registerDynamic` 无法声明交互性，需要 TTY 的 MCP 工具会进 worker 线程；MCP 只读工具默认 `read_only=false`，plan 模式会拒掉它并显示「write operations are blocked」；带 pattern 的权限规则只认 `command` / `path` 两个参数名
+21. ○ 三个 LLM 后端约半数代码是复制（claude 303 行非测试代码里 193 行与 openai 相同）且已漂移：Ollama 没有 cancel_fd、TTFT 映射、keep-alive 重试、「200 但零数据」检测；`reasoning_effort` 只有 openai 发；思考护栏在 claude / ollama 恒不触发；`countTokens` 三套口径。新增一个后端要改 ≥9 个文件、5 处独立的 provider 构造
+22. ○ `openai.zig:24` 的 `effort_rejected` 是进程级且换模型不复位：网关拒过一次后整进程停发该参数
+23. ○ 重试策略靠在错误文案里找子串 `"1302"` / `"并发"`（`error_recovery.zig:52-54`）决定等 110 秒；日志、trace、工具调用之间没有公共关联键，trace 粒度到批不到调用
+
+### 续：结构层面的补充（子代理报告）
+
+- `repl.run()` 实测 **2531 行**（`repl.zig:368-2898`，占全文件 76%），322 个局部声明、59 个 `defer`（其中 39 个在函数作用域，LIFO 顺序承重且相隔数百行）、最深嵌套 10 层、约 40 项职责。压缩梯子策略、错误恢复接线、工具两阶段门控都留在 run() 里，尽管 `turn/history.zig`、`turn/error_recovery.zig`、`tools/orchestration.zig` 已有对应模块——**模块抽走了，编排没抽**
+- 重复块比首稿统计的更多：Esc 撤回 ×4、单块 user 消息入史 ×6、深压调用序列 ×3、退出序列 ×3（**已漂移**：`/quit` 有「N 条排队消息未发送」提示 `dispatch.zig:285-287`，Ctrl-D 没有 `repl.zig:1251-1265`）、模式切换链 ×3
+- system 消息是**无类型的文本块包**，块的身份是 `(ptr, len)`（`history.zig:1282-1381`），repl.run 里有 10 个独立槽位变量（`:742-842`）；/clear、/resume、热重建 system prompt 各有一份手写清单（`repl.zig:819-836`、`dispatch.zig:957-992`、`repl.zig:3244-3250`），注释里记录了至少 4 起「丢块」回归
+- `ReplCtx` 59 个字段（54 个指针）指向 run() 的局部变量；`lineinput.zig` 有 58 个模块级可变全局
+- dispatch 与命令目录已漂移的点：目录大小写不敏感而 dispatch 只有 quit 不敏感（`/HELP` 高亮为已知命令却回 Unknown）；`/mode` 目录无参数形状而 dispatch 接受 `/mode <name>`；`/mcp` `/agents` `/style` `/diagnose` 四个前缀臂会吞掉未知命令
+- repl.zig 的 80 个 import 里 18 个无代码引用（历次 carve-out 的残渣）
+- 模块级 `var` 共 151 个（普通 122、有 atomic / mutex 保护的 26、回调槽 3）
+
+### 续：第二轮已更正的文档
+
+USAGE.md（/config 截图补成 16 项并按真实顺序、MODAL 退出不再「重 arm region」、粘贴折叠 3 行 / 512 B、子代理禁入工具 11 个 + 无检查点提示、§1 去掉不存在的 OpenSSL 依赖、hooks 行补生命周期钩子 + PreCompact 覆盖面 + fail-open、**权限模式表 Auto 行改为「分类器失败 → 放行」**、源码级配置里的 `data/ziv.db`）；docs/windows-port-analysis.md（顶部加「已于 2026-11-12 落地」）；docs/ziv-project-root.md（`tasks/` 例外）；docs/harness-efficiency-plan.md（工具数 13 → 18）；docs/long-read-plan.md（读上限三格）；docs/config-ux-design.md（§4 补三个字段）；DESIGN.md（对账表 harness / tree-sitter 两行）。
+
+### 续：文档里仍未更正的过时条目（已核实存在，留待下次动对应章节时一并改）
+
+- USAGE §5.1 / §5.9 的数学口径：`USAGE.md:515`、`:521`（π 环形索引、Fibonacci 哈希——`getByPiIndex` / `goldenSectionSearch` / `fibonacciHash` 零生产消费者）、`:517`（「e 驱动并发上限与重试退避」——并发是双曲衰减 `math/e_growth.zig:48-63`，LLM 重试固定 1 s / 2 s）、`:662`（「7 条规则」与 `runtime/builtin_rules.zig` 的清单不符）
+- DESIGN.md 的 §一 / §九 / §十 / 十四 里已消失的符号与参数：`:192`（64 维 → 256 维、候选池 200 → 1000）、`:194`（反思窗口 20 → 256）、`:2110`、`:2155`（Zig 0.16 → 0.17）、`:2174`（800 → 1200）、`:2175`（cron 清单）、`:920-983`（`repl/error_handler.zig` 的四个函数不存在）、`:1255-1278`（/config 两级菜单 + Save & Exit）、`:1556-1641`、`:1782-1908`（SelfDiagnostic / OptimizationResearcher 的 LLM 深析与呈现步骤未实现，`:14.2` 自己承认）、`:2053-2066`（`diagnose_tool.zig` / `research_tool.zig` 不存在）
+- docs/tui-event-loop-plan.md:13、:19、:34、:144（进度快照里的旧数字）；docs/bug-patterns.md:118-121、:379-380（四目标 → 五目标）；docs/workflow-spike.md:12（并发 1-3 → 默认 4）；docs/tui-architecture.md:15、:63-64（「10 处调用」→ 17 处，结论不变）
+- USAGE.md:483 架构图标题版本号、`:314-319` 提示符示例（实际是 `ziv (模型) [N%] > `）、`:877` 架构图 hooks 行（已改树图一行，另一处待核）
+
+### 代码侧仍需改的过时文案（非文档）
+
+- `commands/config_menu.zig:73`、`:93`：「关（直接出选择器）」
+- `turn/history.zig:337-338`、`hooks/hooks.zig:415-416`：PreCompact「全覆盖」注释
+- `tools/classifier.zig:17`：注释称 TaskGet 不在注册表（实际在，`registry.zig:586-597`）；`tools/runtime_registry.zig:105-107`：注释说 destructive unknown，代码写 `false`
+- `util/html_md.zig:236`：「单线程工具路径」
+- `util/llm_watchdog.zig:55-57`：「no use-after-free window」
+- `runtime/monitor.zig:132-133`：`bus.emit` 实参与签名不符（该函数从未被语义分析，所以编译没报）
+
+### 报告标为「未实跑验证」的（不要当结论）
+
+`/style` 漏同步基线的运行时后果；Claude 后端回传 thinking 块不带 signature 对真实 Anthropic API 是否被拒；`classifier.zig:171` 裁决缓存在并发下是否被触发（当前 dispatch 传 provider=null、oneshot 单线程）；`/resume` 后 system 块是否重复；日志 `tryLock` 失败丢行的实际发生率；`.ziv/tasks` 相对路径在真实子目录场景的落点；`SQLITE_THREADSAFE=0` 下跨线程共用的实际崩溃概率。

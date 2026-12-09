@@ -22,7 +22,7 @@
 |---|---|---|
 | `release.sh` | 出包脚本：5 目标交叉编译 → tar.gz/zip/pkg → SHA256SUMS + install.sh/ps1 | 跟踪 |
 | `dist/` | release.sh 产物（`ziv-v<版本>/`：5 平台二进制 + 校验和 + 安装脚本）。**不跟踪**（2026-11-22 用户裁定，见 agent/CLAUDE.md；分发走 GitHub Releases） | 忽略 |
-| `scripts/` | 开发脚本：`pty_suite.py`（34 个场景 pty 端到端测试，TUI 行为改动的验收标准）；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
+| `scripts/` | 开发脚本：`pty_suite.py`（54 个场景 pty 端到端测试，TUI 行为改动的验收标准；用法 `python3 scripts/pty_suite.py zig-out/bin/ziv`）；同目录 `bench/` 是真模型效率基准（2026-12-06 入仓：录制代理 / pty 驱动 / 沙盒 / 分析，见其 README）。**没有 CI**——这些只在本地手跑；`bench` 同样跟踪；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
 
 ### 运行时数据
 
@@ -56,16 +56,16 @@
 
 | 模块 | 职责 |
 |---|---|
-| `main.zig` / `repl.zig` | 入口（Windows 控制台初始化、VT gate、cleanup 注册）+ REPL 主循环（提示符、回合调度、ziv.md 热加载） |
-| `commands/` | 斜杠命令分发 `dispatch.zig` + /config 菜单 `config_menu.zig` + 历史命令 |
-| `tools/` | 给 LLM 的工具层（bash、文件读写、后台任务、agent 调度、ask_user、WebFetch…） |
-| `turn/` | 单回合执行：流式输出、工具循环、错误恢复 `error_recovery`、ask 门 `ask` |
+| `main.zig` / `repl.zig` | 入口（Windows 控制台初始化、VT gate、cleanup 注册、把各模块测试收进 test 构建）+ REPL 主循环（提示符、回合循环、压缩决策、错误恢复、工具批次 UI 循环、ziv.md 热加载）。**repl.zig 3340 行，最近 60 笔提交有 21 笔动过**——下表里带「经 `repl_mod`」字样的模块都反向依赖它 |
+| `commands/` | 斜杠命令分发 `dispatch.zig`（1675 行，37 分支的 `else if` 链；命令名与说明另存一份在 `util/slash_commands.zig`，两处之间**没有一致性测试**）+ /config 菜单 `config_menu.zig` + 历史命令 |
+| `tools/` | 给 LLM 的工具层（18 个内置：bash、文件读写、后台任务、agent 调度、ask_user、WebFetch…）+ 注册器 `registry` + 权限管道 `auth_mode` + 编排 `orchestration` + MCP 动态工具 `runtime_registry` |
+| `turn/` | 单回合执行：流式输出 `stream`、工具执行与显示档 `tools`、历史压缩/折叠 `history`（2293 行）、ask 门 `ask`、错误恢复 `error_recovery`（其中四选项选择器是死代码） |
 | `agent/` | oneshot（`-p` 打印模式）+ subagent 子代理 |
-| `llm/` | 后端适配（openai / claude / ollama）+ 历史 compaction + 消息模型 |
-| `session/` | 会话存储、输入历史、模型切换器 |
+| `llm/` | 后端适配（openai / claude / ollama）+ 历史 compaction + 推理强度 `effort` + 消息模型 |
+| `session/` | 会话存储 `session_store`、输入历史、模型切换器 `model_switcher`、**`memory_ops`（7088 行，全仓最大文件：会话事实提取、反思与后台收件箱、cron 任务体、`/memory` `/research` `/diagnose` 命令体；其中约 3000 行是测试）** |
 | `memory/` | 记忆系统：提取 extraction、注入 injection（记忆块 + 按问题检索）、情景 episodic（项目层 / 用户层两份库）、事实查重 fact_dedup、反思 reflection |
 | `tools/` 下的会话记忆 | `notes_store.zig`（会话笔记存储）+ `session_notes.zig`（工具）+ `tool_recall.zig`（工具输出全文取回，数据源是 checkpoint/op_log.zig） |
-| `knowledge/` | 知识图 graph + Web 搜索 search |
+| `knowledge/` | 知识图 graph + Web 搜索 search + 代码索引 code_index（FTS5，`.ziv/index.db`） |
 | `research/` | optimization_researcher：并发搜方案、排序、兼容性打分（消费 math/） |
 | `storage/` | SQLite + 向量底座（`sqlite_c` 绑定、`vector.zig`） |
 | `mcp/` | MCP 客户端（config / jsonrpc / http / session / probe） |
@@ -74,7 +74,7 @@
 | `rules/` | ziv.md 项目规则块的解析与热加载 |
 | `runtime/` | 运行时自诊断：健康检测规则（每条产 CheckResult + 修复建议）、监控 monitor、错误处理、决策追踪 |
 | `checkpoint/` | 文件历史 file_history、操作日志 op_log、回滚 rollback |
-| `task/` | 并发基建：线程池、mpsc 队列、事件总线 event_bus、cron |
+| `task/` | 并发基建：mpsc 队列、事件总线 event_bus、cron；**线程池 thread_pool 已退役**（二进制零符号，工具批次改用按批 `std.Thread.spawn`） |
 | `math/` | 数学原语：π 环形缓冲、e 增长/sigmoid、φ 浓缩（Fibonacci 哈希 / 黄金分割搜索）——设计三件套的落点 |
 | `util/` | 基础设施：termio（终端模式）、lineinput（输入区/region）、menu、cleanup、zivroot（锚点）、env、diff… |
 | `tests/` | e2e + 集成测试 |

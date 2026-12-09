@@ -17,9 +17,9 @@
 
 | 读面 | 帽 | 标记内容 | 续读指令 |
 |---|---|---|---|
-| FileRead 全量 | 400 行 / 15 KiB | 真实总行数 + 已读区间 | `offset=下一行` |
-| FileRead 切片 | 15 KiB 字节帽 | 同上 | 同上 |
-| 工具输出进历史 | 16 KiB | 已读/总字节数 | FileRead 分页 / 收窄 Bash、Grep |
+| FileRead 全量 | 1000 行（2026-12-09 对账更正：此前写 400 行 / 15 KiB，P47 已放宽，见 `tools/file_read.zig:22-23`） | 真实总行数 + 已读区间 | `offset=下一行` |
+| FileRead 切片 | 46 KiB 字节帽（同上，此前写 15 KiB） | 同上 | 同上 |
+| 工具输出进历史 | 48 KiB（`registry.zig:285` 的 `HISTORY_OUTPUT_CAP`，此前写 16 KiB） | 已读/总字节数 | FileRead 分页 / 收窄 Bash、Grep |
 | Bash 输出 | 256 KiB 捕获 | ✅(本次)保留部分 + 帽值 | `\| head -c` / 落盘 `/tmp/x.log` + FileRead |
 | Grep | 500 条 | 截断行 | 收窄 pattern/path |
 | Glob | 2000 条 | 截断行 | 收窄模式/分目录 |
