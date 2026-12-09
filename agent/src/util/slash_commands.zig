@@ -31,7 +31,11 @@ pub const Group = enum {
 
 /// 回合中（TURN）排队的命令何时执行（2026-12-09 一期）。此前一刀切
 /// 「命令一律等回合结束」：20 轮的回合里敲 /config 要等 20 轮。
-///   display  只读显示——不碰会话状态，轮间安全点直接执行；
+///   instant  只读显示且只碰内存/文件（不读数据库、不开菜单）——工具还在
+///            跑的时候就即时执行（工具阶段的按键循环在主线程，工具在
+///            工作线程，两者不共享状态）；
+///   display  只读显示但读数据库或开菜单（/knowledge /bg /memory list…）
+///            ——轮间安全点执行；
 ///   settings 改设置——轮间安全点执行（此时没有流在飞、history 一致、
 ///            没有工具在跑；provider 每轮现取，换模型下一轮生效）；
 ///   wait     动会话（改写 history / 结束会话 / 执行工具 / 起进程）
@@ -40,6 +44,7 @@ pub const Group = enum {
 /// P4 注入点之前）。模型在一次长生成里时没有安全点，display/settings
 /// 同样要等这次生成结束。
 pub const Midturn = enum {
+    instant,
     display,
     settings,
     wait,
@@ -47,6 +52,7 @@ pub const Midturn = enum {
     /// 排队回显用的一句话。
     pub fn queueNote(self: Midturn) []const u8 {
         return switch (self) {
+            .instant => "↳ 命令排队 · 立即执行",
             .display => "↳ 命令排队 · 下一轮间隙执行",
             .settings => "↳ 命令排队 · 下一轮间隙生效",
             .wait => "↳ 命令排队 · 回合结束后执行",
@@ -64,6 +70,10 @@ pub const CommandSpec = struct {
     group: Group,
     /// 回合中排队时的执行时机；默认 wait（新命令不声明就不冒险）。
     midturn: Midturn = .wait,
+    /// 子命令白名单（2026-12-10 二期）：非空时 `midturn` 只对首个参数落在
+    /// 表里的写法生效（"" = 不带参数），其余写法一律 wait——给 /memory
+    /// 这种「list / search 只读，pin / forget 改库」的命令用。
+    midturn_subs: ?[]const []const u8 = null,
 };
 
 /// 一条以 `/` 开头的输入在回合中属于哪一类。取首个词查目录；不在
@@ -74,18 +84,31 @@ pub fn midturnClass(input: []const u8) Midturn {
     const rest = input[1..];
     const tok = rest[0 .. std.mem.indexOfAny(u8, rest, " \t") orelse rest.len];
     const idx = indexOfCommand(tok) orelse return .wait;
-    return table[idx].midturn;
+    const row = table[idx];
+    if (row.midturn_subs) |subs| {
+        const after = std.mem.trim(u8, rest[tok.len..], " \t");
+        const sub = after[0 .. std.mem.indexOfAny(u8, after, " \t") orelse after.len];
+        var listed = false;
+        for (subs) |s| {
+            if (std.ascii.eqlIgnoreCase(s, sub)) {
+                listed = true;
+                break;
+            }
+        }
+        if (!listed) return .wait;
+    }
+    return row.midturn;
 }
 
 pub const table = [_]CommandSpec{
     // ── General ──
-    .{ .name = "help", .aliases = &.{"h"}, .desc = "Show this help", .group = .meta, .midturn = .display },
+    .{ .name = "help", .aliases = &.{"h"}, .desc = "Show this help", .group = .meta, .midturn = .instant },
     .{ .name = "quit", .aliases = &.{ "q", "exit" }, .desc = "Exit ziv", .group = .meta },
-    .{ .name = "version", .desc = "Show version", .group = .meta, .midturn = .display },
-    .{ .name = "stats", .desc = "Session statistics and token usage", .group = .meta, .midturn = .display },
-    .{ .name = "tools", .desc = "List registered tools (built-in + dynamic)", .group = .meta, .midturn = .display },
+    .{ .name = "version", .desc = "Show version", .group = .meta, .midturn = .instant },
+    .{ .name = "stats", .desc = "Session statistics and token usage", .group = .meta, .midturn = .instant },
+    .{ .name = "tools", .desc = "List registered tools (built-in + dynamic)", .group = .meta, .midturn = .instant },
     .{ .name = "run", .args = "<ToolName> <json>", .desc = "Execute a tool directly (same permission gate + hooks)", .group = .meta },
-    .{ .name = "terminal-setup", .desc = "Shift+Enter setup guide for this terminal", .group = .meta, .midturn = .display },
+    .{ .name = "terminal-setup", .desc = "Shift+Enter setup guide for this terminal", .group = .meta, .midturn = .instant },
     // ── Model & Config ──
     .{ .name = "model", .aliases = &.{"models"}, .args = "[name]", .desc = "Model picker (arrows+Enter); /model <name> switches", .group = .model_config, .midturn = .settings },
     .{ .name = "mode", .desc = "Cycle permission mode (persisted)", .group = .model_config, .midturn = .settings },
@@ -96,29 +119,29 @@ pub const table = [_]CommandSpec{
     .{ .name = "compact", .args = "[focus|phi]", .desc = "Summarize older history (LLM); phi = truncate, no LLM", .group = .conversation },
     .{ .name = "clear", .aliases = &.{ "reset", "new" }, .desc = "Clear conversation, start fresh", .group = .conversation },
     .{ .name = "resume", .args = "[id]", .desc = "Resume a past session (picker when no id)", .group = .conversation },
-    .{ .name = "context", .desc = "Context/token usage + live health checks", .group = .conversation, .midturn = .display },
-    .{ .name = "trace", .desc = "Last turn's per-step timing (.ziv/traces)", .group = .conversation, .midturn = .display },
+    .{ .name = "context", .desc = "Context/token usage + live health checks", .group = .conversation, .midturn = .instant },
+    .{ .name = "trace", .desc = "Last turn's per-step timing (.ziv/traces)", .group = .conversation, .midturn = .instant },
     .{ .name = "undo", .desc = "Undo last exchange", .group = .conversation },
-    .{ .name = "history", .desc = "Show operation history", .group = .conversation, .midturn = .display },
+    .{ .name = "history", .desc = "Show operation history", .group = .conversation, .midturn = .instant },
     .{ .name = "rewind", .desc = "Rewind files AND conversation to a checkpoint", .group = .conversation },
     .{ .name = "plan", .args = "[goal|off]", .desc = "Plan file anchored into the system prompt", .group = .conversation },
     // ── Tasks & Background ──
-    .{ .name = "tasks", .desc = "Show the task list and progress", .group = .task_bg, .midturn = .display },
+    .{ .name = "tasks", .desc = "Show the task list and progress", .group = .task_bg, .midturn = .instant },
     .{ .name = "bg", .desc = "Background tasks panel (status/output/stop)", .group = .task_bg, .midturn = .display },
-    .{ .name = "last", .args = "[N]", .desc = "Show a recent tool's full output (N=1 newest)", .group = .task_bg, .midturn = .display },
+    .{ .name = "last", .args = "[N]", .desc = "Show a recent tool's full output (N=1 newest)", .group = .task_bg, .midturn = .instant },
     // ── Memory & Self-improvement ──
     // 子命令（list / search / show / pin / unpin / forget / user / project）。
     // 补全弹窗里回车 = 采纳补全再提交，带 args 的命令采纳后是 "/memory "
     // （多一个空格）——dispatch 两种写法都认。
-    .{ .name = "memory", .args = "[list|search|pin|forget|…]", .desc = "Browse / pin / forget / move stored memories", .group = .memory },
+    .{ .name = "memory", .args = "[list|search|pin|forget|…]", .desc = "Browse / pin / forget / move stored memories", .group = .memory, .midturn = .display, .midturn_subs = &.{ "", "list", "search", "show" } },
     .{ .name = "research", .args = "<topic>", .desc = "Web research with phi-curated solutions", .group = .memory },
     .{ .name = "diagnose", .args = "<concern>", .desc = "Self-diagnose a weak answer vs your concern", .group = .memory },
     .{ .name = "knowledge", .desc = "Knowledge graph stats (semantic tier)", .group = .memory, .midturn = .display },
     // ── MCP & Skills ──
-    .{ .name = "skills", .desc = "List available skills (/<name> to invoke)", .group = .mcp_skill, .midturn = .display },
+    .{ .name = "skills", .desc = "List available skills (/<name> to invoke)", .group = .mcp_skill, .midturn = .instant },
     .{ .name = "skill", .args = "new|show|remove|reload", .desc = "Manage skills (reload rescans both roots)", .group = .mcp_skill },
-    .{ .name = "mcp", .args = "list|install|add|...", .desc = "MCP server management", .group = .mcp_skill },
-    .{ .name = "agents", .args = "init|sync|reload", .desc = "Project rules (ziv.md): status and management", .group = .mcp_skill },
+    .{ .name = "mcp", .args = "list|install|add|...", .desc = "MCP server management", .group = .mcp_skill, .midturn = .display, .midturn_subs = &.{ "", "list" } },
+    .{ .name = "agents", .args = "init|sync|reload", .desc = "Project rules (ziv.md): status and management", .group = .mcp_skill, .midturn = .display, .midturn_subs = &.{""} },
 };
 
 /// Table index of the command whose name or alias equals `query`
@@ -270,14 +293,29 @@ test "midturnClass: display/settings run at the next round gap, the rest wait" {
     try std.testing.expect(midturnClass("/config") == .settings);
     try std.testing.expect(midturnClass("/mode plan") == .settings);
     try std.testing.expect(midturnClass("/MODEL glm-4.6") == .settings); // alias, case-insensitive
-    try std.testing.expect(midturnClass("/last") == .display);
-    try std.testing.expect(midturnClass("/last 2") == .display);
-    try std.testing.expect(midturnClass("/stats") == .display);
+    try std.testing.expect(midturnClass("/last") == .instant); // 只碰内存/文件：工具运行中也即时执行
+    try std.testing.expect(midturnClass("/last 2") == .instant);
+    try std.testing.expect(midturnClass("/stats") == .instant);
+    try std.testing.expect(midturnClass("/context") == .instant);
+    // 读数据库 / 开菜单的只读命令：只到轮间。
+    try std.testing.expect(midturnClass("/knowledge") == .display);
+    try std.testing.expect(midturnClass("/bg") == .display);
+    try std.testing.expect(midturnClass("/memory") == .display);
+    try std.testing.expect(midturnClass("/memory list 5") == .display);
+    try std.testing.expect(midturnClass("/memory SEARCH token") == .display); // 子命令大小写不敏感
+    // 子命令白名单之外一律等：改库的、起进程的、重写规则块的。
+    try std.testing.expect(midturnClass("/memory forget 12") == .wait);
+    try std.testing.expect(midturnClass("/memory pin 3") == .wait);
+    try std.testing.expect(midturnClass("/mcp") == .display);
+    try std.testing.expect(midturnClass("/mcp list") == .display);
+    try std.testing.expect(midturnClass("/mcp connect fs") == .wait);
+    try std.testing.expect(midturnClass("/mcp install filesystem") == .wait);
+    try std.testing.expect(midturnClass("/agents") == .display);
+    try std.testing.expect(midturnClass("/agents sync") == .wait);
     // 动会话的、执行工具的、未知的、技能名、多行粘贴：一律等回合结束。
     try std.testing.expect(midturnClass("/clear") == .wait);
     try std.testing.expect(midturnClass("/compact") == .wait);
     try std.testing.expect(midturnClass("/run Bash {}") == .wait);
-    try std.testing.expect(midturnClass("/mcp list") == .wait);
     try std.testing.expect(midturnClass("/nope") == .wait);
     try std.testing.expect(midturnClass("/myskill do it") == .wait);
     try std.testing.expect(midturnClass("/stats\nmore") == .wait);

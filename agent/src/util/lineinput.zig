@@ -777,6 +777,10 @@ pub var queued_cmd: [QUEUED_MAX]bool = @splat(false);
 /// repl.zig 在工具批次收尾后调用）；true = 动会话/未知命令，仍等回合结束。
 /// 普通消息槽的值无意义。
 pub var queued_wait: [QUEUED_MAX]bool = @splat(false);
+/// 命令槽是否「即时类」（2026-12-10 二期，Midturn.instant）：工具还在跑的
+/// 时候就执行——工具阶段的按键循环用 queuedTakeRunnable(false) 只取这类。
+/// 这类命令只碰内存/文件、不开菜单，与工作线程上的工具不共享状态。
+pub var queued_instant: [QUEUED_MAX]bool = @splat(false);
 /// P1 visibility: whether each slot's message was already ECHOED into the
 /// transcript at QUEUE time (the user must SEE what they queued, not a
 /// bare counter). Injection/auto-send consult the flag via
@@ -796,6 +800,7 @@ fn queuedCompactIfDrained() void {
     @memset(&queued_done, false);
     @memset(&queued_cmd, false);
     @memset(&queued_wait, false);
+    @memset(&queued_instant, false);
 }
 
 /// Advance the read cursor past consumed slots, then compact when empty.
@@ -842,16 +847,17 @@ pub fn queuedTake() ?[]const u8 {
     return queuedTakeMatching(false);
 }
 
-/// 轮间命令排空（2026-12-09 一期）：交出最靠前的、尚未消费的**可轮间
-/// 执行**命令（queued_cmd 且非 queued_wait）。普通消息不挡路（它们由
-/// queuedTake 在同一安全点注入）；但队列更靠前若有 wait 类命令则返回
-/// null——保持用户的先后顺序，不让后面的命令插到它前面。返回的切片在
-/// 队列排空前有效，调用方 promptly dupe。
-pub fn queuedTakeRunnable() ?[]const u8 {
+/// 轮间命令排空（2026-12-09 一期；2026-12-10 二期加 `gap`）：交出最靠前的、
+/// 尚未消费的**可执行**命令。`gap = true`（轮间安全点）：queued_cmd 且非
+/// queued_wait 的都算；`gap = false`（工具还在跑）：只取即时类
+/// （queued_instant）。普通消息不挡路（它们由 queuedTake 注入）；但队列更
+/// 靠前若有此刻不能执行的命令则返回 null——保持用户的先后顺序，不让后面
+/// 的命令插到它前面。返回的切片在队列排空前有效，调用方 promptly dupe。
+pub fn queuedTakeRunnable(gap: bool) ?[]const u8 {
     for (queued_read..queued_count) |i| {
         if (queued_done[i]) continue;
         if (!queued_cmd[i]) continue; // messages flow at injection
-        if (queued_wait[i]) return null; // a wait-class command is ahead: keep order
+        if (queued_wait[i] or (!gap and !queued_instant[i])) return null; // not executable here: keep order
         queued_done[i] = true;
         last_take_echoed = queued_echoed[i];
         const out = queued_msgs[i][0..queued_lens[i]];
@@ -2731,10 +2737,12 @@ fn liveQueueSubmit(ed: *Editor, w: ?*std.Io.Writer) bool {
     // history, dispatched by the prompt loop once the turn ends.
     queued_cmd[queued_count] = line.len > 0 and line[0] == '/';
     queued_wait[queued_count] = false;
+    queued_instant[queued_count] = false;
     var queue_note: []const u8 = "↳ 已排队";
     if (queued_cmd[queued_count]) {
         const cls = lineinput_cmds.midturnClass(line);
         queued_wait[queued_count] = cls == .wait;
+        queued_instant[queued_count] = cls == .instant;
         queue_note = cls.queueNote();
     }
     queued_count += 1;
@@ -2829,7 +2837,12 @@ pub fn editorLiveKey(r: *std.Io.Reader, w: ?*std.Io.Writer) bool {
                 if (on_verbose_toggle) |cb| {
                     if (w) |ww| regionPrintLine(ww, cb()); // self-locking
                 }
-                if (on_verbose_expand) |ex| ex();
+                // 回溯展开紧跟反馈行：没有 writer 的调用方（生成前的
+                // null-writer 预排空）连档位文案都不打，也不单独补打输出
+                // （审查 F8）——被藏条目的标记留着，下次按键再展开。
+                if (w != null) {
+                    if (on_verbose_expand) |ex| ex();
+                }
                 if (w) |ww| renderPendingLine(ww);
                 continue;
             }
@@ -4722,6 +4735,7 @@ fn resetPendingState() void {
     @memset(&queued_done, false);
     @memset(&queued_cmd, false);
     @memset(&queued_wait, false);
+    @memset(&queued_instant, false);
     if (live_ed) |ed| ed.clearForNewDraft();
 }
 
@@ -5643,35 +5657,40 @@ test "popupFill: exact beats prefix, extras append, prefix finds skills" {
     try std.testing.expectEqual(@as(usize, 0), popup_n);
 }
 
-test "queuedTakeRunnable: display/settings run at the round gap; a wait-class command keeps order" {
+test "queuedTakeRunnable: gap mode runs display/settings/instant; tool-phase mode runs instant only; wait-class keeps order" {
     const alloc = std.testing.allocator;
     defer editorDeinit(alloc);
     resetPendingState();
-    // 队列（旧→新，上限 QUEUED_MAX=4）：消息、设置命令、wait 类命令、设置命令。
-    const items = [_][]const u8{ "note", "/config", "/clear", "/mode" };
+    // 队列（旧→新，上限 QUEUED_MAX=4）：消息、即时命令、设置命令、wait 类命令。
+    const items = [_][]const u8{ "note", "/version", "/config", "/clear" };
     for (items, 0..) |it, i| {
         @memcpy(queued_msgs[i][0..it.len], it);
         queued_lens[i] = it.len;
         queued_cmd[i] = it[0] == '/';
-        queued_wait[i] = queued_cmd[i] and lineinput_cmds.midturnClass(it) == .wait;
+        queued_wait[i] = false;
+        queued_instant[i] = false;
+        if (queued_cmd[i]) {
+            const cls = lineinput_cmds.midturnClass(it);
+            queued_wait[i] = cls == .wait;
+            queued_instant[i] = cls == .instant;
+        }
     }
     queued_count = items.len;
-    // 分类本身：/config /mode 可轮间执行，/clear 等；消息槽的标记无意义（为 false）。
-    try std.testing.expect(!queued_wait[0]);
-    try std.testing.expect(!queued_wait[1]);
-    try std.testing.expect(queued_wait[2]);
-    try std.testing.expect(!queued_wait[3]);
+    try std.testing.expect(queued_instant[1]); // /version
+    try std.testing.expect(!queued_instant[2]); // /config
+    try std.testing.expect(queued_wait[3]); // /clear
 
-    // /config 交出；到 /clear 停住——后面的 /mode 不许插队。
-    try std.testing.expectEqualStrings("/config", queuedTakeRunnable() orelse return error.TestUnexpectedResult);
-    try std.testing.expect(queuedTakeRunnable() == null);
+    // 工具还在跑：只取即时类；/config 挡在 /clear 前面也取不到。
+    try std.testing.expectEqualStrings("/version", queuedTakeRunnable(false) orelse return error.TestUnexpectedResult);
+    try std.testing.expect(queuedTakeRunnable(false) == null);
     // 普通消息不被命令挡：注入照常取到 "note"。
     try std.testing.expectEqualStrings("note", queuedTake() orelse return error.TestUnexpectedResult);
-    // wait 类命令被回合尾（queuedTakeAny）取走后，/mode 才轮到。
+    // 轮间：设置类交出；到 /clear 停住。
+    try std.testing.expectEqualStrings("/config", queuedTakeRunnable(true) orelse return error.TestUnexpectedResult);
+    try std.testing.expect(queuedTakeRunnable(true) == null);
+    // wait 类由回合尾取走，队列排空、状态归零。
     try std.testing.expectEqualStrings("/clear", queuedTakeAny() orelse return error.TestUnexpectedResult);
-    try std.testing.expectEqualStrings("/mode", queuedTakeRunnable() orelse return error.TestUnexpectedResult);
-    try std.testing.expect(queuedTakeRunnable() == null);
+    try std.testing.expect(queuedTakeRunnable(true) == null);
     try std.testing.expect(!queuedHas());
-    // 排空后状态归零（含新加的 wait 标记）。
     try std.testing.expectEqual(@as(usize, 0), queued_count);
 }

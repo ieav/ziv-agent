@@ -102,6 +102,16 @@ pub const LastTools = struct {
     pub fn clearHidden() void {
         @memset(&hidden, false);
     }
+
+    /// 只清掉交出去展开过的那几条（2026-12-10 审查 F1）：一次最多补打
+    /// EXPAND_HIDDEN_MAX 条，被藏的更多时其余几条仍留着标记，下次离开
+    /// key 档还能轮到——clearHidden 会把它们一起抹掉。
+    pub fn clearHiddenRefs(refs: []const HiddenRef) void {
+        for (refs) |r| {
+            if (r.n == 0 or r.n > count) continue;
+            hidden[(head + N - r.n) % N] = false;
+        }
+    }
 };
 
 /// Full tool output into the transcript, 2-space indented, one line per
@@ -123,10 +133,10 @@ pub const LastTools = struct {
 /// 顺序保证（2026-11-07 审查 B 项加固）。
 pub const DisplayLevel = enum(u8) { full = 0, brief = 1, key = 2 };
 
-pub var tool_display = std.atomic.Value(u8).init(@intFromEnum(DisplayLevel.key));
+pub var tool_display = std.atomic.Value(u8).init(@backingInt(DisplayLevel.key));
 
 pub fn displayLevel() DisplayLevel {
-    return @enumFromInt(tool_display.load(.monotonic));
+    return @fromBackingInt(@intCast(tool_display.load(.monotonic)));
 }
 
 /// settings 字符串 → 档位（config.zig 解析与 repl 应用共用一份口径；
@@ -239,8 +249,8 @@ pub fn printToolBody(w: *std.Io.Writer, raw: []const u8, lang: ?ts.Lang) void {
 test "printToolBody: verbatim body, cap marker, empty" {
     // 档位是进程级原子——测试必须显式设档，不能依赖默认值（另一测试
     // 可能已把它切走）。
-    tool_display.store(@intFromEnum(DisplayLevel.full), .monotonic);
-    defer tool_display.store(@intFromEnum(DisplayLevel.key), .monotonic);
+    tool_display.store(@backingInt(DisplayLevel.full), .monotonic);
+    defer tool_display.store(@backingInt(DisplayLevel.key), .monotonic);
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     printToolBody(&aw.writer, "one\ntwo\n", null);
@@ -271,14 +281,14 @@ test "printToolBody: brief 3-line fold; key hides body but passes status-class o
     var i: usize = 0;
     while (i < 6) : (i += 1) std.Io.Writer.print(&f, "l{d}\n", .{i}) catch unreachable;
 
-    tool_display.store(@intFromEnum(DisplayLevel.brief), .monotonic);
+    tool_display.store(@backingInt(DisplayLevel.brief), .monotonic);
     printToolBody(&aw.writer, f.buffered(), null);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "  l0\n") != null); // 3 lines shown
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "  l3\n") == null); // 4th not
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "+3 行") != null); // 6 - 3 fold marker
 
     // key: 6 行的输出只剩隐藏标记。
-    tool_display.store(@intFromEnum(DisplayLevel.key), .monotonic);
+    tool_display.store(@backingInt(DisplayLevel.key), .monotonic);
     aw.clearRetainingCapacity();
     printToolBody(&aw.writer, f.buffered(), null);
     const hidden = aw.written();
@@ -368,8 +378,8 @@ pub fn finishToolCall(
     //（失败原因看不到，人只能 /last 再挖一次）。错误强制抬到 brief。
     // finishToolCall 只在主线程回合收尾跑，改-恢复原子无竞态窗口。
     const finish_level = displayLevel();
-    if (result.is_error and finish_level == .key) tool_display.store(@intFromEnum(DisplayLevel.brief), .monotonic);
-    defer if (result.is_error and finish_level == .key) tool_display.store(@intFromEnum(DisplayLevel.key), .monotonic);
+    if (result.is_error and finish_level == .key) tool_display.store(@backingInt(DisplayLevel.brief), .monotonic);
+    defer if (result.is_error and finish_level == .key) tool_display.store(@backingInt(DisplayLevel.key), .monotonic);
     printToolBody(ow, raw, langForToolInput(p.call.tool_name, p.call.input));
 
     // History copy: the UTF-8-boundary back-off and the truncation marker
@@ -644,8 +654,21 @@ test "LastTools hidden bookkeeping: mark → newest-first refs → clear; overwr
     var one: [1]LastTools.HiddenRef = undefined;
     try std.testing.expectEqual(@as(usize, 1), LastTools.hiddenRefs(&one).len);
     // 展开后清零。
-    LastTools.clearHidden();
+    LastTools.clearHiddenRefs(got);
     try std.testing.expectEqual(@as(usize, 0), LastTools.hiddenRefs(&refs).len);
+    // 上限之外的被藏条目不被连带清掉：再藏 4 条，一次只展开 3 条，剩 1 条留到下次。
+    for (0..4) |_| {
+        LastTools.push("y", "z");
+        LastTools.markHidden();
+    }
+    var three: [3]LastTools.HiddenRef = undefined;
+    const part = LastTools.hiddenRefs(&three);
+    try std.testing.expectEqual(@as(usize, 3), part.len);
+    LastTools.clearHiddenRefs(part);
+    var rest: [3]LastTools.HiddenRef = undefined;
+    try std.testing.expectEqual(@as(usize, 1), LastTools.hiddenRefs(&rest).len);
+    try std.testing.expectEqual(@as(usize, 4), rest[0].n); // 最老的那条
+    LastTools.clearHidden();
     // 绕环覆盖：被藏的槽被新输出顶掉后不再出现（8 槽全被重写）。
     LastTools.markHidden();
     for (0..LastTools.N) |_| LastTools.push("x", "y");

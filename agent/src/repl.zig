@@ -158,23 +158,36 @@ fn expandHiddenOutputs(ow: *std.Io.Writer) void {
         std.Io.Writer.print(ow, "  \x1b[2m↳ 展开 /last {d}：{s}\x1b[0m\n", .{ r.n, r.name }) catch {};
         turn_tools.printToolBody(ow, r.output, null);
     }
-    turn_tools.LastTools.clearHidden();
+    // 只清展开过的：超过上限的那几条留着，下次离开 key 档接着补。
+    turn_tools.LastTools.clearHiddenRefs(got);
 }
 
-/// 回合中的轮间命令排空（2026-12-09 一期）。调用点 = 工具批次收尾后、
-/// 下一次 LLM 请求前（唯一的轮间安全点：没有流在飞、history 一致、
-/// 没有工具在跑）。只取 slash_commands.Midturn 分到 display/settings
-/// 的命令（lineinput.queuedTakeRunnable）；动会话的仍等回合结束。
+/// 回合中的命令排空（2026-12-09 一期；2026-12-10 二期加 `gap`）。
+/// `gap = true`：轮间安全点——工具批次收尾后、下一次 LLM 请求前（没有流
+/// 在飞、history 一致、没有工具在跑），取 slash_commands.Midturn 分到
+/// instant / display / settings 的全部命令。
+/// `gap = false`：工具阶段按键循环的每一圈——只取 **instant** 类（只读且
+/// 只碰内存/文件：/help /stats /trace /history /tasks /last /tools /context
+/// /version /skills /terminal-setup）。此时工具在工作线程上跑，主线程空闲；
+/// 即时类命令与工具不共享状态，也不开菜单（读数据库的 /knowledge、开面板
+/// 的 /bg 归 display，只到轮间）。两条路径里动会话的命令都等回合结束。
 /// 执行方式照搬 turn/ask.zig 的 y/N 门：先取下 live region（命令的
 /// 输出与菜单都按提示符态打印），跑完再把 region 挂回去——不重挂的话
 /// 之后整轮的 regionStatus 都是空操作（error_recovery.zig 的死代码
 /// 注释记着这个坑）。命令出错只打印，不中断回合。每条命令执行前在转写
 /// 里留一行「↳ 轮间执行 /xxx」——它和上一条工具输出隔着别的行，没有这行
 /// 就不知道下面那段输出是谁产生的。
-fn runMidturnCommands(ctx: *dispatch_mod.ReplCtx, w: *std.Io.Writer) void {
-    while (lineinput.queuedTakeRunnable()) |cmd| {
-        // 队列排空即压缩，槽位随后失效——先 dupe。
-        const c = allocator.dupe(u8, cmd) catch return;
+fn runMidturnCommands(ctx: *dispatch_mod.ReplCtx, w: *std.Io.Writer, gap: bool) void {
+    const tag: []const u8 = if (gap) "轮间执行" else "立即执行";
+    while (lineinput.queuedTakeRunnable(gap)) |cmd| {
+        // 队列排空即压缩，槽位随后失效——先 dupe。槽位在 take 时已标记
+        // 消费：dupe 失败必须如实说一声，否则这条命令「被取走却没执行」
+        // 且无人知道（审查 F2；仅内存不足会走到这里）。
+        const c = allocator.dupe(u8, cmd) catch {
+            std.Io.Writer.print(ctx.ow, "  \x1b[2m[{s} 未能执行（内存不足），请重新输入]\x1b[0m\n", .{cmd}) catch {};
+            std.Io.File.Writer.flush(ctx.file_writer) catch {};
+            continue;
+        };
         defer allocator.free(c);
         // 排队时有没有回显过：turn/stream.zig 在每次生成开始前用 null
         // writer 预排空上一窗口积压的按键，那条路径入队的命令没有排队回显
@@ -182,7 +195,7 @@ fn runMidturnCommands(ctx: *dispatch_mod.ReplCtx, w: *std.Io.Writer) void {
         const echoed = lineinput.last_take_echoed;
         if (lineinput.regionUp()) lineinput.regionEnd(w);
         if (!echoed) lineinput.echoCommittedDirect(w, c);
-        std.Io.Writer.print(ctx.ow, "  \x1b[2m↳ 轮间执行 {s}\x1b[0m\n", .{c}) catch {};
+        std.Io.Writer.print(ctx.ow, "  \x1b[2m↳ {s} {s}\x1b[0m\n", .{ tag, c }) catch {};
         std.Io.File.Writer.flush(ctx.file_writer) catch {};
         const dres = dispatch_mod.dispatchSlash(ctx, c) catch |err| blk: {
             std.Io.Writer.print(ctx.ow, "  [命令 {s} 执行失败: {}]\n", .{ c, err }) catch {};
@@ -191,9 +204,10 @@ fn runMidturnCommands(ctx: *dispatch_mod.ReplCtx, w: *std.Io.Writer) void {
         // 目录里的命令除 /quit 都返回 .handled，而 /quit 是 wait 类、到不了
         // 这里；真遇到别的结果如实说明，按「回合结束后再说」处理。
         if (dres != .handled) {
-            std.Io.Writer.print(ctx.ow, "  \x1b[2m[{s} 不能在回合中途完成，回合结束后再试]\x1b[0m\n", .{c}) catch {};
+            // 它已经出队，不会在回合结束后自动重跑——如实说明。
+            std.Io.Writer.print(ctx.ow, "  \x1b[2m[{s} 没有被完整处理，需要的话请重新输入]\x1b[0m\n", .{c}) catch {};
         }
-        if (!lineinput.regionUp()) lineinput.regionBegin(w, "⏳ 轮间命令已执行 · 继续回合 · Esc 中断 · Enter 排队");
+        if (!lineinput.regionUp()) lineinput.regionBegin(w, "⏳ 命令已执行 · 继续回合 · Esc 中断 · Enter 排队");
         std.Io.File.Writer.flush(ctx.file_writer) catch {};
     }
 }
@@ -2559,6 +2573,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         var last_status: i64 = 0;
                         var status_frame: usize = 0;
                         while (!tool_job.done.load(.acquire)) {
+                            // 即时命令（2026-12-10 二期）：只读且只碰内存/文件的
+                            // 命令不等轮间——工具在工作线程上跑，这里直接执行。
+                            // 每圈都查：命令可能是上一段生成期间排进来的（那边
+                            // 不执行），不必等新按键。取消中的批次不再接命令。
+                            if (!user_cancelled) runMidturnCommands(&ctx, w, false);
                             const n = termio.pollInput(25);
                             if (n == 1) {
                                 if (lineinput.editorLiveKey(r, w) and !user_cancelled) {
@@ -2720,7 +2739,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // 轮间命令（2026-12-09 一期）：回合中排队的只读/设置类命令在
             // 这个安全点执行（工具批次已收尾、下一次请求还没发）——排在
             // 消息注入之前，这样 /mode plan、/model X 对下一轮请求就生效。
-            runMidturnCommands(&ctx, w);
+            runMidturnCommands(&ctx, w, true);
             // P4 mid-turn injection: messages the user typed + Enter'd
             // while the model was generating enter the conversation HERE —
             // the next iteration's request includes them, so supplements
@@ -3138,6 +3157,7 @@ test "fillAutoSubmitFromQueue: command alone, then the message run behind it" {
         lineinput.queued_lens[i] = it.len;
         lineinput.queued_cmd[i] = it[0] == '/';
         lineinput.queued_wait[i] = false;
+        lineinput.queued_instant[i] = false;
     }
     lineinput.queued_count = items.len;
 
