@@ -46,6 +46,15 @@ class ZivSession:
         # never hit the permission gate regardless of global settings.
         with open(os.path.join(self.dir, ".ziv", "settings.json"), "w") as f:
             f.write(settings)
+        # 2026-12-09：工具输出显示档默认 key（P48）会把工具体藏起来，而多数
+        # 场景断言的正是工具输出正文。套件基线固定在 full（用户层 settings，
+        # HOME 已重定向到临时目录——不碰真实配置）；需要 key 档的场景在
+        # 项目级 settings 里显式覆盖（项目层覆盖用户层）。S12/S43/S55/S56
+        # 除外地覆盖了各自的契约。
+        user_cfg_dir = os.path.join(self.dir, ".config", "ziv")
+        os.makedirs(user_cfg_dir, exist_ok=True)
+        with open(os.path.join(user_cfg_dir, "settings.json"), "w") as f:
+            f.write('{"tool_output_display":"full"}\n')
         self.pid, self.master = pty.fork()
         if self.pid == 0:
             os.chdir(self.dir)
@@ -625,8 +634,8 @@ def s12_tui_colors_toggle_resize():
             z.drain(0.5)
             if " 27\n" in out.replace("\x1b[0m", ""):
                 raise Fail("brief mode leaked full output past line 3")
-            z.send("\x0f")  # Ctrl+O → verbose
-            out = z.read_until("工具输出: 详细", 10)
+            z.send("\x0f")  # Ctrl+O → key（三态：full → brief → key，2026-12-09 起）
+            out = z.read_until("工具输出: 关键链路", 10)
             z.drain(0.5)
             z.send('/run Bash {"command":"echo A9B8C7"}\n')
             out = z.read_until("A9B8C7", 20)
@@ -2631,11 +2640,14 @@ def s34_reply_shapes():
 
 
 def s35_midturn_slash_cmd():
-    """生成期输入的 `/命令`（2026-12-01 效率检查）：回合进行中敲 `/stats` 必须作为
-    **命令**在回合结束后执行，而不是作为用户文本喂给模型（2026-11-07 真实会话：
-    模型花 6.3 s 回答"没有 /stats 这个命令"）。同一回合里敲的普通消息照旧在工具
-    轮间注入。mock 对第 1 个对话请求先扣住（gate），期间敲两条：`/stats` 与
-    `midturn-msg-7731`；放行后回一个 SessionNotes 工具调用制造轮间注入点。"""
+    """生成期输入的 `/命令`（2026-12-01 效率检查；2026-12-09 一期改契约）：回合
+    进行中敲 `/stats` 必须作为**命令**执行，而不是作为用户文本喂给模型
+    （2026-11-07 真实会话：模型花 6.3 s 回答"没有 /stats 这个命令"）。
+    2026-12-09 起 `/stats` 属只读类（slash_commands.Midturn.display），在**下一个
+    轮间安全点**执行（工具批次收尾后、下一次请求前），不再等整个回合结束；
+    同一回合里敲的普通消息照旧在工具轮间注入。mock 对第 1 个对话请求先扣住
+    （gate），期间敲两条：`/stats` 与 `midturn-msg-7731`；放行后回一个
+    SessionNotes 工具调用制造轮间注入点。"""
     import threading, http.server, json as _json
     reqs = []
     gate = threading.Event()
@@ -2692,7 +2704,7 @@ def s35_midturn_slash_cmd():
         if not reqs:
             raise Fail("mock never received the first request")
         z.send("/stats\n")
-        z.read_until("命令排队", 5)
+        z.read_until("下一轮间隙执行", 5)  # 只读类：排队回显声明轮间执行
         z.send(MSG + "\n")
         z.read_until("已排队", 5)
         gate.set()
@@ -2704,21 +2716,36 @@ def s35_midturn_slash_cmd():
             raise Fail("'/stats' typed mid-turn reached the model as text")
         if MSG not in "\n".join(reqs[-1]):
             raise Fail("a normal message typed mid-turn was NOT injected at the tool round")
-        # Turn over → the queued command runs as a command (local output).
-        out = z.read_until("Messages:", 10)
+        # /stats ran AS A COMMAND at the round gap: its local output sits
+        # between the tool round and the turn's frozen row — not after it,
+        # and not as text on the wire (checked above).
+        out = z.read_until_seen("History tokens:", 10)
         if "History tokens:" not in out:
-            raise Fail("/stats did not execute after the turn")
+            raise Fail("/stats did not execute at the round gap")
+        i_exec = out.find("轮间执行")
+        i_stats = out.find("History tokens:")
+        i_done = out.rfind("✓ 完成")
+        if not (0 <= i_exec < i_stats < i_done):
+            raise Fail(f"/stats output not between the round gap and the frozen row: exec={i_exec} stats={i_stats} done={i_done}")
+        if "轮间命令已执行" not in out[i_exec:i_done]:
+            raise Fail("live region was not re-armed after the mid-turn command")
         # Generation steps carry the token account + TTFT (2026-12-01) so
         # /trace can answer "where did the time go" on its own.
         import glob as _glob
-        traces = sorted(_glob.glob(os.path.join(z.dir, ".ziv", "traces", "*.jsonl")))
+        # 冻结行先打、trace 后落盘：轮询等文件出现，别在两者之间取空。
+        traces = []
+        for _ in range(250):
+            traces = sorted(_glob.glob(os.path.join(z.dir, ".ziv", "traces", "*.jsonl")))
+            if traces:
+                break
+            time.sleep(0.02)
         if not traces:
             raise Fail("no trace file written for the turn")
         with open(traces[-1], encoding="utf-8", errors="replace") as tf:
             tbody = tf.read()
         if "ttft " not in tbody or "/ cached " not in tbody:
             raise Fail("llm_generation steps lack the token/TTFT account")
-        return "mid-turn '/stats' skipped the model, ran as a command after the turn; plain message still injected; steps carry tokens+ttft ✓"
+        return "mid-turn '/stats' skipped the model and ran as a command at the round gap (region re-armed); plain message still injected; steps carry tokens+ttft ✓"
     finally:
         gate.set()
         quit_and_wait(z)
@@ -3357,7 +3384,7 @@ def s43_esc_stream_cancel():
                 mock.steps = 0
                 n0 = len(mock.bodies)
                 z.send("interrupt me\r")
-                z.read_until("⏳ 第1轮", 15)  # the stream phase has begun
+                z.read_until("第1轮", 15)  # the stream phase has begun（首字符是 spinner 帧，2026-12-09 起不再是 ⏳）
                 for _ in range(300):  # …and the request is on the wire
                     if len(mock.request_times) > n0:
                         break
@@ -3648,10 +3675,10 @@ def s50_env_block():
     with open(os.path.join(d, "shoplite", "cart.py"), "w") as f:
         f.write("x = 1\n")
     subprocess.run(["git", "init", "-q", d], check=True)
-    # 提交成干净的工作树；ziv 自己的目录（.ziv/、HOME 重定向产生的 .local/）
-    # 进 .gitignore，否则「干净」无从断言。
+    # 提交成干净的工作树；ziv 自己的目录（.ziv/、HOME 重定向产生的 .local/
+    # 与套件基线的 .config/）进 .gitignore，否则「干净」无从断言。
     with open(os.path.join(d, ".gitignore"), "w") as f:
-        f.write(".ziv/\n.local/\n")
+        f.write(".ziv/\n.local/\n.config/\n")
     subprocess.run(["git", "-C", d, "add", "-A"], check=True)
     subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"], check=True)
     settings = {"permission_mode": "bypass",
@@ -3874,6 +3901,193 @@ def s54_env_block_hostile_repo():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s55_midturn_command_gap():
+    """轮间命令（2026-12-09 一期）：回合中排队的命令按 slash_commands.Midturn
+    分级——设置类 / 只读类在**下一个轮间安全点**执行（工具批次收尾后、下一次
+    LLM 请求前），动会话的仍等回合结束。mock：第 1 轮 Bash 20 行输出（key 档
+    藏成「已隐藏」）、第 2 轮 sleep 6（留出敲命令的时间）、第 3 轮再一个 Bash、
+    第 4 轮收尾。第 2 轮睡眠期间敲 /mode plan、/version、/run x、Ctrl+O：
+      /mode plan → 轮间执行并**对本回合生效**：第 3 轮的 Bash 被 plan 模式拒；
+      /version  → 轮间执行（只读类）；
+      /run x    → wait 类：回合结束后才出 Usage 行，不许插队；
+      Ctrl+O    → 离开 key 档，把刚才藏起来的 20 行当场补打。"""
+    import threading, http.server, json as _json
+    reqs = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            if not any("You are Ziv" in m for m in msgs):
+                raw = _json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "summary"}, "finish_reason": "stop"}]}).encode()
+                self.send_response(200); self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw))); self.end_headers()
+                self.wfile.write(raw)
+                return
+            reqs.append(msgs)
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            final = False
+            if len(reqs) == 1:
+                call = ("Bash", {"command": "seq 1 20"})
+            elif len(reqs) == 2:
+                call = ("Bash", {"command": "sleep 6; echo STEP-2"})
+            elif len(reqs) == 3:
+                call = ("Bash", {"command": "sleep 1; echo STEP-3"})
+            else:
+                call, final = None, True
+            if final:
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ALLDONE-55'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            else:
+                args = _json.dumps(call[1])
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': f'call_{len(reqs)}', 'type': 'function', 'function': {'name': call[0], 'arguments': args}}]}}]})}\n\n".encode())
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    z = ZivSession(settings=_json.dumps({"permission_mode": "bypass", "tool_output_display": "key", "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        z.wait_prompt()
+        z.send("go\n")
+        # Round 1's 20-line Bash output is hidden in key mode; round 2 then
+        # sleeps — that window is where the user types.
+        out = z.read_until_seen("已隐藏", 20)
+        if "20 行已隐藏" not in out:
+            raise Fail(f"round-1 output was not hidden in key mode: {out[-300:]!r}")
+        # /version goes out RIGHT after round 1's output: depending on timing
+        # it lands either in the tool-phase key pump (queue-time echo) or in
+        # the few-ms window before round 2's generation, where stream.zig's
+        # null-writer pre-drain queues it WITHOUT an echo — the gap executor
+        # must supply the echo in that case. Accept either; execution asserts below.
+        z.send("/version\n")
+        z.read_until("LLM 2轮", 10)  # round 2's tool phase is pumping keys
+        z.send("/mode plan\n")
+        z.read_until("下一轮间隙生效", 5)  # settings class
+        z.send("/run x\n")
+        z.read_until("回合结束后执行", 5)  # wait class
+        # Ctrl+O leaves key → the hidden 20 lines are replayed on the spot.
+        z.send_raw("\x0f")
+        exp = z.read_until("展开 /last 1", 5)
+        exp += z.drain(1.0)  # the replayed body rides the same burst — don't wait for new bytes
+        if "Bash" not in exp or "  7" not in exp or "  20" not in exp:
+            raise Fail(f"hidden output not replayed in full: {exp[-300:]!r}")
+        out = z.read_until("ALLDONE-55", 40)
+        z.read_until_seen("✓ 完成", 20)  # usually lands in the same burst as the answer
+        if len(reqs) < 4:
+            raise Fail(f"expected 4 requests (3 tool rounds + final), got {len(reqs)}")
+        i_done = out.find("ALLDONE-55")
+        head = out[:i_done]
+        if head.count("轮间执行") != 2:
+            raise Fail(f"expected /mode and /version to run at the gap (2 executions), got {head.count('轮间执行')}")
+        if "Permission mode: Plan" not in head:
+            raise Fail("/mode plan did not run at the round gap")
+        if "Ziv v" not in head:
+            raise Fail("/version did not run at the round gap")
+        if "Usage: /run <ToolName>" in head:
+            raise Fail("wait-class /run jumped the queue and ran mid-turn")
+        # The mode switch took effect on THIS turn: round 3's Bash is refused by plan mode.
+        if "blocked in plan mode" not in head:
+            raise Fail("/mode plan did not reach the permission gate of the same turn")
+        if "轮间命令已执行" not in head:
+            raise Fail("live region not re-armed after the mid-turn commands")
+        # Turn over → the wait-class command runs. It lands in the same
+        # burst as the frozen row and the prompt then goes quiet, so match
+        # against the buffer (read_until_seen) and assert the ORDER.
+        z.drain(1.0)
+        fin = z.read_until_seen("Usage: /run <ToolName>", 10)
+        if not (fin.find("ALLDONE-55") < fin.rfind("✓ 完成") < fin.find("Usage: /run <ToolName>")):
+            raise Fail("wait-class /run did not wait for the turn to end")
+        z.read_until_seen("ziv[plan]", 5)
+        # None of the typed commands reached the model as text.
+        wire = "\n".join("\n".join(r) for r in reqs)
+        for cmd in ("/mode plan", "/version", "/run x"):
+            if cmd in wire:
+                raise Fail(f"{cmd!r} typed mid-turn reached the model as text")
+        return "settings/display commands ran at the round gap (/mode took effect on the same turn), wait-class waited, region re-armed, Ctrl+O replayed the hidden output ✓"
+    finally:
+        quit_and_wait(z)
+        srv.shutdown()
+
+
+def s56_verbose_expand_at_prompt():
+    """Ctrl+O 回溯展开（2026-12-09 一期）：key 档藏起来的输出在**离开 key 档
+    时**按新档位补打——回合中按或回合结束后在提示符下按都行；每条只展开一次；
+    /run 在 key 档被抬到 brief（不藏），不产生展开。mock：一轮 20 行 Bash，收尾。"""
+    import threading, http.server, json as _json
+    reqs = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            if not any("You are Ziv" in m for m in msgs):
+                raw = _json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "summary"}, "finish_reason": "stop"}]}).encode()
+                self.send_response(200); self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw))); self.end_headers()
+                self.wfile.write(raw)
+                return
+            reqs.append(msgs)
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            if len(reqs) == 1:
+                args = _json.dumps({"command": "seq 1 20"})
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function', 'function': {'name': 'Bash', 'arguments': args}}]}}]})}\n\n".encode())
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}]})}\n\n".encode())
+            else:
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ALLDONE-56'}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    z = ZivSession(settings=_json.dumps({"permission_mode": "bypass", "tool_output_display": "key", "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        z.wait_prompt()
+        z.send("go\n")
+        z.read_until("ALLDONE-56", 40)
+        out = z.read_until_seen("✓ 完成", 20)  # same burst as the answer, as a rule
+        if "20 行已隐藏" not in out or "展开 /last" in out:
+            raise Fail("setup: output not hidden, or expanded before Ctrl+O")
+        # At the prompt: Ctrl+O leaves key → the previous turn's hidden output replays.
+        z.send_raw("\x0f")
+        exp = z.read_until("展开 /last 1", 5)
+        exp += z.drain(1.0)  # same burst as the header line — don't wait for new bytes
+        if "  13" not in exp or "  20" not in exp:
+            raise Fail(f"replay is not the full body: {exp[-300:]!r}")
+        # Two more presses (full → brief → key): nothing replays twice.
+        z.send_raw("\x0f")
+        z.read_until("简要", 5)
+        z.send_raw("\x0f")
+        z.read_until("关键链路", 5)
+        out = z.drain(0.5)
+        if out.count("展开 /last 1") != 1:
+            raise Fail(f"hidden output replayed {out.count('展开 /last 1')} times, expected exactly once")
+        # /run is lifted to brief in key mode (never hidden) → no replay source.
+        z.send('/run Bash {"command":"seq 1 20"}\n')
+        z.read_until("+17 行", 10)
+        z.send_raw("\x0f")  # key → full
+        z.read_until("全量", 5)
+        out = z.drain(0.5)
+        if out.count("展开 /last") != 1:
+            raise Fail("a /run output (shown as brief) must not be replayed")
+        return "Ctrl+O at the prompt replays last turn's hidden output once; brief-lifted /run never replays ✓"
+    finally:
+        quit_and_wait(z)
+        srv.shutdown()
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -3929,6 +4143,8 @@ SCENARIOS = [
     ("S52 read caps", s52_read_caps),
     ("S53 grep context", s53_grep_context),
     ("S54 env block hostile repo", s54_env_block_hostile_repo),
+    ("S55 midturn command gap", s55_midturn_command_gap),
+    ("S56 verbose expand at prompt", s56_verbose_expand_at_prompt),
 ]
 
 

@@ -129,6 +129,74 @@ const StyleToggleCtx = struct {
 };
 var style_toggle_ctx: ?StyleToggleCtx = null;
 
+/// Ctrl+O 回溯展开（2026-12-09 一期）的接线上下文：on_verbose_expand 是
+/// 无参回调，经模块级取 run() 的转写 writer（同 style_toggle_ctx 契约）。
+const VerboseExpandCtx = struct {
+    ow: *std.Io.Writer,
+    fw: *std.Io.File.Writer,
+};
+var verbose_expand_ctx: ?VerboseExpandCtx = null;
+
+/// 离开 key 档时补打的输出条数上限：一批工具通常 1–5 个，3 条够看清
+/// 「刚才那步做了什么」，又不至于把刚静下来的屏幕再刷一遍；要全文走 /last。
+const EXPAND_HIDDEN_MAX: usize = 3;
+
+/// Ctrl+O 切档反馈行之后调用：把 key 档期间被藏起来、且还没展开过的
+/// 工具输出按**当前档位**补打（旧→新，最多 EXPAND_HIDDEN_MAX 条）。
+/// 此前 Ctrl+O 只影响后续输出——用户「现在就想看刚才那条」时按了
+/// 没反应，唯一出路 /last 又是命令、回合中要排队。记账在
+/// turn/tools.zig 的 LastTools（markHidden / hiddenRefs）；没有待展开
+/// 的就是 no-op。转写里补打，不动历史（模型侧一直拿的是完整结果）。
+fn expandHiddenOutputs(ow: *std.Io.Writer) void {
+    var refs: [EXPAND_HIDDEN_MAX]turn_tools.LastTools.HiddenRef = undefined;
+    const got = turn_tools.LastTools.hiddenRefs(&refs);
+    if (got.len == 0) return;
+    var i = got.len;
+    while (i > 0) {
+        i -= 1;
+        const r = got[i];
+        std.Io.Writer.print(ow, "  \x1b[2m↳ 展开 /last {d}：{s}\x1b[0m\n", .{ r.n, r.name }) catch {};
+        turn_tools.printToolBody(ow, r.output, null);
+    }
+    turn_tools.LastTools.clearHidden();
+}
+
+/// 回合中的轮间命令排空（2026-12-09 一期）。调用点 = 工具批次收尾后、
+/// 下一次 LLM 请求前（唯一的轮间安全点：没有流在飞、history 一致、
+/// 没有工具在跑）。只取 slash_commands.Midturn 分到 display/settings
+/// 的命令（lineinput.queuedTakeRunnable）；动会话的仍等回合结束。
+/// 执行方式照搬 turn/ask.zig 的 y/N 门：先取下 live region（命令的
+/// 输出与菜单都按提示符态打印），跑完再把 region 挂回去——不重挂的话
+/// 之后整轮的 regionStatus 都是空操作（error_recovery.zig 的死代码
+/// 注释记着这个坑）。命令出错只打印，不中断回合。每条命令执行前在转写
+/// 里留一行「↳ 轮间执行 /xxx」——它和上一条工具输出隔着别的行，没有这行
+/// 就不知道下面那段输出是谁产生的。
+fn runMidturnCommands(ctx: *dispatch_mod.ReplCtx, w: *std.Io.Writer) void {
+    while (lineinput.queuedTakeRunnable()) |cmd| {
+        // 队列排空即压缩，槽位随后失效——先 dupe。
+        const c = allocator.dupe(u8, cmd) catch return;
+        defer allocator.free(c);
+        // 排队时有没有回显过：turn/stream.zig 在每次生成开始前用 null
+        // writer 预排空上一窗口积压的按键，那条路径入队的命令没有排队回显
+        //（queued_echoed=false，靠消费时补）——这里就是它的消费点。
+        const echoed = lineinput.last_take_echoed;
+        if (lineinput.regionUp()) lineinput.regionEnd(w);
+        if (!echoed) lineinput.echoCommittedDirect(w, c);
+        std.Io.Writer.print(ctx.ow, "  \x1b[2m↳ 轮间执行 {s}\x1b[0m\n", .{c}) catch {};
+        std.Io.File.Writer.flush(ctx.file_writer) catch {};
+        const dres = dispatch_mod.dispatchSlash(ctx, c) catch |err| blk: {
+            std.Io.Writer.print(ctx.ow, "  [命令 {s} 执行失败: {}]\n", .{ c, err }) catch {};
+            break :blk dispatch_mod.DispatchOutcome.handled;
+        };
+        // 目录里的命令除 /quit 都返回 .handled，而 /quit 是 wait 类、到不了
+        // 这里；真遇到别的结果如实说明，按「回合结束后再说」处理。
+        if (dres != .handled) {
+            std.Io.Writer.print(ctx.ow, "  \x1b[2m[{s} 不能在回合中途完成，回合结束后再试]\x1b[0m\n", .{c}) catch {};
+        }
+        if (!lineinput.regionUp()) lineinput.regionBegin(w, "⏳ 轮间命令已执行 · 继续回合 · Esc 中断 · Enter 排队");
+        std.Io.File.Writer.flush(ctx.file_writer) catch {};
+    }
+}
 
 /// 输入区目录标签：上一级/当前两级（"proj/agent"）。根路径/盘根（"/"、
 /// "C:\"）取不到两级 → 空串 = 纯横线；分隔符兼容 Windows 的 '\'。
@@ -415,7 +483,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 .brief => .key,
                 .key => .full,
             };
-            turn_tools.tool_display.store(@intFromEnum(next), .monotonic);
+            turn_tools.tool_display.store(@backingInt(next), .monotonic);
             const label: []const u8 = switch (next) {
                 .full => "\x1b[2m[工具输出: 全量——完整过程（Ctrl+O 切简要）]\x1b[0m",
                 .brief => "\x1b[2m[工具输出: 简要——长输出只出前 3 行（Ctrl+O 切关键链路）]\x1b[0m",
@@ -468,6 +536,15 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // (regionBegin/End/Freeze/Status, editorLiveKey) keep using `w`.
     var region_wr = lineinput.RegionWriter{ .real = w, .table_alloc = allocator };
     const ow = &region_wr.interface;
+    // Ctrl+O 的回溯展开（2026-12-09 一期）：lineinput 打完切档反馈行后调它。
+    verbose_expand_ctx = .{ .ow = ow, .fw = &file_writer };
+    lineinput.on_verbose_expand = struct {
+        fn cb() void {
+            const x = verbose_expand_ctx orelse return;
+            expandHiddenOutputs(x.ow);
+            std.Io.File.Writer.flush(x.fw) catch {};
+        }
+    }.cb;
 
     // Reader setup
     var read_buf: [4096]u8 = undefined;
@@ -592,7 +669,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             }
             if (unc.id != st.session_id) {
                 std.Io.Writer.print(w, "  [检测到未正常退出的会话 #{d}（{s}…）— /resume 可恢复]\n\n", .{
-                    unc.id, unc.first_line orelse "(无消息)",
+                    unc.id,
+                    unc.first_line orelse "(无消息)",
                 }) catch {};
                 std.Io.File.Writer.flush(&file_writer) catch {};
             }
@@ -738,7 +816,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     var applied_output_style: []const u8 = switcher.settings.output_style;
     // 工具输出显示档（2026-12-09 三态）：settings → 进程级原子。启动时
     // 应用一次；热重载同点同步（见下方 fingerprint 分支）。
-    turn_tools.tool_display.store(@intFromEnum(turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display)), .monotonic);
+    turn_tools.tool_display.store(@backingInt(turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display)), .monotonic);
     var memory_block: ?[]u8 = null;
     defer if (memory_block) |mb| allocator.free(mb);
     // T1.3 topic-drift re-anchor state: baseline = the topic vector the
@@ -1015,7 +1093,6 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         }
     }
 
-
     // Consecutive-denial watchdog (designed anti-loop for dont_ask/auto
     // modes): after N denials in a row, say so instead of silently
     // starving the agent.
@@ -1144,7 +1221,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 }
                 reapplySystemPromptIfNeeded(&applied_prompt_setting, &applied_output_style, &sys_prompt_owned, &sys_prompt, &history, allocator, switcher.settings.system_prompt, switcher.settings.output_style);
                 // 显示档跟随热重载（与 permission_mode 同批即时应用）。
-                turn_tools.tool_display.store(@intFromEnum(turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display)), .monotonic);
+                turn_tools.tool_display.store(@backingInt(turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display)), .monotonic);
                 logger.info("settings reloaded: mode={s}", .{@tagName(current_mode)});
                 try std.Io.Writer.print(w, "  [settings reloaded | mode: {s}]\n\n", .{auth.modeLabel(current_mode)});
                 try std.Io.File.Writer.flush(&file_writer);
@@ -1281,67 +1358,67 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         if (!from_auto_queue) input_history_mod.saveInputHistory(allocator, &input_history);
 
         var ctx = dispatch_mod.ReplCtx{
-        .w = w,
-        .ow = ow,
-        .r = r,
-        .io = io,
-        .file_writer = &file_writer,
-        .history = &history,
-        .switcher = &switcher,
-        .current_mode = &current_mode,
-        .log = &log,
-        .fhist = &fhist,
-        .rollback_engine = &rollback_engine,
-        .message_count = &message_count,
-        .injected_count = &injected_count,
-        .evbus = &evbus,
-        .mem_sys = &mem_sys,
-        .kgraph = &kgraph,
-        .mcp_cfg = &mcp_cfg,
-        .mcp_sessions = &mcp_sessions,
-        .skill_loader = &skill_loader,
-        .skill_manifest = skill_manifest,
-        .skill_manifest_slot = &skill_manifest,
-        .rules_state = &rules_state,
-        .rules_text = rules_text,
-        .rules_text_slot = &rules_text,
-        .rules_fp = &rules_fp_last,
-        .sys_prompt = &sys_prompt,
-        .sys_prompt_owned = &sys_prompt_owned,
-        .applied_prompt_setting = &applied_prompt_setting,
-        .applied_output_style = &applied_output_style,
-        .memory_block = &memory_block,
-        // 记忆首注状态（2026-11-27）：/clear 要复位它们，下一条消息重新注入。
-        .mem_injected = &mem_injected,
-        .mem_block_rebuilt = &mem_block_rebuilt,
-        .mem_topic_baseline = &mem_topic_baseline,
-        .mem_block_ids = &mem_block_ids,
-        // /context 的占用口径与提示符同源（校准系数）。
-        .token_calib = &token_calib,
-        .facts_block = &facts_block,
-        .plan_block = &plan_block,
-        .plan_raw_last = &plan_raw_last,
-        .env_block = &env_block,
-        .total_input_tokens = &total_input_tokens,
-        .total_output_tokens = &total_output_tokens,
-        .total_cached_tokens = &total_cached_tokens,
-        .ttft_sum_ms = &ttft_sum_ms,
-        .ttft_samples = &ttft_samples,
-        .ttft_last_ms = &ttft_last_ms,
-        .total_reasoning_tokens = &total_reasoning_tokens,
-        .monitor = &monitor,
-        .live_llm_calls = &live_llm_calls,
-        .live_llm_429s = &live_llm_429s,
-        .live_est_tokens = &live_est_tokens,
-        .live_trace = &live_trace,
-        .reflector = &reflector,
-        .reg = &reg,
-        .denial_state = &denial_state,
-        .window_queries = &window_queries,
-        .window_tools = &window_tools,
-        .sessions = sess_store,
-        .window_errors = &window_errors,
-        .prompt = prompt,
+            .w = w,
+            .ow = ow,
+            .r = r,
+            .io = io,
+            .file_writer = &file_writer,
+            .history = &history,
+            .switcher = &switcher,
+            .current_mode = &current_mode,
+            .log = &log,
+            .fhist = &fhist,
+            .rollback_engine = &rollback_engine,
+            .message_count = &message_count,
+            .injected_count = &injected_count,
+            .evbus = &evbus,
+            .mem_sys = &mem_sys,
+            .kgraph = &kgraph,
+            .mcp_cfg = &mcp_cfg,
+            .mcp_sessions = &mcp_sessions,
+            .skill_loader = &skill_loader,
+            .skill_manifest = skill_manifest,
+            .skill_manifest_slot = &skill_manifest,
+            .rules_state = &rules_state,
+            .rules_text = rules_text,
+            .rules_text_slot = &rules_text,
+            .rules_fp = &rules_fp_last,
+            .sys_prompt = &sys_prompt,
+            .sys_prompt_owned = &sys_prompt_owned,
+            .applied_prompt_setting = &applied_prompt_setting,
+            .applied_output_style = &applied_output_style,
+            .memory_block = &memory_block,
+            // 记忆首注状态（2026-11-27）：/clear 要复位它们，下一条消息重新注入。
+            .mem_injected = &mem_injected,
+            .mem_block_rebuilt = &mem_block_rebuilt,
+            .mem_topic_baseline = &mem_topic_baseline,
+            .mem_block_ids = &mem_block_ids,
+            // /context 的占用口径与提示符同源（校准系数）。
+            .token_calib = &token_calib,
+            .facts_block = &facts_block,
+            .plan_block = &plan_block,
+            .plan_raw_last = &plan_raw_last,
+            .env_block = &env_block,
+            .total_input_tokens = &total_input_tokens,
+            .total_output_tokens = &total_output_tokens,
+            .total_cached_tokens = &total_cached_tokens,
+            .ttft_sum_ms = &ttft_sum_ms,
+            .ttft_samples = &ttft_samples,
+            .ttft_last_ms = &ttft_last_ms,
+            .total_reasoning_tokens = &total_reasoning_tokens,
+            .monitor = &monitor,
+            .live_llm_calls = &live_llm_calls,
+            .live_llm_429s = &live_llm_429s,
+            .live_est_tokens = &live_est_tokens,
+            .live_trace = &live_trace,
+            .reflector = &reflector,
+            .reg = &reg,
+            .denial_state = &denial_state,
+            .window_queries = &window_queries,
+            .window_tools = &window_tools,
+            .sessions = sess_store,
+            .window_errors = &window_errors,
+            .prompt = prompt,
         };
         const dres = try dispatch_mod.dispatchSlash(&ctx, input);
         if (dres == .quit) break;
@@ -2640,6 +2717,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 break;
             }
 
+            // 轮间命令（2026-12-09 一期）：回合中排队的只读/设置类命令在
+            // 这个安全点执行（工具批次已收尾、下一次请求还没发）——排在
+            // 消息注入之前，这样 /mode plan、/model X 对下一轮请求就生效。
+            runMidturnCommands(&ctx, w);
             // P4 mid-turn injection: messages the user typed + Enter'd
             // while the model was generating enter the conversation HERE —
             // the next iteration's request includes them, so supplements
@@ -3056,6 +3137,7 @@ test "fillAutoSubmitFromQueue: command alone, then the message run behind it" {
         @memcpy(lineinput.queued_msgs[i][0..it.len], it);
         lineinput.queued_lens[i] = it.len;
         lineinput.queued_cmd[i] = it[0] == '/';
+        lineinput.queued_wait[i] = false;
     }
     lineinput.queued_count = items.len;
 
@@ -3127,7 +3209,6 @@ fn traceAddStep(
 /// regionBegin, read by streamCb's tick on the same thread.
 // Turn timing/round/trace-path state lives in util/turn_clock.zig (R2:
 // three loose globals → one atomic namespaced object, single writer).
-
 
 pub fn findMcpSession(sessions: []*mcp_mod.session.McpSession, name: []const u8) ?*mcp_mod.session.McpSession {
     for (sessions) |sess| {

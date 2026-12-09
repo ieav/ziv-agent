@@ -860,3 +860,50 @@ USAGE.md（/config 截图补成 16 项并按真实顺序、MODAL 退出不再「
 ### 报告标为「未实跑验证」的（不要当结论）
 
 `/style` 漏同步基线的运行时后果；Claude 后端回传 thinking 块不带 signature 对真实 Anthropic API 是否被拒；`classifier.zig:171` 裁决缓存在并发下是否被触发（当前 dispatch 传 provider=null、oneshot 单线程）；`/resume` 后 system 块是否重复；日志 `tryLock` 失败丢行的实际发生率；`.ziv/tasks` 相对路径在真实子目录场景的落点；`SQLITE_THREADSAFE=0` 下跨线程共用的实际崩溃概率。
+
+## P48 续（2026-12-09）轮间命令一期 + Ctrl+O 回溯展开
+
+**背景**：用户实测两个问题——① 回合中敲 `/config` 被告知「回合结束后执行」，一个 20 轮的回合要等 20 轮（唯一的提前出口是 Esc，而 Esc 会取消整个回合并撤回输入）；② 「现在就想看刚才被藏的输出」，Ctrl+O 只影响后续输出，唯一出路 `/last` 又是命令、同样排队。用户的判断：配置类命令不该等整个回合，最多换模型要等一个合适的中间过程——与代码现状一致：`lineinput.zig` 的排队逻辑写死「commands wait for the turn to end」，而每次工具批次之后本来就有消费点（P4 注入），只是把命令原地跳过了。
+
+### A. 轮间命令（一期）
+
+- **分级**：`util/slash_commands.zig` 的 `CommandSpec` 加 `midturn: Midturn`（`display` / `settings` / `wait`，默认 wait——新命令不声明就不冒险）+ `midturnClass(input)`。打标 18 条：只读类 13（help / version / stats / tools / terminal-setup / context / trace / history / tasks / bg / last / knowledge / skills），设置类 5（model / mode / config / style / effort）。其余（clear / resume / undo / rewind / compact / plan / run / quit / memory / research / diagnose / mcp / skill / agents）、未知命令、技能名、带换行的粘贴 = wait
+- **排队**（`lineinput.zig`）：每槽多一个 `queued_wait`；回显按类写「下一轮间隙执行 / 下一轮间隙生效 / 回合结束后执行」。新接口 `queuedTakeRunnable()`：交出最靠前的可轮间执行命令，普通消息不挡路，更靠前的 wait 类命令挡路（保持先后顺序）。`queuedTake()`（消息注入）与 `queuedTakeAny()`（回合尾）不变
+- **执行**（`repl.zig` 的 `runMidturnCommands`）：调用点 = 工具批次收尾后、`batch_aborted` 判断之后、P4 消息注入之前——排在消息注入前面，`/mode plan`、`/model X` 对下一轮请求就生效。每条命令照 `turn/ask.zig` 的 y/N 门：`regionEnd` → 执行（输出与菜单按提示符态打印）→ 没挂回去就 `regionBegin`——不重挂的话之后整轮 `regionStatus` 空操作（`error_recovery.zig:70` 的死代码注释记着这个坑）。目录里的命令除 `/quit` 都返回 `.handled`，`/quit` 是 wait 类到不了这里。命令出错只打印不中断回合
+- **没回显过的命令补回显**：`turn/stream.zig:583` 在每次生成开始前用 **null writer** 预排空上一窗口积压的按键，这条路径入队的命令没有排队回显（`queued_echoed=false`，设计上靠消费点补）——轮间执行点现在也是它的消费点，执行前先 `echoCommittedDirect`。写 pty 场景时每次都撞上这个窗口（脚本一看到上一轮输出就敲键，正落在「工具批次刚结束、下一轮生成还没开始」的几毫秒里）；真人敲键多在工具运行期间，走带回显的正常路径
+- **边界**：模型在一次长生成里时没有轮间点，只读/设置类同样要等这次生成结束（符合预期）；Esc 取消走 `batch_aborted` 的 break，在排空点之前——取消后命令留到回合尾执行（S55 首次调试时实证）
+
+### B. Ctrl+O 回溯展开
+
+- `turn/tools.zig` 的 `LastTools` 环每槽加 `hidden` 标记：`printToolBody` 在 key 档把输出藏成「N 行已隐藏」时 `markHidden()`；`hiddenRefs()` 新→旧列出尚未展开的；`clearHidden()`。新输出覆盖槽位时清零
+- `lineinput.zig` 加 `on_verbose_expand` 钩子（切档反馈行之后调，提示符与回合中两个按键点都接）；`repl.zig` 的 `expandHiddenOutputs` 把最近 `EXPAND_HIDDEN_MAX = 3` 条按**当前档位**补打（旧→新，每条一行「↳ 展开 /last N：工具名」+ 完整体），然后清标记。没有待展开的就是 no-op。经 `ow` 打印——回合中落在 live region 上方。补打只进转写，不动历史（模型侧一直拿完整结果）
+- 上限 3 的取舍：一批工具通常 1–5 个，3 条够看清「刚才那步做了什么」，又不至于把刚静下来的屏幕再刷一遍；全文仍走 `/last`
+
+### 验证
+
+- 单测 601 pass / 5 skip（606，新增 3：`midturnClass` 分级、`queuedTakeRunnable` 的挡路语义、`LastTools` 的 hidden 记账含绕环覆盖）
+- pty：S35 改为新契约（`/stats` 在轮间执行、输出位于工具轮与冻结行之间、region 重挂）；新增 S55（mock 四轮：第 2 轮 sleep 6 期间敲 `/mode plan` `/version` `/run x` 与 Ctrl+O——`/mode` 轮间执行且**第 3 轮的 Bash 被 plan 模式拒**、`/version` 轮间执行、`/run x` 回合结束后才出 Usage 行、Ctrl+O 当场补打 20 行、三条命令都没上 wire）与 S56（提示符下 Ctrl+O 展开上一回合被藏的输出且只展开一次；`/run` 被抬到 brief 不产生展开）。三条连跑 3 次全绿
+- 测试脚手架的两处教训：ZivSession 的 `read_until` 只在**新字节到达**时才检查模式——与上一行同批到达、之后终端不再输出的行（回合尾自动执行的命令输出）要用 `read_until_seen` + 断言顺序；队列上限 `QUEUED_MAX = 4`，测试塞 5 条直接越界 abort
+- 全量 pty 套件 56/56 全绿（连跑结果见下方「补记」）
+
+### 没做（二期 / 待裁定）
+
+- 只读类在**工具运行期间**即时执行（一期统一走轮间点；工具期主线程空闲，技术上可行，但输出会与工具阶段的状态行刷新交错，要单独验证）
+- `/memory`、`/mcp list`、`/agents` 这类「部分子命令只读」的仍整条归 wait——按子命令细分要动目录结构
+- 排队回显只在 Enter 时出现一次；命令多了看不到「还剩几条没执行」（状态行只有总条数）
+- 首次调试时注意到的既有行为（未改）：`stream.zig:583` 的 null-writer 预排空会把那个窗口里敲的普通消息也无回显入队（消息的回显由注入点补，设计内）
+
+### 补记：P48 欠下的 pty 债，这次一并还清
+
+P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套件被 P47 改到一半」）。这次全量首跑 56 个里红了 6 个，全部是 P48 的契约变化、与一期无关：
+
+| 场景 | 红的原因 | 处理 |
+|---|---|---|
+| S12 | 一次 Ctrl+O 期望「简要」（旧两态：详细 → 简要）；三态下 key → 全量 → 简要 → 关键链路 | 文案断言随三态更新 |
+| S43 | 等 `⏳ 第1轮`；P48 把状态行首字符换成了 spinner 帧 | 去掉 `⏳` 前缀 |
+| S20 / S21 / S28 | 断言工具输出正文（TaskGet 全文 / 子代理报告 / ToolRecall 尾部）；默认 key 档把正文藏了，`/run` 只抬到 brief | 套件基线固定在 **full 档**（`ZivSession` 往重定向后的 HOME 写一份用户级 settings，不碰真实配置；项目层按字段覆盖用户层，S55/S56 显式写 key） |
+| S35 | 回合尾命令输出的等待方式 + trace 落盘晚于冻结行的既有竞态 | 改契约（轮间执行）+ 缓冲匹配 + 轮询等 trace |
+
+- 套件基线带来的连锁：S50 断言 git 状态 clean，而基线文件 `~/.config/ziv/settings.json` 落在它那个仓库里（HOME 就是项目目录）→ `.gitignore` 补 `.config/`（同 `.local/` 的既有做法）
+- `ZivSession.read_until` 只在**新字节到达**时才检查模式：与上一行同批到达、之后终端不再输出的行（回合尾自动执行的命令输出、冻结行、Ctrl+O 展开的正文）会干等到超时——单跑时常过、全量跑时抖。S35 / S55 / S56 里这类等待一律改 `read_until_seen` + 断言顺序，或 `drain` 后判包含
+- 稳定性：全量连跑两遍 56/56；S50 / S56 单独各 3 次

@@ -49,9 +49,13 @@ pub const LastTools = struct {
     var name_lens: [N]usize = @splat(0);
     var head: usize = 0; // next write slot; newest lives at (head+N-1)%N
     var count: usize = 0;
+    /// 该槽的输出在转录里被 key 档藏起来过、且还没被 Ctrl+O 的回溯展开
+    /// 补打过（2026-12-09 一期）。新写入覆盖时清零；展开后清零。
+    var hidden: [N]bool = @splat(false);
 
     pub fn push(name: []const u8, output: []const u8) void {
         const i = head;
+        hidden[i] = false;
         lens[i] = @min(output.len, CAP);
         @memcpy(buf[i * CAP .. i * CAP + lens[i]], output[0..lens[i]]);
         const nl = @min(name.len, names[i].len);
@@ -67,6 +71,37 @@ pub const LastTools = struct {
         const i = (head + N - n) % N;
         return .{ .name = names[i][0..name_lens[i]], .output = buf[i * CAP .. i * CAP + lens[i]] };
     }
+
+    /// key 档把一个工具体藏成「N 行已隐藏」之后调用（紧随 push）——给
+    /// Ctrl+O 离开 key 档时的回溯展开记账。没 push 过就是 no-op（单测
+    /// 直接调 printToolBody 的情形）。
+    pub fn markHidden() void {
+        if (count == 0) return;
+        hidden[(head + N - 1) % N] = true;
+    }
+
+    pub const HiddenRef = struct { n: usize, name: []const u8, output: []const u8 };
+
+    /// 尚未展开的被藏输出，新→旧，最多填满 buf。`n` 是 /last 的序号。
+    pub fn hiddenRefs(buf_out: []HiddenRef) []HiddenRef {
+        var k: usize = 0;
+        var n: usize = 1;
+        while (n <= count and k < buf_out.len) : (n += 1) {
+            const i = (head + N - n) % N;
+            if (!hidden[i]) continue;
+            buf_out[k] = .{
+                .n = n,
+                .name = names[i][0..name_lens[i]],
+                .output = buf[i * CAP .. i * CAP + lens[i]],
+            };
+            k += 1;
+        }
+        return buf_out[0..k];
+    }
+
+    pub fn clearHidden() void {
+        @memset(&hidden, false);
+    }
 };
 
 /// Full tool output into the transcript, 2-space indented, one line per
@@ -80,7 +115,9 @@ pub const LastTools = struct {
 /// 前 3 行 + 折叠标记（原两态的"简要"）；key=关键链路——工具体 0 行
 /// （仅 ≤3 行的状态类小输出放行），只留工具头/耗时行。三态也管
 /// printToolCallPreview（key 档长参数收成单行摘要）与 diff 预览（key
-/// 档不展开）。只影响后续输出——已打印内容终端无法回溯折叠。持久化在
+/// 档不展开）。只影响后续输出——已打印内容终端无法回溯**折叠**；反方向
+/// 可以：离开 key 档时 repl 把 key 档期间藏起来的最近几条按新档补打
+/// （LastTools.markHidden / hiddenRefs 记账）。持久化在
 /// settings 的 tool_output_display（config.zig），Ctrl+O 切档即写盘。
 /// Atomic、relaxed 即可：UI 线程写、工具线程池读，只需无撕裂，无需
 /// 顺序保证（2026-11-07 审查 B 项加固）。
@@ -144,7 +181,8 @@ pub fn printToolBody(w: *std.Io.Writer, raw: []const u8, lang: ?ts.Lang) void {
             std.Io.Writer.writeAll(w, "\x1b[0m") catch {};
             return;
         }
-        std.Io.Writer.print(w, "  \x1b[2m… {d} 行已隐藏（Ctrl+O 切档 · /last 查全文）\x1b[0m\n", .{total}) catch {};
+        std.Io.Writer.print(w, "  \x1b[2m… {d} 行已隐藏（Ctrl+O 切档即展开最近几条 · /last 查全文）\x1b[0m\n", .{total}) catch {};
+        LastTools.markHidden();
         return;
     }
     if (displayLevel() == .brief) {
@@ -257,6 +295,7 @@ test "printToolBody: brief 3-line fold; key hides body but passes status-class o
 test "LastTools: ring order and wrap" {
     LastTools.head = 0;
     LastTools.count = 0;
+    LastTools.clearHidden();
     LastTools.push("bash", "out-1");
     LastTools.push("read", "out-2");
     try std.testing.expectEqualStrings("out-2", LastTools.get(1).?.output);
@@ -580,4 +619,35 @@ test "renderCodeDiff colors edits and hides unchanged context" {
     const out3 = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, out3, "改动过大不展开 diff") != null);
     try std.testing.expect(std.mem.indexOf(u8, out3, "\x1b[31m- old line") == null);
+}
+
+test "LastTools hidden bookkeeping: mark → newest-first refs → clear; overwritten slot drops its mark" {
+    LastTools.head = 0;
+    LastTools.count = 0;
+    LastTools.clearHidden();
+    // 没内容时记账是 no-op。
+    LastTools.markHidden();
+    LastTools.push("bash", "out-1");
+    LastTools.push("read", "out-2");
+    LastTools.markHidden(); // read 被藏
+    LastTools.push("grep", "out-3");
+    LastTools.markHidden(); // grep 被藏
+    var refs: [3]LastTools.HiddenRef = undefined;
+    const got = LastTools.hiddenRefs(&refs);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqualStrings("grep", got[0].name); // 新→旧
+    try std.testing.expectEqual(@as(usize, 1), got[0].n);
+    try std.testing.expectEqualStrings("read", got[1].name);
+    try std.testing.expectEqual(@as(usize, 2), got[1].n);
+    try std.testing.expectEqualStrings("out-2", got[1].output);
+    // 上限：只要 1 条时给最新的那条。
+    var one: [1]LastTools.HiddenRef = undefined;
+    try std.testing.expectEqual(@as(usize, 1), LastTools.hiddenRefs(&one).len);
+    // 展开后清零。
+    LastTools.clearHidden();
+    try std.testing.expectEqual(@as(usize, 0), LastTools.hiddenRefs(&refs).len);
+    // 绕环覆盖：被藏的槽被新输出顶掉后不再出现（8 槽全被重写）。
+    LastTools.markHidden();
+    for (0..LastTools.N) |_| LastTools.push("x", "y");
+    try std.testing.expectEqual(@as(usize, 0), LastTools.hiddenRefs(&refs).len);
 }
