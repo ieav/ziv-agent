@@ -10,6 +10,7 @@ const menu = @import("../util/menu.zig");
 const llm = @import("../llm/mod.zig");
 const config_mod = @import("../config.zig");
 const format_mod = @import("../util/format.zig");
+const http_body = @import("../util/http_body.zig");
 const effort_mod = @import("../llm/effort.zig");
 const openai_mod = @import("../llm/openai.zig");
 const repl_mod = @import("../repl.zig");
@@ -391,7 +392,7 @@ fn configPickModel(w: *std.Io.Writer, r: *std.Io.Reader, file_writer: *std.Io.Fi
 /// Fetch the model list a configured endpoint exposes.
 /// OpenAI-compatible: GET {base}/models (Bearer); Anthropic: GET {base}/v1/models
 /// (x-api-key); Ollama: GET {host}/api/tags. Caller frees each name + slice.
-fn fetchGatewayModels(alloc: std.mem.Allocator, io: std.Io, switcher: *ModelSwitcher, backend: llm.BackendType) ![][]const u8 {
+pub fn fetchGatewayModels(alloc: std.mem.Allocator, io: std.Io, switcher: *ModelSwitcher, backend: llm.BackendType) ![][]const u8 {
     var client = std.http.Client{ .allocator = alloc, .io = io };
     defer client.deinit();
 
@@ -436,9 +437,13 @@ fn fetchGatewayModels(alloc: std.mem.Allocator, io: std.Io, switcher: *ModelSwit
     var response = try req.receiveHead(&redirect_buf);
     if (response.head.status.class() != .success) return error.FetchFailed;
 
-    var transfer_buf: [8192]u8 = undefined;
-    const reader = response.reader(&transfer_buf);
-    const body = try readHttpBodyCapped(reader, alloc);
+    // 按协商到的编码解压后整份读（网关对 /models 也回 gzip——同 TODO P51；
+    // 此前读到压缩字节，BadJSON，配好端点后列不出模型）。读不出 / 解不开
+    // 与解析不了同等对待：这份列表没法用。
+    const body = http_body.readPlain(alloc, &response, .limited(4 * 1024 * 1024)) catch |e| {
+        if (e == error.OutOfMemory) return e;
+        return error.BadJSON;
+    };
     defer alloc.free(body);
     // DOM lives in an arena that dies here; model names are duped out below
     // (the old leaky parse left the whole DOM behind on the session heap).
@@ -459,18 +464,6 @@ fn fetchGatewayModels(alloc: std.mem.Allocator, io: std.Io, switcher: *ModelSwit
         try names.append(alloc, try alloc.dupe(u8, id.string));
     }
     return names.toOwnedSlice(alloc);
-}
-
-fn readHttpBodyCapped(reader: *std.Io.Reader, alloc: std.mem.Allocator) ![]u8 {
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(alloc);
-    var chunk: [8192]u8 = undefined;
-    while (list.items.len < 4 * 1024 * 1024) {
-        const n = reader.readSliceShort(&chunk) catch break;
-        if (n == 0) break;
-        try list.appendSlice(alloc, chunk[0..n]);
-    }
-    return list.toOwnedSlice(alloc);
 }
 
 /// After configuring an endpoint, offer the models it actually serves.

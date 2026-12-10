@@ -5,6 +5,7 @@ const std = @import("std");
 const registry = @import("../tools/registry.zig");
 const auth = @import("../tools/auth_mode.zig");
 const classifier_mod = @import("../tools/classifier.zig");
+const effort_mod = @import("../llm/effort.zig");
 const denial_tracker_mod = @import("../tools/denial_tracker.zig");
 const config_mod = @import("../config.zig");
 const lineinput = @import("../util/lineinput.zig");
@@ -316,6 +317,7 @@ pub fn permissionGate(
     if (mode == .auto and decision == .ask) {
         if (switcher.getProvider() catch null) |p| {
             var lc = classifier_mod.LLMClassifier.init(alloc, p, switcher.modelName());
+            lc.effort = effort_mod.auxEffort(effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max);
             // Fail CLOSED: on classifier error fall back to asking the user
             // (fail-open silently allowed writes when the LLM was down).
             const cr = lc.classify(tool_def, input) catch classifier_mod.ClassifierResult{ .block = .{ .reason = "classifier unavailable — confirm manually" } };

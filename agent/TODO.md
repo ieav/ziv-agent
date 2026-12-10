@@ -1005,3 +1005,41 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 - **同类排查**：全仓扫「以 `[]const u8` / `?[]const u8` 声明、又被 `free` 的变量」，757 处 `free` 里命中 8 个候选，逐个核实——4 处有守卫（空串字面量 + 长度或标志位，只释放堆内存：`tool_recall.zig:70`、`dispatch.zig:1505`、`memory_ops.zig:4455`、`memory_ops.zig:4363`），4 处是脚本按名字误配（`lineinput.zig` 里同名的局部 `line` 实为 `takeLine` / `print` 的堆内存）。**没有第二处**
 
 教训：崩溃报告只说明「当时那个二进制崩了」，先查记录再定性——那次崩溃本身就是被测试套件抓到并修掉的。
+
+## P51（2026-12-10）非流式 LLM 调用读到 gzip 压缩正文——记忆提取静默失效 27 天（版本 0.9.7）
+
+**现象**：用户看到 `[上次会话的记忆提取网关 / 传输连续 8 次失败或中途被打断（已按 1 分钟到 8 小时退避重试）——关键词兜底没有找到可入库的事实]`，问是不是问题。
+
+**结论**：是，而且比提示说的大——**所有非流式 LLM 调用**（`Provider.complete()`）对这个网关全部失败，只是各自静默降级，聊天主链路（流式）正常所以没人发现。
+
+**根因（三层，逐层实测）**
+
+| # | 层 | 证据 | 修法 |
+|---|---|---|---|
+| R1 | Zig 的 HTTP 客户端默认声明 `accept-encoding: gzip, deflate`（`std/http/Client.zig:827`），网关照办回 gzip；ziv 用 `Response.reader()` 读非流式正文，而这个接口按文档交出**压缩字节**（`Client.zig:731`「If compressed body has been negotiated this will return compressed bytes」）→ JSON 解析失败 → `InvalidRequest`，**不写详情、不记 ERR 行**。同一根因的另外两个调用点（闭环复查时补）：`/config` 配好端点后拉模型列表（`config_menu.zig` `fetchGatewayModels`——实测网关对 `/models` 同样回 gzip，一个模型都列不出来）、远程 MCP 的 HTTP 响应（`mcp/http.zig`） | 独立 Zig 探针按 ziv 同样的调法打网关：`content_encoding=gzip`、正文开头 `1f 8b 08 00`、解析 `SyntaxError`；换 `readerDecompressing` 即正常。curl 默认不声明 gzip 所以复现不出来；`curl -H 'accept-encoding: gzip, deflate' …/models` → `content-encoding: gzip` | 解压器抽到 `util/http_body.zig`（`readPlain` 整份读、`Decoder.reader` 增量读；`std.http.Client.fetch` 同一套写法）；`llm/provider.zig` `readBodyPlain` 包一层并给读不出 / 解不开补错误详情；`openai.zig` / `claude.zig` 的非流式读体、`readErrorBody`、模型列表、MCP HTTP 都走它。`noteUnparseableBody`：200 但正文不是补全时，把长度 / 开头 4 字节 / 可打印摘要写进错误详情与 `[ERR]` 行（gzip 魔数时点明） |
+| R2 | 解压之后还有一层：提取调用的输出上限 2048（`memory_ops.zig` `llmExtractReplyText`），思考型模型默认把额度全烧在推理上——glm-5.3 同一份存档：`finish_reason=length`、思考 2045 token、正文只有 `{"`、22.7 秒 | 探针加 `reasoning_effort: "low"` 重放：0 思考、603 token、7 秒出全量 JSON | `BackgroundLlmConfig.effort`（`effort.auxEffort`：固定档照用、auto → low，与压缩摘要同一口径），提取（同步档 / 延迟档）、反思、洞察质量门、权限分类器都带上；网关不认时走已有的 400 去参重试 |
+| R3 | 分类与提示：`InvalidRequest` 被归为传输类失败（`pendingWorker`：只有空回复算确定性失败），按 1 分钟到 8 小时退避走满 8 轮才放弃，提示说「网关 / 传输失败」——一个确定性错误查不到任何原因 | `~/temp/chat/.ziv/logs/ziv.log(.prev)` 里 20 多条 `err=InvalidRequest` 全部不带 detail | 诊断信息补齐（R1 的后半）。**分类没改**，理由见下「没做」第 2 条 |
+
+**影响面（已证实的）**
+
+- `~/temp/chat/.ziv/memory.db` 最后一条新记忆停在 **2026-11-13 17:02:37**；`pending_extract/` 最老的卡住存档落盘于 2026-11-13 22:10（stem `1794579045139`）——到 2026-12-10 共 27 天零写入，积压 6 份（2026-11-13 / 11-26 / 12-04 / 12-08 / 12-09 / 12-10）
+- 2026-12-10 08:37:17 与 08:38:08，用户当前这个会话（旧二进制）各放弃了一份存档，关键词兜底一无所获——这两份会话的 LLM 记忆已不可恢复
+
+**影响面（同一代码路径，按代码推断、未逐个实跑）**：提炼压缩（`turn/history.zig` `callSummary`——日志里压缩策略已是 `phi+slim` 有损截断）、子代理（`agent/subagent.zig` 的 `complete`）、权限分类器（`tools/classifier.zig`）、反思（`memory_ops.zig` `reflectWorker`）。**没查清**：为什么从 2026-11-13 开始——可能是网关侧开始压缩，也可能是当时二进制变了，两侧都没有留证，不下结论。
+
+**验证**
+
+- 单测 606 pass / 5 skip / 0 fail（新增 5 个：gzip 响应体解出正文；200 非补全正文带原因；`http_body` 整份读明文 / gzip + 增量读 gzip；模型列表解 gzip；`Decoder` 的窗口分配——`tests/agent_e2e.zig` 与 `util/http_body.zig`，mock 加 `gzip_json` / `not_json` / `gzip_models` 三档，并接受不带 Content-Length 的无体请求）
+- pty **62/62 ALL GREEN**；新增 S62（网关按 `Accept-Encoding` 压缩非流式响应 + 断言提取请求带 `reasoning_effort=low`）。S62 在装机旧二进制上复现失败：`.retry` 落盘、请求不带强度
+- 真网关：把卡住的 `1796382595710.txt`（2026-12-04 的会话）拷进隔离目录跑新二进制——**8.5 秒**出 `[上次会话的记忆提取已完成并入库]`，入库 10 条
+
+**没做 / 待裁定**
+
+1. 流式路径仍用 `response.reader()`：SSE 响应不压缩，没动。遇到会给流式响应加 gzip 的网关同样会坏。
+2. `InvalidRequest` 仍按传输类退避，**没有改成确定性三振**（提方案时我说要改，动手时改了主意）：三振会在同一个会话的几分钟内删掉存档——这次正是 15.4 小时的退避让 6 份存档活到修复；确定性失败留档等人修比立刻丢掉好。
+3. `classifier.zig:71` 的失败放行没动（P49 清单项，待裁定）；`auth_mode.zig` 那条构造分类器的路径没接强度（`agent_dispatch` 传的是空 provider，走不到）。
+4. 其余 `response.reader()` 调用点没动：`tools/web_fetch.zig`、`knowledge/search.zig` 自带透明解压；`ollama.zig` 的对端是本地服务不压缩；`util/http_client.zig` 全仓无人 import（死模块，待另行裁定删不删）。**更正**：本条初版写「`mcp/http.zig`、`config_menu.zig` 未见故障」是没实测的断言——闭环复查时用 curl 实测 `/models` 回 gzip，模型列表在这台网关上是坏的，两处已一并改走解压器。
+5. 用户当前会话还是旧二进制（PID 7862，`/usr/local/bin/ziv` 2026-12-10 08:30 安装），还在按旧逻辑消耗重试次数：最老那份存档第 6 次失败，2026-12-10 12:41:58 之后会再试——**需要装新二进制并重启 ziv**。积压存档的退避计时保留，重启后各自到点自动补提。
+6. 探针脚本与请求体留在 `/tmp/ziv_diag/`（`probe*.zig`、`probe.py`），不入仓。
+7. `/effort max` 档下辅助调用**不发** `reasoning_effort`（`effort.fixedEffort`：max = 不发参数、用模型默认）——思考型模型默认推理重时，提取仍会被 2048 的输出上限截断、三振后放弃存档。这是 2026-12-06 定下的「固定档照用」口径（压缩摘要同样如此），要不要给辅助调用单独封顶待裁定；用户当前是 auto → low，不受影响。
+

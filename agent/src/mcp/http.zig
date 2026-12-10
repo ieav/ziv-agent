@@ -4,6 +4,7 @@
 const std = @import("std");
 const jsonrpc = @import("jsonrpc.zig");
 const message = @import("../llm/message.zig");
+const http_body = @import("../util/http_body.zig");
 
 pub const HttpTransport = struct {
     allocator: std.mem.Allocator,
@@ -105,8 +106,12 @@ pub const HttpTransport = struct {
         const content_type = ct_buf[0..ct_len];
 
         // Read the body (either JSON or SSE).
-        var transfer_buf: [8192]u8 = undefined;
-        const reader = response.reader(&transfer_buf);
+        // 按协商到的编码解压（TODO P51：客户端默认声明接受 gzip，远程服务器
+        // 照办时 `response.reader()` 交出压缩字节，JSON-RPC 解析不了）。窗口
+        // 走 arena，随它一起释放。
+        var decoder = http_body.Decoder.init(arena, response.head.content_encoding) catch return null;
+        defer decoder.deinit();
+        const reader = decoder.reader(&response);
         const raw = readCapped(arena, reader) catch |err| {
             // Surface an oversized body as its own error — swallowing it
             // made the caller report a generic CallFailed for a tool that

@@ -22,7 +22,7 @@
 |---|---|---|
 | `release.sh` | 出包脚本：5 目标交叉编译 → tar.gz/zip/pkg → SHA256SUMS + install.sh/ps1 | 跟踪 |
 | `dist/` | release.sh 产物（`ziv-v<版本>/`：5 平台二进制 + 校验和 + 安装脚本）。**不跟踪**（2026-11-22 用户裁定，见 agent/CLAUDE.md；分发走 GitHub Releases） | 忽略 |
-| `scripts/` | 开发脚本：`pty_suite.py`（61 个场景 pty 端到端测试，TUI 行为改动的验收标准；用法 `python3 scripts/pty_suite.py zig-out/bin/ziv`）；同目录 `bench/` 是真模型效率基准（2026-12-06 入仓：录制代理 / pty 驱动 / 沙盒 / 分析，见其 README）。**没有 CI**——这些只在本地手跑；`bench` 同样跟踪；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
+| `scripts/` | 开发脚本：`pty_suite.py`（62 个场景 pty 端到端测试，TUI 行为改动的验收标准；用法 `python3 scripts/pty_suite.py zig-out/bin/ziv`）；同目录 `bench/` 是真模型效率基准（2026-12-06 入仓：录制代理 / pty 驱动 / 沙盒 / 分析，见其 README）。**没有 CI**——这些只在本地手跑；`bench` 同样跟踪；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
 
 ### 运行时数据
 
@@ -76,6 +76,6 @@
 | `checkpoint/` | 文件历史 file_history、操作日志 op_log、回滚 rollback |
 | `task/` | 并发基建：mpsc 队列、事件总线 event_bus、cron；**线程池 thread_pool 已退役**（二进制零符号，工具批次改用按批 `std.Thread.spawn`） |
 | `math/` | 数学原语：π 环形缓冲、e 增长/sigmoid、φ 浓缩（Fibonacci 哈希 / 黄金分割搜索）——设计三件套的落点 |
-| `util/` | 基础设施：termio（终端模式）、lineinput（输入区/region）、menu、cleanup、zivroot（锚点）、env、diff… |
+| `util/` | 基础设施：termio（终端模式）、lineinput（输入区/region）、menu、cleanup、zivroot（锚点）、env、http_body（HTTP 响应体按协商编码解压后读取——`llm` 非流式、`/config` 模型列表、远程 MCP 共用）、diff… |
 | `tests/` | e2e + 集成测试 |
 | `config.zig` / `system_prompt.zig` | 配置三层加载/保存（用户 → 项目 → 本地）+ 系统提示词与输出风格 |

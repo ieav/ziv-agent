@@ -28,7 +28,7 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 // ── mock gateway ─────────────────────────────────────────────────────
 
-const MockMode = enum { happy, stall, gate_yes, gate_no, fail, happy_ka, truncate_once, truncate_always, slow_ok };
+const MockMode = enum { happy, stall, gate_yes, gate_no, fail, happy_ka, truncate_once, truncate_always, slow_ok, gzip_json, not_json, gzip_models };
 
 const MockServer = struct {
     mode: MockMode,
@@ -64,6 +64,14 @@ const happy_body =
     \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"MOCK_SUBAGENT_OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
 ;
 
+/// `{"data":[{"id":"m-gzip"}]}` 的 gzip 压缩体——/models 列表的形态。
+const gzip_models_body = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x13\xab\x56\x4a\x49\x2c\x49\x54\xb2\x8a\xae\x56\xca\x4c\x51\xb2\x52\xca\xd5\x4d\xaf\xca\x2c\x50\xaa\x8d\xad\x05\x00\x7c\x53\xe0\x29\x1a\x00\x00\x00";
+
+/// happy_body 的 gzip 压缩体（2026-12-10 RCA 的网关形态：非流式 JSON 响应带
+/// `Content-Encoding: gzip`——大模型网关自 2026-11-13 起如此，ziv 的非流式
+/// `complete()` 把它当明文解析，记忆提取 / 提炼压缩 / 子代理静默失效）。
+const gzip_body = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x13\x45\x8d\x31\x0b\xc2\x30\x14\x84\xff\xcb\xcd\x19\xec\xa4\x64\x53\x11\x87\xa2\x1d\xd4\x49\x24\x84\x36\xda\x60\x93\x17\xfa\x9e\x20\x94\xfc\x77\xd3\x41\x9d\xee\x38\xbe\xbb\x9b\xe0\x3b\x68\x04\x6a\x9f\x50\x68\x7b\xf2\xad\x63\xe8\xeb\x04\x1f\x3b\xf7\x86\x5e\x28\x04\xc7\x6c\x1f\x0e\x7a\xc2\x48\x43\x51\x58\x66\xcf\x62\xa3\xcc\x1d\x8a\xe2\x8a\xd3\x38\x34\xdb\xda\x9c\x2e\x9b\xf5\x7e\x77\x3c\x9b\xa6\x46\x56\xb8\xfb\xe8\xb9\x37\xa3\xb3\x4c\xb1\x30\x2c\x94\x90\x6f\x0a\xaf\xef\x64\x1a\x29\x24\x31\x42\x4f\x17\xcb\x73\x55\xcd\x93\x21\x0d\x4e\x3c\xc5\x5f\xbc\x54\x10\x12\x3b\xfc\xb9\x55\xce\x1f\xd4\xa5\x33\x13\xbd\x00\x00\x00";
+
 /// Serve connections until `running` flips. The request is always READ
 /// inline under the accept thread's own Io (never shared cross-thread —
 /// see agent_dispatch.ProviderStorage for why); happy responses are also
@@ -90,6 +98,21 @@ fn mockServe(server: *MockServer) void {
             std.debug.print("[stall-mock] conn #{d} t={d}ms\n", .{ server.served.load(.monotonic), time_mod.nowMillis() });
         }
         switch (server.mode) {
+            // 200 + 压缩正文 / 200 + 不是补全的正文（2026-12-10 RCA 的两种
+            // 「状态码正常、正文没法用」）。
+            .gzip_json, .not_json, .gzip_models => {
+                const gz = server.mode != .not_json;
+                const body: []const u8 = switch (server.mode) {
+                    .gzip_models => gzip_models_body,
+                    .gzip_json => gzip_body,
+                    else => "<html>upstream routed the request elsewhere</html>",
+                };
+                var rsp: [320]u8 = undefined;
+                const head = std.mem.print(&rsp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{s}Content-Length: {d}\r\nConnection: close\r\n\r\n", .{ if (gz) "Content-Encoding: gzip\r\n" else "", body.len }) catch return;
+                writeAll(stream, io, head);
+                writeAll(stream, io, body);
+                stream.close(io);
+            },
             .happy, .gate_yes, .gate_no, .truncate_once, .truncate_always => {
                 writeResponse(stream, io, server.mode, server.served.load(.monotonic));
                 stream.close(io);
@@ -179,7 +202,8 @@ fn readRequest(stream: std.Io.net.Stream, io: std.Io) bool {
                 header_end = he + 4;
             } else continue;
         }
-        const cl = parseContentLength(buf[0..header_end]) orelse return false;
+        // 没有正文的请求（GET / 无体 POST）不带 Content-Length：按 0 算。
+        const cl = parseContentLength(buf[0..header_end]) orelse 0;
         if (len >= header_end + cl) return true;
     }
     return false;
@@ -997,6 +1021,165 @@ test "summary truncation E2E: a summary that stays cut never replaces the histor
 // 该槽位随后被置 null / 被重建的新 provider 覆写 / 被并发请求改写。
 // 第二次 /model 触发 freeRetired → 经陈旧指针读垃圾 allocator →
 // 0x18 段错误（2026-11-19 用户实测）。修复 = provider 堆分配、地址终
+// 同一份 RCA 的两个旁支调用点（同一个解压器 util/http_body）：整份读——明文与
+// 压缩体读出来都是正文；增量读——远程 MCP 那条 readSliceShort 累积的路径。
+test "http_body reads plain and gzip bodies as plain bytes (whole read and incremental)" {
+    const alloc = std.heap.smp_allocator;
+    const http_body = @import("../util/http_body.zig");
+
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+
+    // ① 整份读：明文 / gzip 各一份。
+    const plain_srv = try spawnMockAt(.happy, 18930); // 独立端口窗口，见 MockServer.port_base
+    defer plain_srv.running.store(false, .release);
+    const gzip_srv = try spawnMockAt(.gzip_json, 18950);
+    defer gzip_srv.running.store(false, .release);
+    for ([_]*MockServer{ plain_srv, gzip_srv }) |srv| {
+        var client: std.http.Client = .{ .allocator = alloc, .io = io };
+        defer client.deinit();
+        const url = try alloc.print("http://127.0.0.1:{d}/v1/models", .{srv.port});
+        defer alloc.free(url);
+        const uri = try std.Uri.parse(url);
+        var req = try client.request(.GET, uri, .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var redirect_buf: [4096]u8 = undefined;
+        var response = try req.receiveHead(&redirect_buf);
+        const body = try http_body.readPlain(alloc, &response, .limited(64 * 1024));
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings(happy_body, body);
+    }
+
+    // ② 增量读：窗口远小于正文，验证的是流式解压而不是一次读全。
+    const stream_srv = try spawnMockAt(.gzip_json, 18970);
+    defer stream_srv.running.store(false, .release);
+    {
+        var client: std.http.Client = .{ .allocator = alloc, .io = io };
+        defer client.deinit();
+        const url = try alloc.print("http://127.0.0.1:{d}/mcp", .{stream_srv.port});
+        defer alloc.free(url);
+        const uri = try std.Uri.parse(url);
+        var req = try client.request(.POST, uri, .{});
+        defer req.deinit();
+        try req.sendBodyComplete(@constCast("{}"));
+        var redirect_buf: [4096]u8 = undefined;
+        var response = try req.receiveHead(&redirect_buf);
+        var dec = try http_body.Decoder.init(alloc, response.head.content_encoding);
+        defer dec.deinit();
+        const reader = dec.reader(&response);
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(alloc);
+        var chunk: [8]u8 = undefined;
+        while (true) {
+            const n = reader.readSliceShort(&chunk) catch break;
+            if (n == 0) break;
+            try got.appendSlice(alloc, chunk[0..n]);
+        }
+        try std.testing.expectEqualStrings(happy_body, got.items);
+    }
+}
+
+// /config 配好端点后列模型：同一个网关对 /models 也回 gzip——修复前读到压缩
+// 字节，BadJSON，一个模型都列不出来。
+test "config model list decompresses a gzip /models body" {
+    const alloc = std.heap.smp_allocator;
+    const model_switcher = @import("../session/model_switcher.zig");
+    const config_mod = @import("../config.zig");
+    const config_menu = @import("../commands/config_menu.zig");
+
+    const server = try spawnMockAt(.gzip_models, 18990); // 独立端口窗口，见 MockServer.port_base
+    defer server.running.store(false, .release);
+
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+
+    var settings = config_mod.Settings{};
+    settings.default_model = "gpt-models";
+    settings.api_keys.openai = "test-key";
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
+    var switcher = model_switcher.ModelSwitcher.init(settings, io);
+    defer switcher.deinit();
+
+    const names = try config_menu.fetchGatewayModels(alloc, io, &switcher, .openai);
+    defer {
+        for (names) |n| alloc.free(n);
+        alloc.free(names);
+    }
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    try std.testing.expectEqualStrings("m-gzip", names[0]);
+}
+
+// 2026-12-10 RCA：网关对非流式 JSON 响应启用 gzip，`Response.reader()` 交出
+// 的是压缩字节——修复前这里拿到 InvalidRequest（JSON 解析失败，且不带任何
+// 详情），记忆提取 / 提炼压缩 / 子代理 / 权限分类器全部静默失效近一个月。
+test "non-stream complete() decompresses a gzip response body" {
+    const alloc = std.heap.smp_allocator;
+    const model_switcher = @import("../session/model_switcher.zig");
+    const config_mod = @import("../config.zig");
+    const provider_mod = @import("../llm/provider.zig");
+
+    const server = try spawnMockAt(.gzip_json, 18890); // 独立端口窗口，见 MockServer.port_base
+    defer server.running.store(false, .release);
+
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+
+    var settings = config_mod.Settings{};
+    settings.default_model = "gpt-gzip";
+    settings.api_keys.openai = "test-key";
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
+    var switcher = model_switcher.ModelSwitcher.init(settings, io);
+    defer switcher.deinit();
+
+    const msgs = [_]provider_mod.Message{
+        .{ .role = .user, .content = &.{.{ .text = "hi" }}, .timestamp = 0 },
+    };
+    const prov = try switcher.getProvider();
+    var resp = try prov.complete(&msgs, .{});
+    defer resp.free(alloc);
+    try std.testing.expectEqual(@as(usize, 1), resp.content.len);
+    try std.testing.expectEqualStrings("MOCK_SUBAGENT_OK", resp.content[0].text);
+    try std.testing.expectEqual(@as(u32, 11), resp.usage.input_tokens);
+}
+
+// 同一份 RCA 的另一半：200 但正文不是补全时，InvalidRequest 必须带上原因
+// （长度 / 开头字节 / 摘要）——修复前错误详情为空、日志里一行都没有。
+test "non-stream complete() records why a 200 body is not a completion" {
+    const alloc = std.heap.smp_allocator;
+    const model_switcher = @import("../session/model_switcher.zig");
+    const config_mod = @import("../config.zig");
+    const provider_mod = @import("../llm/provider.zig");
+
+    const server = try spawnMockAt(.not_json, 18910); // 独立端口窗口，见 MockServer.port_base
+    defer server.running.store(false, .release);
+
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+
+    var settings = config_mod.Settings{};
+    settings.default_model = "gpt-notjson";
+    settings.api_keys.openai = "test-key";
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
+    var switcher = model_switcher.ModelSwitcher.init(settings, io);
+    defer switcher.deinit();
+
+    const msgs = [_]provider_mod.Message{
+        .{ .role = .user, .content = &.{.{ .text = "hi" }}, .timestamp = 0 },
+    };
+    provider_mod.clearErrorDetail();
+    const prov = try switcher.getProvider();
+    try std.testing.expectError(error.InvalidRequest, prov.complete(&msgs, .{}));
+    const detail = provider_mod.lastErrorDetail();
+    try std.testing.expect(std.mem.indexOf(u8, detail, "not a completion") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "3c 68 74 6d") != null); // "<htm"
+    try std.testing.expect(std.mem.indexOf(u8, detail, "<html>upstream") != null);
+}
+
 // 身不变、retire 只做零拷贝指针转移。本测试驱动用户原始序列：请求 →
 // 切换（停放）→ 重建+请求 → 再切换（释放上一位退役者），keep-alive
 // mock 保证连接真的还池（反向指针真实存在）。

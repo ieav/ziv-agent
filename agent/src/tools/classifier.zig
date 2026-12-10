@@ -52,6 +52,10 @@ pub const LLMClassifier = struct {
     /// Scopes the verdict cache: switching models starts a fresh verdict
     /// history instead of replaying the previous model's decisions.
     model_name: []const u8 = "",
+    /// 裁决调用的推理强度（effort.auxEffort：auto → low；null = 不发参数）。
+    /// ALLOW/BLOCK 一个词的回答不需要推理；不带时思考型模型把 50 的输出
+    /// 上限全烧在思考上，正文为空——裁决拿不到答案，按放行处理。
+    effort: ?llm.provider.ReasoningEffort = null,
 
     const Self = @This();
 
@@ -113,6 +117,7 @@ pub const LLMClassifier = struct {
         const response = try self.provider.complete(&messages, .{
             .max_tokens = 50,
             .temperature = 0.0,
+            .reasoning_effort = self.effort,
         });
         // Release the response DOM arena (the reason string is already duped
         // onto the classifier allocator below).

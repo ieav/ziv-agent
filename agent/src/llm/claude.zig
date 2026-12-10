@@ -62,7 +62,12 @@ pub const ClaudeProvider = struct {
         const response_body = try self.sendRequest("/v1/messages", body, opts.cancel_flag);
         defer self.allocator.free(response_body);
 
-        return self.parseResponse(response_body);
+        // 200 但正文不是补全：错误标签（InvalidRequest）自己说不出原因，
+        // 这里把正文的长度 / 开头字节记进错误详情与 [ERR] 行。
+        return self.parseResponse(response_body) catch |err| {
+            if (err == error.InvalidRequest) provider.noteUnparseableBody("Claude API", response_body);
+            return err;
+        };
     }
 
     fn stream(ptr: *anyopaque, messages: []const provider.Message, opts: provider.CompleteOptions, ctx: ?*anyopaque, cb: *const provider.StreamCallback) anyerror!void {
@@ -460,10 +465,8 @@ pub const ClaudeProvider = struct {
             return provider.failRequest(self.allocator, "Claude API", &response);
         }
 
-        // 64 KiB I/O buffer instead of a 1 MiB stack array — see openai.zig.
-        var body_buf: [64 * 1024]u8 = undefined;
-        const reader = response.reader(&body_buf);
-        return reader.allocRemaining(self.allocator, .limited(1024 * 1024)) catch |e| {
+        // 整份读成明文（网关协商到 gzip 时解压——见 provider.readBodyPlain）。
+        return provider.readBodyPlain(self.allocator, &response, .limited(1024 * 1024)) catch |e| {
             if (wd.cancelledKilled()) return error.EscCancelled;
             return e;
         };

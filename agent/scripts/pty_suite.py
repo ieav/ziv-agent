@@ -4584,6 +4584,94 @@ def s61_sigterm_pops_protocol():
 
 
 
+def s62_gzip_gateway():
+    """2026-12-10 RCA——网关对非流式 JSON 响应启用 gzip：Zig 的 HTTP 客户端默认声明
+    accept-encoding: gzip/deflate，`Response.reader()` 交出的是压缩字节，非流式
+    complete() 把它当明文解析 → InvalidRequest（不带任何详情）。聊天主链路是
+    流式（SSE 不压缩）所以一直正常，掩盖了近一个月：记忆提取 / 提炼压缩 /
+    子代理 / 权限分类器全部静默失效。
+    ① 提取请求声明了 gzip、网关照办回压缩体 → 照常解出回复并入库（修复前：
+       存档卡在 .retry 退避里，最后以「网关/传输失败」放弃）。
+    ② 提取请求带辅助档推理强度（auto → low）：不带时思考型模型把 2048 的
+       输出上限全烧在推理上，正文只剩一两个字符。"""
+    import threading, http.server, json as _json, sqlite3, gzip as _gzip
+    reqs = []  # 每个提取请求：(reasoning_effort 或 None, 请求的 Accept-Encoding)
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            if body.get("stream"):
+                self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ok'}}]})}\n\n".encode())
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                return
+            accept = self.headers.get('Accept-Encoding', '')
+            reqs.append((body.get("reasoning_effort"), accept))
+            content = _json.dumps({"facts": [{"type": "project_context", "content": "S62-GZIP 决定用本地录制代理做网关回归"}],
+                                   "entities": [], "relations": []}, ensure_ascii=False)
+            raw = _json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                               "usage": {"prompt_tokens": 5, "completion_tokens": 1}}).encode()
+            # 与真实网关同一口径：客户端声明了 gzip 才压缩。
+            gz = "gzip" in accept
+            if gz:
+                raw = _gzip.compress(raw)
+            self.send_response(200); self.send_header('Content-Type', 'application/json')
+            if gz:
+                self.send_header('Content-Encoding', 'gzip')
+            self.send_header('Content-Length', str(len(raw))); self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s62-")
+    pend = os.path.join(d, ".ziv", "pending_extract")
+    os.makedirs(pend)
+    with open(os.path.join(pend, "1700000000000.txt"), "w", encoding="utf-8") as f:
+        f.write("[user] 我们决定用本地录制代理做网关回归，代理把请求和响应原样落盘，以后可以离线重放。"
+                "这里补一些无关的细节让转录超过存档门槛：天气、午饭、终端颜色、测试跑了几遍。\n")
+
+    def rows():
+        c = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"), timeout=5)
+        try:
+            return [x[0] for x in c.execute("SELECT content FROM memories").fetchall()]
+        finally:
+            c.close()
+
+    z = ZivSession(reuse_dir=d, settings=_json.dumps({
+        "permission_mode": "bypass",  # reasoning_effort 留默认 auto
+        "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        z.wait_prompt()
+        deadline = time.time() + 10.0
+        while time.time() < deadline and not [r for r in rows() if "S62-GZIP" in r]:
+            z.clear_buf()
+            z.send("/memory\n")  # 转一圈提示符循环：顶部收 .reply 入库
+            z.read_until("Subcommands:", 15)
+            z.drain(0.4)
+        got = [r for r in rows() if "S62-GZIP" in r]
+        if got != ["S62-GZIP 决定用本地录制代理做网关回归"]:
+            raise Fail(f"fact from the gzip-compressed reply was not stored: rows={got} files={sorted(os.listdir(pend))} reqs={reqs}")
+        # 入库事务提交之后主线程才清存档文件：行已经在库里不等于文件已删。
+        deadline = time.time() + 5.0
+        while time.time() < deadline and any(n.endswith((".txt", ".reply")) for n in os.listdir(pend)):
+            time.sleep(0.05)
+        if sorted(os.listdir(pend)) != []:
+            raise Fail(f"pending_extract not cleared: {sorted(os.listdir(pend))}")
+        if not reqs or "gzip" not in reqs[0][1]:
+            raise Fail(f"the regression path was not exercised — the client did not offer gzip: {reqs}")
+        if reqs[0][0] != "low":
+            raise Fail(f"extraction must send the auxiliary effort (auto → low): {reqs}")
+        return "gzip reply ingested, effort=low"
+    finally:
+        quit_and_wait(z)
+        srv.shutdown()
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -4646,6 +4734,7 @@ SCENARIOS = [
     ("S59 exit settles late keys", s59_exit_settles_late_keys),
     ("S60 suspend pops protocol", s60_suspend_pops_protocol),
     ("S61 sigterm pops protocol", s61_sigterm_pops_protocol),
+    ("S62 gzip gateway non-stream", s62_gzip_gateway),
 ]
 
 

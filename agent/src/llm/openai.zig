@@ -108,7 +108,12 @@ pub const OpenAIProvider = struct {
         };
         defer self.allocator.free(response_body);
 
-        return self.parseResponse(response_body);
+        // 200 但正文不是补全：错误标签（InvalidRequest）自己说不出原因，
+        // 这里把正文的长度 / 开头字节记进错误详情与 [ERR] 行。
+        return self.parseResponse(response_body) catch |err| {
+            if (err == error.InvalidRequest) provider.noteUnparseableBody("OpenAI API", response_body);
+            return err;
+        };
     }
 
     fn stream(ptr: *anyopaque, messages: []const provider.Message, opts: provider.CompleteOptions, ctx: ?*anyopaque, cb: *const provider.StreamCallback) anyerror!void {
@@ -559,12 +564,9 @@ pub const OpenAIProvider = struct {
             return provider.failRequest(self.allocator, "OpenAI API", &response);
         }
 
-        // 64 KiB I/O buffer instead of a 1 MiB stack array — complete() is
-        // also called from thread-pool workers (classifier) with tighter
-        // stacks; allocRemaining grows past the buffer as needed.
-        var body_buf: [64 * 1024]u8 = undefined;
-        const reader = response.reader(&body_buf);
-        return reader.allocRemaining(self.allocator, .limited(1024 * 1024)) catch |e| {
+        // 整份读成明文（网关协商到 gzip 时解压——见 provider.readBodyPlain；
+        // 此前 `response.reader()` 交出压缩字节，正文解析不了）。
+        return provider.readBodyPlain(self.allocator, &response, .limited(1024 * 1024)) catch |e| {
             if (wd.cancelledKilled()) return error.EscCancelled;
             return e;
         };

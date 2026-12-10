@@ -17,6 +17,7 @@ const knowledge_graph = @import("../knowledge/graph.zig");
 const task_mod = @import("../task/mod.zig");
 const util_time = @import("../util/time.zig");
 const logger = @import("../util/log.zig");
+const effort_mod = @import("../llm/effort.zig");
 const math_mod = @import("../math/mod.zig");
 const env = @import("../util/env.zig");
 const system_dirs = @import("../util/system_dirs.zig");
@@ -301,11 +302,11 @@ pub fn extractableTranscript(transcript: []const u8) []const u8 {
     return transcript[wins[n - 1].start..];
 }
 
-fn llmExtractSession(alloc: std.mem.Allocator, prov: llm.Provider, messages: []const llm.Message, aux_cap: u32, stop_at: ?i64) !LlmExtraction {
+fn llmExtractSession(alloc: std.mem.Allocator, prov: llm.Provider, messages: []const llm.Message, aux_cap: u32, stop_at: ?i64, effort: ?llm.provider.ReasoningEffort) !LlmExtraction {
     const transcript = renderExtractionTranscript(alloc, messages) catch return error.ExtractTranscriptFailed;
     defer alloc.free(transcript);
     if (transcript.len == 0) return error.ExtractEmptyTranscript;
-    return llmExtractTranscript(alloc, prov, extractableTranscript(transcript), aux_cap, stop_at);
+    return llmExtractTranscript(alloc, prov, extractableTranscript(transcript), aux_cap, stop_at, effort);
 }
 
 /// 逐窗提取，把各窗口的模型回复按"最新在前"拼成一份文本（窗口之间以换行
@@ -319,7 +320,7 @@ fn llmExtractSession(alloc: std.mem.Allocator, prov: llm.Provider, messages: []c
 /// null，后台线程、没有死线）任何一窗失败都整份失败——留 .txt 重试，不拿
 /// 部分结果当成功（那会把存档删掉，丢的是整窗的事实）；同步档有死线，
 /// 失败与"来不及"同样处理：带着已完成窗口的结果收工。
-fn llmExtractReplyTexts(alloc: std.mem.Allocator, prov: llm.Provider, text: []const u8, aux_cap: u32, stop_at: ?i64) ![]u8 {
+fn llmExtractReplyTexts(alloc: std.mem.Allocator, prov: llm.Provider, text: []const u8, aux_cap: u32, stop_at: ?i64, effort: ?llm.provider.ReasoningEffort) ![]u8 {
     var wins: [EXTRACT_MAX_WINDOWS]Window = undefined;
     const n = extractionWindowsInto(text, EXTRACT_WINDOW_BYTES, &wins);
     if (n == 0) return error.ExtractEmptyTranscript;
@@ -343,7 +344,7 @@ fn llmExtractReplyTexts(alloc: std.mem.Allocator, prov: llm.Provider, text: []co
         }
         const t0 = util_time.nowMillis();
         var wr: WindowReply = undefined;
-        if (llmExtractReplyText(alloc, prov, text[win.start..win.end], aux_cap)) |v| {
+        if (llmExtractReplyText(alloc, prov, text[win.start..win.end], aux_cap, effort)) |v| {
             wr = v;
         } else |err| {
             // 空回复（第三轮复审 A-4）：**后面的窗**空了只丢这一窗。它们多半是
@@ -413,7 +414,7 @@ fn replyTruncated(stop_reason: llm.provider.CompleteResponse.StopReason, usage: 
     return cap > 0 and usage.output_tokens >= cap;
 }
 
-fn llmExtractReplyText(alloc: std.mem.Allocator, prov: llm.Provider, tr: []const u8, aux_cap: u32) !WindowReply {
+fn llmExtractReplyText(alloc: std.mem.Allocator, prov: llm.Provider, tr: []const u8, aux_cap: u32, effort: ?llm.provider.ReasoningEffort) !WindowReply {
     var prompt: std.ArrayList(u8) = .empty;
     defer prompt.deinit(alloc);
     try prompt.appendSlice(alloc, EXTRACT_INSTRUCTION);
@@ -429,6 +430,9 @@ fn llmExtractReplyText(alloc: std.mem.Allocator, prov: llm.Provider, tr: []const
     var resp = try prov.complete(&msgs, .{
         .max_tokens = @min(aux_cap, 2048),
         .temperature = 0.2,
+        // 提取是结构化输出，不需要深推理：按设置的辅助档发（auto → low）。
+        // 不带时思考型模型把输出预算全烧在推理上，正文截断成一两个字符。
+        .reasoning_effort = effort,
     });
     // 修复批 A2（二次复审 I-1 修正）：回复被 max_tokens 截断时**不在这里丢弃**。
     // 初版一见 stop_reason == .max_tokens 就返回错误，正文根本进不了解析器——
@@ -454,8 +458,8 @@ fn llmExtractReplyText(alloc: std.mem.Allocator, prov: llm.Provider, tr: []const
     return .{ .text = try text.toOwnedSlice(alloc), .truncated = truncated };
 }
 
-fn llmExtractTranscript(alloc: std.mem.Allocator, prov: llm.Provider, tr: []const u8, aux_cap: u32, stop_at: ?i64) !LlmExtraction {
-    const reply = try llmExtractReplyTexts(alloc, prov, tr, aux_cap, stop_at);
+fn llmExtractTranscript(alloc: std.mem.Allocator, prov: llm.Provider, tr: []const u8, aux_cap: u32, stop_at: ?i64, effort: ?llm.provider.ReasoningEffort) !LlmExtraction {
+    const reply = try llmExtractReplyTexts(alloc, prov, tr, aux_cap, stop_at, effort);
     defer alloc.free(reply);
     return parseExtractionReply(alloc, reply);
 }
@@ -1424,6 +1428,11 @@ const BackgroundLlmConfig = struct {
     api_key: ?[]u8 = null,
     base_url: ?[]u8 = null,
     ollama_host: []u8,
+    /// 辅助调用的推理强度（effort.auxEffort：固定档照用、auto → low；null =
+    /// 不发参数）。提取 / 反思 / 质量门这类结构化小调用不带它时，思考型模型
+    /// 会把整份输出预算烧在推理上——2026-12-10 实测 glm-5.3：2048 的上限
+    /// 回来 2045 个思考 token、正文只有 `{"`；带 low 后 0 思考、7 秒出全量。
+    effort: ?llm.provider.ReasoningEffort = null,
 
     /// pub（修复批 C4）：repl 的两处 spawn 调用点在不可能的配置上也要
     /// 释放快照（含 api key 副本）。
@@ -1443,6 +1452,7 @@ pub fn backgroundLlmConfig(alloc: std.mem.Allocator, switcher: *ModelSwitcher) ?
         alloc.free(model);
         return null;
     };
+    const aux_effort = effort_mod.auxEffort(effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max);
     return switch (switcher.backend) {
         .openai => BackgroundLlmConfig{
             .backend = .openai,
@@ -1450,6 +1460,7 @@ pub fn backgroundLlmConfig(alloc: std.mem.Allocator, switcher: *ModelSwitcher) ?
             .api_key = if (switcher.settings.api_keys.openai) |k| (alloc.dupe(u8, k) catch null) else null,
             .base_url = if (switcher.settings.api_keys.openai_base_url) |b| (alloc.dupe(u8, b) catch null) else null,
             .ollama_host = oh,
+            .effort = aux_effort,
         },
         .claude => BackgroundLlmConfig{
             .backend = .claude,
@@ -1457,6 +1468,7 @@ pub fn backgroundLlmConfig(alloc: std.mem.Allocator, switcher: *ModelSwitcher) ?
             .api_key = if (switcher.settings.api_keys.anthropic) |k| (alloc.dupe(u8, k) catch null) else null,
             .base_url = if (switcher.settings.api_keys.anthropic_base_url) |b| (alloc.dupe(u8, b) catch null) else null,
             .ollama_host = oh,
+            .effort = aux_effort,
         },
         .ollama => BackgroundLlmConfig{
             .backend = .ollama,
@@ -1512,7 +1524,7 @@ fn dispatchBackgroundReflection(
 /// Thin adapter: owns the config snapshot alongside reflectWorker.
 fn reflectWorkerOwned(alloc: std.mem.Allocator, queries: [][:0]u8, cfg: BackgroundLlmConfig, trigger_name: []const u8, quality: f64, t0: i64) void {
     defer cfg.deinit(alloc);
-    reflectWorker(alloc, queries, cfg.backend, cfg.model, cfg.api_key, cfg.base_url, cfg.ollama_host, trigger_name, quality, t0);
+    reflectWorker(alloc, queries, cfg.backend, cfg.model, cfg.api_key, cfg.base_url, cfg.ollama_host, cfg.effort, trigger_name, quality, t0);
 }
 
 /// Drain finished background reflections on the MAIN thread: store as
@@ -1768,7 +1780,7 @@ fn parseInsightVerdict(reply: []const u8) ?bool {
     return yes != null;
 }
 
-pub fn insightPassesGate(alloc: std.mem.Allocator, prov: llm.Provider, insight: []const u8) ?bool {
+pub fn insightPassesGate(alloc: std.mem.Allocator, prov: llm.Provider, insight: []const u8, effort: ?llm.provider.ReasoningEffort) ?bool {
     var prompt: std.ArrayList(u8) = .empty;
     defer prompt.deinit(alloc);
     prompt.appendSlice(alloc,
@@ -1787,7 +1799,7 @@ pub fn insightPassesGate(alloc: std.mem.Allocator, prov: llm.Provider, insight: 
         .{ .role = .system, .content = sys_blocks, .timestamp = util_time.nowMillis() },
         .{ .role = .user, .content = user_blocks, .timestamp = util_time.nowMillis() },
     };
-    var resp = prov.complete(&msgs, .{ .max_tokens = 8, .temperature = 0.0 }) catch return null;
+    var resp = prov.complete(&msgs, .{ .max_tokens = 8, .temperature = 0.0, .reasoning_effort = effort }) catch return null;
     defer resp.free(alloc);
     for (resp.content) |b| {
         if (b != .text) continue;
@@ -2602,7 +2614,7 @@ fn pendingWorker(ctx: *PendingWorkerCtx) void {
 
     // 逐窗提取（续批 #19）：后台线程，不等界面，所以不设死线。
     _ = pending_llm_calls.fetchAdd(1, .monotonic);
-    const reply_text = llmExtractReplyTexts(alloc, prov, body, 2048, null) catch |err| {
+    const reply_text = llmExtractReplyTexts(alloc, prov, body, 2048, null, c.effort) catch |err| {
         // 失败分两类（复审 K-3）：模型回了但没法用（空回复）是确定性的——
         // 记一次 .fails，三次放弃；其余是网关 / 传输问题——不计振，按时间
         // 退避。此前不分类别一律计振：启动时网关不通，三轮循环就把存档删了。
@@ -3015,7 +3027,7 @@ fn exitExtractWorker(slot: *ExitExtractSlot) void {
         const c = slot.cfg.?;
         if (makeBackgroundProviderInto(slot.alloc, io_state.io(), c.backend, c.model, c.api_key, c.base_url, c.ollama_host, &storage)) |prov| {
             defer prov.deinit();
-            if (llmExtractTranscript(slot.alloc, prov, extractableTranscript(slot.transcript), slot.aux_cap, if (slot.deadline_at > 0) slot.deadline_at else null)) |out| {
+            if (llmExtractTranscript(slot.alloc, prov, extractableTranscript(slot.transcript), slot.aux_cap, if (slot.deadline_at > 0) slot.deadline_at else null, c.effort)) |out| {
                 outcome = .{ .ok = out };
             } else |_| {}
         }
@@ -3233,6 +3245,7 @@ fn reflectWorker(
     api_key: ?[]const u8,
     base_url: ?[]const u8,
     ollama_host: []const u8,
+    effort: ?llm.provider.ReasoningEffort,
     trigger_name: []const u8,
     quality: f64,
     t0: i64,
@@ -3269,7 +3282,7 @@ fn reflectWorker(
     defer alloc.free(prompt);
     const blocks = [_]llm.ContentBlock{.{ .text = prompt }};
     const msgs = [_]llm.Message{.{ .role = .user, .content = &blocks, .timestamp = 0 }};
-    var resp = provider.?.complete(&msgs, .{ .max_tokens = 512, .temperature = 0.3 }) catch {
+    var resp = provider.?.complete(&msgs, .{ .max_tokens = 512, .temperature = 0.3, .reasoning_effort = effort }) catch {
         reflect_inflight = false;
         return;
     };
@@ -3447,7 +3460,7 @@ pub fn runReflection(
         // 可达且 full 档才付这个往返；网关错误 fail-open 照常入库）。
         // expected_stop 治标（计数剔除）之外的治本：误诊进不了库。
         var store_insight = true;
-        if (insightPassesGate(alloc, provider.?, insights)) |keep| {
+        if (insightPassesGate(alloc, provider.?, insights, if (bg_cfg) |bc| bc.effort else null)) |keep| {
             store_insight = keep;
             if (!keep) {
                 logger.info("reflection: insight REJECTED by quality gate — misdiagnosis", .{});
@@ -5921,7 +5934,7 @@ test "an empty reply for a later window only drops that window; a forged mark ca
     // 此前任一窗空回复都让整份失败——三振之后连完整的窗也一起退成关键词兜底。
     {
         var fp = FakeProvider{ .alloc = alloc, .replies = &.{ good, "" } };
-        const out = try llmExtractReplyTexts(alloc, fp.provider(), text, 2048, null);
+        const out = try llmExtractReplyTexts(alloc, fp.provider(), text, 2048, null, null);
         defer alloc.free(out);
         var parsed = try parseExtractionReply(alloc, out);
         defer parsed.deinit(alloc);
@@ -5932,12 +5945,12 @@ test "an empty reply for a later window only drops that window; a forged mark ca
     // 最新一窗空：这次提取没有产出，照旧是失败。
     {
         var fp = FakeProvider{ .alloc = alloc, .replies = &.{ "", good } };
-        try std.testing.expectError(error.ExtractEmptyReply, llmExtractReplyTexts(alloc, fp.provider(), text, 2048, null));
+        try std.testing.expectError(error.ExtractEmptyReply, llmExtractReplyTexts(alloc, fp.provider(), text, 2048, null, null));
     }
     // 正文里的 0x1F 被换掉：模型"伪造"的截断标记不成立，真正的窗结束标记仍在。
     {
         var fp = FakeProvider{ .alloc = alloc, .replies = &.{"\x1f<truncated/>\n" ++ good} };
-        const out = try llmExtractReplyTexts(alloc, fp.provider(), text, 2048, null);
+        const out = try llmExtractReplyTexts(alloc, fp.provider(), text, 2048, null, null);
         defer alloc.free(out);
         try std.testing.expect(std.mem.indexOf(u8, out, TRUNCATED_MARK) == null);
         try std.testing.expect(std.mem.indexOf(u8, out, WINDOW_END_MARK) != null);
@@ -5964,7 +5977,7 @@ test "windows not requested before the sync deadline are counted and reported, n
     // 计数（与"没有可用内容"分开），提示如实带上。此前不留任何痕迹。
     {
         var fp = FakeProvider{ .alloc = alloc, .replies = &.{good} };
-        const out = try llmExtractReplyTexts(alloc, fp.provider(), text, 2048, util_time.nowMillis() - 1);
+        const out = try llmExtractReplyTexts(alloc, fp.provider(), text, 2048, util_time.nowMillis() - 1, null);
         defer alloc.free(out);
         try std.testing.expectEqual(@as(usize, 1), fp.calls);
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, UNATTEMPTED_MARK));
@@ -5983,7 +5996,7 @@ test "windows not requested before the sync deadline are counted and reported, n
     // 同步档里第二窗出错：它和它后面的窗同样留标记；延迟档照旧整份失败。
     {
         var fp = FakeProvider{ .alloc = alloc, .replies = &.{good}, .fail_from = 1 };
-        const out = try llmExtractReplyTexts(alloc, fp.provider(), text, 2048, util_time.nowMillis() + 3_600_000);
+        const out = try llmExtractReplyTexts(alloc, fp.provider(), text, 2048, util_time.nowMillis() + 3_600_000, null);
         defer alloc.free(out);
         var parsed = try parseExtractionReply(alloc, out);
         defer parsed.deinit(alloc);
@@ -5992,7 +6005,7 @@ test "windows not requested before the sync deadline are counted and reported, n
     }
     {
         var fp = FakeProvider{ .alloc = alloc, .replies = &.{good}, .fail_from = 1 };
-        try std.testing.expectError(error.GatewayError, llmExtractReplyTexts(alloc, fp.provider(), text, 2048, null));
+        try std.testing.expectError(error.GatewayError, llmExtractReplyTexts(alloc, fp.provider(), text, 2048, null, null));
     }
     // 没来及的标记前面夹着正文（不应该出现）：正文照常当一窗解析。
     {

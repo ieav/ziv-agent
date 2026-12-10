@@ -2,6 +2,7 @@
 /// Each backend (Claude, OpenAI, Ollama) implements this vtable.
 const std = @import("std");
 const logger = @import("../util/log.zig");
+const http_body = @import("../util/http_body.zig");
 
 pub const MessageRole = enum {
     system,
@@ -202,9 +203,52 @@ pub const ProviderError = error{
 /// message", "maximum context length is …") lives here — a bare status code
 /// is undiagnosable. Returns "" when the body cannot be read. Caller frees.
 pub fn readErrorBody(alloc: std.mem.Allocator, response: anytype) []const u8 {
-    var buf: [4096]u8 = undefined;
-    const reader = response.reader(&buf);
-    return reader.allocRemaining(alloc, .limited(4096)) catch "";
+    return readBodyPlain(alloc, response, .limited(4096)) catch "";
+}
+
+/// 把一份（非流式）响应体整份读成**明文**，调用方释放。
+///
+/// Zig 的 HTTP 客户端默认声明 `accept-encoding: gzip, deflate`，网关照办时
+/// `Response.reader()` 交出的是**压缩字节**（文档原话 "If compressed body
+/// has been negotiated this will return compressed bytes"）。2026-11-13 起
+/// 大模型网关对 JSON 响应启用了 gzip：非流式 `complete()` 读到 `1f 8b` 开头
+/// 的正文，JSON 解析失败、上报成一个不带任何详情的 InvalidRequest——
+/// 记忆提取 / 提炼压缩 / 子代理 / 权限分类器全部静默失效近一个月
+/// （2026-12-10 RCA，`~/temp/chat/.ziv/logs/ziv.log`）。流式（SSE）响应不
+/// 压缩，所以聊天主链路一直正常，掩盖了它。
+pub fn readBodyPlain(alloc: std.mem.Allocator, response: anytype, limit: std.Io.Limit) ![]u8 {
+    return http_body.readPlain(alloc, response, limit) catch |e| {
+        // 读不出 / 解不开（传输中断、压缩体损坏）：这条路径没有状态码可报。
+        if (e == error.OutOfMemory) return e;
+        setErrorDetailIfEmpty("response body could not be read or decoded ({s}): {s}", .{ @tagName(response.head.content_encoding), @errorName(e) });
+        return e;
+    };
+}
+
+/// HTTP 200 但正文不是一份补全（JSON 解析不了 / 没有 choices）：没有网关
+/// 状态码可报，错误标签本身说不出原因——把长度、开头几个字节和一段可打印
+/// 摘要记进错误详情与 [ERR] 行。开头是 gzip 魔数时点明「压缩的正文没被
+/// 解开」。`tag` 是后端名（"OpenAI API" / "Claude API"）。
+pub fn noteUnparseableBody(tag: []const u8, body: []const u8) void {
+    var hex_buf: [12]u8 = undefined;
+    var hex_len: usize = 0;
+    for (body[0..@min(4, body.len)], 0..) |b, i| {
+        // 只取真正写出的那几个字节：缓冲是 undefined，多切一格就是脏数据。
+        const s = std.mem.print(hex_buf[i * 3 ..], "{x:0>2} ", .{b}) catch break;
+        hex_len = i * 3 + s.len;
+    }
+    const hex = hex_buf[0..hex_len];
+    var excerpt_buf: [120]u8 = undefined;
+    const n = @min(body.len, excerpt_buf.len);
+    for (body[0..n], 0..) |b, i| excerpt_buf[i] = if (b >= 0x20 and b < 0x7f) b else '.';
+    const gzipped = body.len >= 2 and body[0] == 0x1f and body[1] == 0x8b;
+    setErrorDetail("{s}: HTTP 200 but the body is not a completion ({d} bytes, starts {s}{s}): {s}", .{
+        tag,               body.len,
+        hex,
+        if (gzipped) "— gzip-compressed body read as plain " else "",
+        excerpt_buf[0..n],
+    });
+    logger.err("{s}", .{lastErrorDetail()});
 }
 
 /// Read the gateway's error body, log it on one [ERR] line, and map the

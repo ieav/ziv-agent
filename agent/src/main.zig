@@ -109,6 +109,7 @@ test {
     _ = @import("util/version.zig");
     _ = @import("util/fs_ops.zig");
     _ = @import("util/glob_match.zig");
+    _ = @import("util/http_body.zig");
     _ = @import("util/hash.zig");
     _ = @import("util/json_helpers.zig");
     _ = @import("util/lockfile.zig");
