@@ -2795,7 +2795,13 @@ class _GzipWriter:
         self.zw = _gz.GzipFile(fileobj=base, mode="wb", mtime=0)
 
     def write(self, b):
-        return self.zw.write(b)
+        # 每次写都同步刷：SSE 逐事件到达客户端（与真实网关逐事件 flush 一致）——
+        # 否则整个响应压成一个块、连接关闭时才到，测不到「边到边解压」。
+        import zlib as _zlib
+        n = self.zw.write(b)
+        self.zw.flush(_zlib.Z_SYNC_FLUSH)
+        self.base.flush()
+        return n
 
     def flush(self):
         self.zw.flush()
@@ -2841,6 +2847,9 @@ class _ScriptedGateway:
                         usage out = 64 of which reasoning 60 (pair with max_tokens=64
                         in the session settings); afterwards final — drives ziv's
                         budget escalation
+      inband_error      every streaming request: HTTP 200 + SSE whose first data line is an
+                        error payload (an in-band error — provider reports it via
+                        error_occurred and returns normally)
       slow_stream       headers at once, first payload after 3s, then a chunk every
                         0.3s for ~6s, then [DONE] (Esc-window probe)
       runaway_once      probe call, then a CONTINUATION round that streams reasoning
@@ -2902,6 +2911,14 @@ class _ScriptedGateway:
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+
+            def _inband(self):
+                """HTTP 200 的 SSE 流里第一条数据就是错误载荷（带内错误）。"""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(f"data: {_json.dumps({'error': {'code': '1302', 'message': 'upstream in-band failure S65-INBAND'}})}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
 
             def _sse(self, deltas, finish, usage):
                 self.send_response(200)
@@ -2973,6 +2990,9 @@ class _ScriptedGateway:
                     mock.limited += 1
                     return self._error(429, {"error": {"code": "1302", "message": "您的账户已达到速率限制，请您控制请求频率"}})
                 streaming = bool(body.get("stream"))
+                if mock.mode == "inband_error" and streaming:
+                    mock.steps += 1
+                    return self._inband()
                 if mock.mode == "slow_stream" and streaming:
                     mock.steps += 1
                     return self._slow()
@@ -4955,6 +4975,68 @@ def s64_config_pickers():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s65_inband_error_detail():
+    """带内错误的详情要跨过泵线程（2026-12-10 审查修正）：HTTP 200 的 SSE 流里
+    第一条数据是错误载荷时，provider 走 error_occurred 正常返回——不抛错。
+    错误详情改成线程局部之后，原因写在泵线程的槽里、主线程读不到，回合末尾的
+    「[网关返回: …]」行消失。泵线程只要写过详情就随 job 带回，不看是否抛错。"""
+    mock = _ScriptedGateway("inband_error")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            z.send("hi\r")
+            out = z.read_until("[API Error", 60) + z.drain(1.0)
+            if "[网关返回: openai: in-band error: upstream in-band failure S65-INBAND" not in out:
+                raise Fail("the in-band error's reason must reach the main thread's error line: " + out[-500:])
+            quit_and_wait(z)
+            return "in-band SSE error → reason carried across the pump thread → [网关返回: …] shown ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s66_midturn_pickers():
+    """回合中排队的选择器命令（2026-12-10 审查补）：/mode /style 属「设置」类，
+    回合中敲进去在轮间安全点执行——那里出的是选择器（等人按键），选完回合继续；
+    Esc 零写入、回合照常走完。/skill 属「等回合结束」类，回合结束后才出菜单。"""
+    def once(cmd, picker_title, keys, want_tag):
+        mock = _ScriptedGateway("tool_then_final")
+        d, z = _effort_session(mock)
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            z.send("hi\r")  # 工具轮 → 轮间安全点
+            z.drain(0.25)
+            z.send(cmd)
+            if cmd.startswith("/skill"):
+                z.read_until("完成", 30)  # 等回合结束才执行
+            z.read_until(picker_title, 30)
+            for k in keys:
+                z.send(k)
+            z.read_until("完成", 30)
+            z.drain(1.0)
+            txt = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", z.buf.decode("utf-8", "replace"))
+            if "✓ 完成" not in txt:
+                raise Fail(f"{cmd!r}: the turn must finish after the picker: " + txt[-300:])
+            if f"ziv[{want_tag}]" not in txt:
+                raise Fail(f"{cmd!r}: expected the prompt to report mode '{want_tag}': " + txt[-300:])
+            return True
+        finally:
+            z.close()
+            mock.close()
+            shutil.rmtree(d, ignore_errors=True)
+
+    once("/mode\r", "权限模式（", ["\x1b[B", "\r"], "dontask")  # bypass → ↓ = dontask
+    once("/mode\r", "权限模式（", ["\x1b"], "bypass")  # Esc：零写入
+    once("/style\r", "输出风格（", ["\x1b[B", "\r"], "bypass")
+    once("/skill\r", "Skill 管理:", ["\x1b"], "bypass")
+    return "queued /mode /style open their picker at the round gap, turn continues; Esc writes nothing ✓"
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -5020,6 +5102,8 @@ SCENARIOS = [
     ("S62 gzip gateway non-stream", s62_gzip_gateway),
     ("S63 gzip gateway stream", s63_gzip_stream),
     ("S64 config pickers", s64_config_pickers),
+    ("S65 in-band error detail", s65_inband_error_detail),
+    ("S66 midturn pickers", s66_midturn_pickers),
 ]
 
 

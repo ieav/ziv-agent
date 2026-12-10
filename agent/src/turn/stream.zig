@@ -494,12 +494,17 @@ const StreamJob = struct {
     fn pump(self: *StreamJob, prov: llm.provider.Provider, history: []const llm.Message, opts: llm.provider.CompleteOptions) void {
         prov.stream(history, opts, @ptrCast(self), callback) catch |e| {
             self.err = e;
-            // 本线程的详情槽里是这次请求的原因——拷进 job 带回调用线程。
-            const detail = llm.provider.lastErrorDetail();
+        };
+        // 本线程的详情槽里是这次请求的原因——拷进 job 带回调用线程。**不看
+        // 是否抛错**：带内错误（HTTP 200，流里第一条数据是错误载荷）走
+        // error_occurred 事件、provider 正常返回，原因同样只写在本线程
+        // （2026-12-10 审查修正，pty S65）。
+        const detail = llm.provider.lastErrorDetail();
+        if (detail.len > 0) {
             const n = @min(detail.len, self.err_detail.len);
             @memcpy(self.err_detail[0..n], detail[0..n]);
             self.err_detail_len.store(@intCast(n), .release);
-        };
+        }
         self.done.store(true, .release);
     }
 };

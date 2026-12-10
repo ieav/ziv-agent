@@ -165,6 +165,7 @@ pub fn loadSettings(allocator: std.mem.Allocator, io: std.Io) !Settings {
         }
     }
 
+    recordLayerHashes(allocator, io);
     return settings;
 }
 
@@ -648,7 +649,7 @@ pub fn saveSettings(settings: *const Settings, allocator: std.mem.Allocator, io:
     // Write file（F2 原子落盘——见 writeFileAtomic 注释）
     writeFileAtomic(io, path, buf.items, allocator) catch |err| return err;
     // 用户层写完之后：被项目 / 本地层覆盖的键同步写回那一层（否则下次热重载
-    // 又被盖回去——见 syncOverriddenLayers）。
+    // 又被盖回去——见 syncOverriddenLayersAt）。
     var paths_buf: [2][std.fs.max_path_bytes]u8 = undefined;
     syncOverriddenLayersAt(settings, allocator, io, zivroot.sub(&paths_buf[0], "settings.json"), zivroot.sub(&paths_buf[1], "settings.local.json"));
 }
@@ -802,11 +803,38 @@ fn syncLayerFile(settings: *const Settings, allocator: std.mem.Allocator, io: st
     return true;
 }
 
+/// 项目 / 本地层文件在**最近一次加载或本模块写回之后**的内容指纹（[0]=项目
+/// [1]=本地；文件不存在 = 0）。写回前先比对：对不上 = 这期间被外部改过
+/// （用户正在手改 `.ziv/settings.json`）——运行时里的值是旧的，写回去会把
+/// 手改的内容冲掉（比如刚把权限收紧成 plan，回 ziv 按一下 Ctrl+O 就被旧值
+/// 盖回 bypass）。这一层这一回不碰，留给提示符循环顶的热重载去合并。
+var layer_hash: [2]u64 = .{ 0, 0 };
+
+fn layerPaths(project_buf: []u8, local_buf: []u8) [2][]const u8 {
+    return .{ zivroot.sub(project_buf, "settings.json"), zivroot.sub(local_buf, "settings.local.json") };
+}
+
+/// loadSettings 的收尾：记下当前两层文件的内容指纹。热重载也走
+/// loadSettings，所以重载后指纹跟着新。
+fn recordLayerHashes(allocator: std.mem.Allocator, io: std.Io) void {
+    var bufs: [2][std.fs.max_path_bytes]u8 = undefined;
+    const paths = layerPaths(&bufs[0], &bufs[1]);
+    recordLayerHashesAt(allocator, io, paths[0], paths[1]);
+}
+
+pub fn recordLayerHashesAt(allocator: std.mem.Allocator, io: std.Io, project_path: []const u8, local_path: []const u8) void {
+    layer_hash[0] = hashSettingsFile(project_path, allocator, io);
+    layer_hash[1] = hashSettingsFile(local_path, allocator, io);
+}
+
 /// saveSettings 的收尾（带显式路径的版本供单测用临时文件）：先项目层、后
-/// 本地层——两层都定义了同一个键时本地层优先，最终以它为准。
+/// 本地层——两层都定义了同一个键时本地层优先，最终以它为准。带「外部改过
+/// 就不碰」的指纹守卫（见 layer_hash）；自己写回后更新指纹。
 pub fn syncOverriddenLayersAt(settings: *const Settings, allocator: std.mem.Allocator, io: std.Io, project_path: []const u8, local_path: []const u8) void {
-    _ = syncLayerFile(settings, allocator, io, project_path);
-    _ = syncLayerFile(settings, allocator, io, local_path);
+    for ([2][]const u8{ project_path, local_path }, 0..) |path, i| {
+        if (hashSettingsFile(path, allocator, io) != layer_hash[i]) continue; // 外部改过：不碰
+        if (syncLayerFile(settings, allocator, io, path)) layer_hash[i] = hashSettingsFile(path, allocator, io);
+    }
 }
 
 test "overridden keys are written back to the layer that defines them" {
@@ -833,6 +861,7 @@ test "overridden keys are written back to the layer that defines them" {
     settings.max_tokens = 8192;
     settings.output_style = "concise";
     settings.api_keys.openai = "new-key";
+    recordLayerHashesAt(alloc, io, project, local); // 等价于「刚加载完」
     syncOverriddenLayersAt(&settings, alloc, io, project, local);
     _ = syncLayerFile(&settings, alloc, io, bad);
 
@@ -862,6 +891,25 @@ test "overridden keys are written back to the layer that defines them" {
     const pt2 = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, project, alloc, .limited(64 * 1024));
     defer alloc.free(pt2);
     try std.testing.expectEqualStrings(pt, pt2);
+
+    // 指纹守卫：加载之后文件被外部改过（用户正在手改）——运行时里的值是旧的，
+    // 这一层这一回不碰，手改的内容留给热重载。
+    recordLayerHashesAt(alloc, io, project, local);
+    const hand_edit = "{\n  \"permission_mode\": \"plan\",\n  \"hand-edited\": true\n}\n";
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = project, .data = hand_edit });
+    var stale = Settings{}; // 运行时还是旧值（权限没收紧）
+    stale.permission_mode = .bypass;
+    syncOverriddenLayersAt(&stale, alloc, io, project, local);
+    const kept = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, project, alloc, .limited(64 * 1024));
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings(hand_edit, kept);
+    // 「重新加载」之后指纹跟上，写回恢复工作。
+    recordLayerHashesAt(alloc, io, project, local);
+    syncOverriddenLayersAt(&settings, alloc, io, project, local);
+    const resumed = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, project, alloc, .limited(64 * 1024));
+    defer alloc.free(resumed);
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "\"permission_mode\": \"plan\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed, "\"hand-edited\": true") != null);
 }
 
 /// settings.json 原子落盘(F2,2026-11-20)。实现 2026-11-22 提公用到

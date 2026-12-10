@@ -844,11 +844,11 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.startsWith(u8, input, "/mode ")) {
-            // /mode <name> 直切(2026-11-21):无参轮换要求"恰好停",多
+            // /mode <name> 直切(2026-11-21):当年的无参轮换要求"恰好停",多
             // 按一次滑进 bypass;名字解析见 auth.parseModeName。
             const arg = std.mem.trim(u8, input[6..], " \t");
             if (arg.len == 0) {
-                try std.Io.Writer.writeAll(ctx.w, "  用法：/mode <模式名>（无参轮换：/mode）\n  可选：default | plan | auto | accept_edits | dont_ask | bypass\n\n");
+                try std.Io.Writer.writeAll(ctx.w, "  用法：/mode <模式名>（不带参数：打开选择器）\n  可选：default | plan | auto | accept_edits | dont_ask | bypass\n\n");
             } else if (auth.parseModeName(arg)) |m| {
                 ctx.current_mode.* = m;
                 ctx.switcher.settings.permission_mode = m;

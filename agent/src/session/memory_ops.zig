@@ -3548,7 +3548,7 @@ fn pickMemoryId(a: std.mem.Allocator, picker: MemoryPicker, w: *std.Io.Writer, e
         try std.Io.Writer.writeAll(w, "  没有可选的记忆（/memory list 查看）\n\n");
         return null;
     }
-    const idx = (menu.select(w, picker.r, picker.file_writer, "选择一条记忆（Esc 取消）:", labels.items, 0) catch null) orelse return null;
+    const idx = (menu.select(w, picker.r, picker.file_writer, "选择一条记忆（最近 30 条；要更早的请直接写 id；Esc 取消）:", labels.items, 0) catch null) orelse return null;
     return shown.items[idx];
 }
 

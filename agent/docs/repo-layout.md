@@ -22,7 +22,7 @@
 |---|---|---|
 | `release.sh` | 出包脚本：5 目标交叉编译 → tar.gz/zip/pkg → SHA256SUMS + install.sh/ps1 | 跟踪 |
 | `dist/` | release.sh 产物（`ziv-v<版本>/`：5 平台二进制 + 校验和 + 安装脚本）。**不跟踪**（2026-11-22 用户裁定，见 agent/CLAUDE.md；分发走 GitHub Releases） | 忽略 |
-| `scripts/` | 开发脚本：`pty_suite.py`（64 个场景 pty 端到端测试，TUI 行为改动的验收标准；用法 `python3 scripts/pty_suite.py zig-out/bin/ziv`）；同目录 `bench/` 是真模型效率基准（2026-12-06 入仓：录制代理 / pty 驱动 / 沙盒 / 分析，见其 README）。**没有 CI**——这些只在本地手跑；`bench` 同样跟踪；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
+| `scripts/` | 开发脚本：`pty_suite.py`（66 个场景 pty 端到端测试，TUI 行为改动的验收标准；用法 `python3 scripts/pty_suite.py zig-out/bin/ziv`）；同目录 `bench/` 是真模型效率基准（2026-12-06 入仓：录制代理 / pty 驱动 / 沙盒 / 分析，见其 README）。**没有 CI**——这些只在本地手跑；`bench` 同样跟踪；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
 
 ### 运行时数据
 

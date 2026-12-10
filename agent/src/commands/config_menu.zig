@@ -95,7 +95,7 @@ pub fn runConfigMenu(
             "单回合 LLM 迭代上限，到限预填「继续」",
             "0=按内置表估；表外模型被按 32K 误算时在此显式指定（如 131072）",
             "上下文快满时先 LLM 摘要（保信息）再截断（有损兜底）",
-            "模型每轮想多深：auto 首轮 high / 工具轮 low / 出错升 high；max = 原行为（最慢）。同 /effort",
+            "模型每轮想多深：auto 首轮 high / 工具轮 low / 出错升 high；max = 原行为（最慢）。提取 / 压缩摘要等辅助调用恒为 low。同 /effort",
             "工具过程输出显示多少：full 完整 / brief 前3行 / key 只留工具头（2026-12-09，同 Ctrl+O）",
             "",
         };
@@ -303,6 +303,8 @@ fn pickNumber(
     /// 自定义值的输入提示；null = 取值就是这几个预设，不给自定义入口。
     custom_prompt: ?[]const u8,
 ) !?u32 {
+    // 预设 + 自定义 + 返回要放得进固定缓冲（现在的调用方最多 10 项）。
+    if (presets.len > 16) return null;
     var lb: [16][96]u8 = undefined;
     var items: [18][]const u8 = undefined;
     var start: usize = 0;

@@ -308,7 +308,7 @@ ziv -p "..." || echo "回合失败"
 
 ### 权限模式 (Permission Modes)
 
-Ziv 内置 6 种授权执行模式，通过 `/mode` 命令切换：带参直切（`/mode plan`，v0.9.6）或无参循环轮换（选择持久化；无快捷键）。**注意 `/mode`（权限）与 `/model`（LLM 模型）一字母之差、语义完全不同**——`/model <name>` 切的是对话模型，未知名会黄字警示后放行：
+Ziv 内置 6 种授权执行模式，通过 `/mode` 命令切换：带参直切（`/mode plan`，v0.9.6）或不带参数打开选择器（2026-12-10，取代循环轮换；选择持久化；无快捷键，管道 / 脚本里仍为轮换）。**注意 `/mode`（权限）与 `/model`（LLM 模型）一字母之差、语义完全不同**——`/model <name>` 切的是对话模型，未知名会黄字警示后放行：
 
 | 模式 | 提示符 | 说明 |
 |------|--------|------|
@@ -802,7 +802,7 @@ local_settings   → <项目根>/.ziv/settings.local.json
 | `max_tokens` | integer | `16384` | 单次响应输出上限 (1-128000)。思考型模型的思考 token 计入此预算；耗尽时自动翻倍重试（上限 32768） |
 | `output_style` | string | `"default"` | 输出风格：default / **concise**（结果优先：省略开场白/过程叙述/结尾复述）；`/style` 命令或 **Ctrl+T** 快捷键切换，`/config` 菜单可选；非法值回落 default |
 | `tool_output_display` | string | `"key"` | 工具过程输出显示档（2026-12-09 三态）：**full** 完整过程（≤50 行 + 8 KiB，超出打截断标记）/ **brief** 前 3 行 + 折叠标记 / **key** 关键链路（工具体 0 行、调用头单行摘要、diff 不展开——只留 `⏺ 头行 + 耗时`、状态行与最终回复；错误结果与 `/run` 强制至少 brief，报错永远可见）。**Ctrl+O** 循环切档即写盘（提示符与回合中都可按），`/config` 有同名项，热重载即时生效；非法值回落 key。完整输出始终可 `/last` 回看 |
-| `reasoning_effort` | string | `"auto"` | 推理强度（2026-12-06）：**auto**（首轮 high / 工具轮 low / 工具结果有报错后升 high / plan 模式每轮 high / 思考过头时提醒，写文件的那一轮不算；普通续轮单轮思考超过 8,000 token 当场中止并带提醒重发——2026-12-08 起，此前 10,000）/ `max`（不发参数，= 原行为）/ `high` / `low`；`/effort` 选择菜单或 `/config` 切换；非法值回落 auto。主循环每回合读、子代理每次 dispatch 读——会话中途换档即刻生效。仅对认 `reasoning_effort` 的模型生效（GLM-5.2+；其它网关 400 后本会话自动停用）。真模型基准（每档 3 次，2026-12-06）：auto 9/9 完成、max 6/9；中位墙钟 auto/max——修测试 28 s/30 s、优化 212 s/500 s（max 三次全部超时）、写模块 116 s/186 s。思考强度只在「调研空转」型任务上带来 2 倍以上，修 / 写类要再快得靠减少轮数——见 `scripts/bench/README.md` 与 TODO P46 |
+| `reasoning_effort` | string | `"auto"` | 推理强度（2026-12-06）：**auto**（首轮 high / 工具轮 low / 工具结果有报错后升 high / plan 模式每轮 high / 思考过头时提醒，写文件的那一轮不算；普通续轮单轮思考超过 8,000 token 当场中止并带提醒重发——2026-12-08 起，此前 10,000）/ `max`（不发参数，= 原行为）/ `high` / `low`；`/effort` 选择菜单或 `/config` 切换；非法值回落 auto。**记忆提取 / 压缩摘要 / 反思 / 权限分类器等辅助调用恒为 `low`，不看档位**（2026-12-10：实测 `high` 与默认档都把 2048 的输出上限烧在推理上截断，提示语压不住）。主循环每回合读、子代理每次 dispatch 读——会话中途换档即刻生效。仅对认 `reasoning_effort` 的模型生效（GLM-5.2+；其它网关 400 后本会话自动停用）。真模型基准（每档 3 次，2026-12-06）：auto 9/9 完成、max 6/9；中位墙钟 auto/max——修测试 28 s/30 s、优化 212 s/500 s（max 三次全部超时）、写模块 116 s/186 s。思考强度只在「调研空转」型任务上带来 2 倍以上，修 / 写类要再快得靠减少轮数——见 `scripts/bench/README.md` 与 TODO P46 |
 | `mcp_autostart` | boolean | `true` | 启动自动连接已配置的 MCP 服务器 |
 | `auto_fix` | boolean | `true` | 自动错误恢复（429/超时退避重试、溢出自动压缩）；关 → 不重试，回合以一行红标签结束（**没有选择器**——它自 2026-11-13 起是死代码，`/config` 里「关（直接出选择器）」的文案过时） |
 | `auto_deep_compact` | boolean | `true` | 上下文压力下自动 LLM 提炼压缩（摘要+最近轮原文）；关 → 压力直落 φ 截断 |
@@ -868,7 +868,7 @@ const provider = ollama.toProvider();
 | `USAGE.md` | 本文件 |
 | `TODO.md` | 待办事项 |
 | `docs/` | 专题文档（tui-architecture / ziv-project-root / harness-efficiency-plan / config-ux-design / bug-patterns / ziv-roadmap 等） |
-| `scripts/` | 开发脚本：`pty_suite.py`（64 个场景的 pty 端到端测试，TUI 行为改动的验收标准）、`bench/`（真模型效率基准：录制代理 / pty 驱动 / 沙盒 / 分析） |
+| `scripts/` | 开发脚本：`pty_suite.py`（66 个场景的 pty 端到端测试，TUI 行为改动的验收标准）、`bench/`（真模型效率基准：录制代理 / pty 驱动 / 沙盒 / 分析） |
 | `release.sh` / `deps/` | 出包脚本（多目标交叉编译）与 vendored C 依赖（sqlite3 / sqlite-vec / tree-sitter / utf8proc） |
 
 完整目录导览（含 git 跟踪状态、`.ziv/` 内部布局）见 `docs/repo-layout.md`。**注意：仓库没有 CI**——单测与 pty 套件都只在本地手跑。
