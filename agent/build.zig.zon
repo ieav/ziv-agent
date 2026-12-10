@@ -1,6 +1,6 @@
 .{
     .name = .ziv,
-    .version = "0.9.6",
+    .version = "0.9.7",
     .fingerprint = 0xab7e30738d20b4bc,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
