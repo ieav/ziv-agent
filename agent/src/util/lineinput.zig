@@ -4233,10 +4233,18 @@ pub fn readLine(
                 // restore the terminal, stop with the default disposition,
                 // then re-enter raw mode once the shell resumes us.
                 // Windows has no job control: the key is a no-op there.
+                // 2026-12-10：挂起期间终端归 shell，键盘协议（kitty /
+                // modifyOtherKeys / 括号粘贴）必须一并弹掉——此前只恢复
+                // 模式，协议留在终端里，挂起期间 shell 里每个 Ctrl 键都是
+                // CSI-u 编码（zsh 显示成 `9;5u`）。弹完沉降一小段丢掉在途
+                // 按键；resume 后重新推回。
                 if (builtin.os.tag == .windows) {
                     continue;
                 } else if (session_guard) |g| {
                     if (g.active) {
+                        std.Io.File.Writer.flush(ed.file_writer) catch {};
+                        termio.writeProtocol(false);
+                        termio.settleInput(60);
                         g.restore();
                         const dfl_tstp: std.posix.Sigaction = .{
                             .handler = .{ .handler = @ptrFromInt(0) },
@@ -4246,6 +4254,8 @@ pub fn readLine(
                         std.posix.sigaction(.TSTP, &dfl_tstp, null);
                         std.posix.raise(.TSTP) catch {};
                         g.enterNoSig();
+                        termio.writeProtocol(true);
+                        termio.discardPendingInput();
                     }
                 }
             },

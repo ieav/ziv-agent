@@ -462,7 +462,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // cooked (menu.CookedGuard) around their reads.
     var tty_guard = menu.RawGuard{};
     tty_guard.enterNoSig();
-    defer tty_guard.restore();
+    // 正常退出在收尾一开始就把终端还给 shell（releaseSessionTty，2026-12-10）；
+    // 这两个 defer 只剩「出错返回」时兜底。
+    var tty_released = false;
+    defer if (!tty_released) tty_guard.restore();
     lineinput.setSessionGuard(&tty_guard);
     // SESSION-scoped keyboard protocols (2026-11-12): bracketed paste +
     // kitty disambiguate + xterm modifyOtherKeys level 1. Pushed for the
@@ -480,7 +483,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     if (tty_guard.active) {
         termio.writeProtocol(true); // push bracketed paste + kitty + modifyOtherKeys
     }
-    defer if (tty_guard.active) {
+    defer if (tty_guard.active and !tty_released) {
         termio.writeProtocol(false); // pop: terminal left as found
         termio.discardPendingInput(); // 丢队列残留：旧协议编码的按键（9;5u 类）不得泄漏给 shell
     };
@@ -2995,6 +2998,31 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         try std.Io.Writer.writeAll(w, "\n");
         try std.Io.File.Writer.flush(&file_writer);
     }
+
+    // 所有正常退出（/quit、Ctrl-D、双击 Ctrl-C）都汇到这里。第一件事就是
+    // 把终端还给 shell——排在下面约 30 个资源回收的 defer 之前（2026-12-10）。
+    releaseSessionTty(&tty_guard, &file_writer, &tty_released);
+}
+
+/// 退出时归还终端（2026-12-10）。此前它挂在 run() 最后才执行的 defer 上：
+/// `Goodbye!` 打完，先跑关数据库 / join cron 线程 / 断 MCP 等约 30 个回收
+/// defer，最后才弹协议 + 恢复模式。这段时间终端仍是 raw + kitty 协议，
+/// 用户按的每个 Ctrl 键都以 CSI-u 进队列只累积不排空；回收一旦变慢、
+/// 卡住或被 kill，这些字节就原样漏给 shell（zsh 显示成 `9;5u7;5u`），
+/// 被信号杀掉时协议还永远留在终端里。现在：输出发完 → 弹协议 → 短暂
+/// 沉降（丢掉在途的按键，见 termio.settleInput）→ 恢复模式 → 之后才回收。
+/// `released` 置位后 run() 的那两个 defer 不再重复 pop（重复弹会连带弹掉
+/// 终端里更早的协议栈条目）。
+fn releaseSessionTty(guard: *menu.RawGuard, file_writer: *std.Io.File.Writer, released: *bool) void {
+    if (released.* or !guard.active) return;
+    released.* = true;
+    // 缓冲里的输出（Goodbye 等）先发完再弹协议：反过来的话终端会先切回
+    // 旧按键编码，而这段输出之后才到。
+    std.Io.File.Writer.flush(file_writer) catch {};
+    termio.writeProtocol(false);
+    termio.settleInput(80);
+    guard.restore();
+    menu.ignoreInterrupt();
 }
 
 /// Turn-end / loop-top drain of the mid-turn queue into `auto_submit`

@@ -179,13 +179,16 @@ var signal_saved: ?(if (builtin.os.tag == .windows) u0 else std.c.termios) = nul
 fn restoreFromSignal(sig: std.posix.SIG) callconv(.c) void {
     if (builtin.os.tag == .windows) return;
     if (signal_saved) |*t| {
-        // Async-signal-safety: ONLY tcsetattr here. Writing terminal
-        // sequences (mouse-disable etc.) can BLOCK on a full pty buffer
-        // while the parent isn't reading — the process then wedges inside
-        // the signal handler and never reaches re-raise (the 2026-11-07
-        // suite-hang root cause). The terminal's mouse mode leaks on crash;
-        // it self-clears on most terminal resets and is cosmetic only.
-        _ = std.c.tcsetattr(0, .NOW, t);
+        // Async-signal-safety: 这里只能用「不会阻塞」的调用。普通 write 终端
+        // 序列（mouse-disable 等）会在 pty 缓冲满、父进程不读时卡住——
+        // 进而死在信号处理器里、到不了 re-raise（2026-11-07 套件卡死的根因），
+        // 所以此前只做 tcsetattr。但那会把键盘协议永远留在终端里：被杀的
+        // ziv 之后，shell 里每个 Ctrl 键都是 CSI-u，zsh 插一串 `9;5u`。
+        // 2026-12-10：弹协议改走 O_NONBLOCK 写（termio.popProtocolsNonBlocking，
+        // 缓冲满即放弃）；tcsetattr 用 FLUSH——顺带丢掉队列里残留的 CSI-u
+        // 按键（NOW 会把它们原样留给 shell）。
+        termio.popProtocolsNonBlocking();
+        _ = std.c.tcsetattr(0, .FLUSH, t);
         // Restore the default disposition and re-raise so the exit status
         // still reflects the signal instead of swallowing it.
         const dfl_act: std.posix.Sigaction = .{
@@ -215,6 +218,20 @@ fn installSignalRestorePosix(orig: *const std.c.termios) void {
     };
     std.posix.sigaction(.INT, &act, null);
     std.posix.sigaction(.TERM, &act, null);
+}
+
+/// 终端已经还给 shell 之后（退出收尾阶段）对 SIGINT 置之不理：此时用户
+/// 反手再敲的 Ctrl-C 在 cooked 模式下会变成信号，而 ziv 正在跑资源回收的
+/// defer——被它打断等于回收只做一半。SIGTERM 不在此列：收尾真卡住时用户
+/// 还得能 kill。仅 posix；进程随即退出，不需要恢复。
+pub fn ignoreInterrupt() void {
+    if (builtin.os.tag == .windows) return;
+    const ign: std.posix.Sigaction = .{
+        .handler = .{ .handler = @ptrFromInt(1) }, // SIG_IGN
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.INT, &ign, null);
 }
 
 fn removeSignalRestore() void {

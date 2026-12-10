@@ -22,6 +22,8 @@ import pty
 import re
 import select
 import shutil
+import subprocess
+import signal
 import sys
 import tempfile
 import time
@@ -2064,8 +2066,11 @@ def s31_skill_frames():
         # ① 装有技能 → reload 存活（A1 复现路径：旧代码此处 panic 退出）。
         z.clear_buf()
         z.send("/skill reload\n")
-        out = z.read_until("已重扫：1 个技能", 15)
-        z.read_until("ziv[", 5)
+        # 提示符常与上一行同批到达、之后终端不再输出：用 read_until_seen 并断言
+        # 先后顺序（read_until 只认新字节，全量跑时偶发干等超时）。
+        out = z.read_until_seen("ziv[", 5)
+        if not (out.find("已重扫：1 个技能") < out.rfind("ziv[")):
+            raise Fail("prompt did not come back after /skill reload")
         r = os.waitpid(z.pid, os.WNOHANG)
         if r != (0, 0):
             raise Fail(f"/skill reload crashed the process (status {r[1]})")
@@ -2102,7 +2107,10 @@ def s31_skill_frames():
         z.send("1")
         z.read_until("❯ 删除（整个目录）", 5)
         z.send("\r")
-        removed = z.read_until("已删除", 10) + z.read_until("ziv[", 5)
+        removed = z.read_until_seen("已删除", 10)
+        removed += z.read_until_seen("ziv[", 5)  # same-burst rule as above
+        if not (removed.find("已删除") < removed.rfind("ziv[")):
+            raise Fail("prompt did not come back after /skill remove")
         if "剩 0 个技能" not in removed:
             raise Fail("/skill remove did not report the remaining skill count: " + removed[-200:])
         if os.path.isdir(os.path.join(d, ".ziv", "skills", "demo-review")):
@@ -4273,6 +4281,309 @@ def s58_verbose_expand_midstream():
 
 
 
+class _KittyTerminal:
+    """假 kitty 终端（2026-12-10 退出泄漏批）：既是 pty 的读取方，也是按键的
+    编码方。它从输出里认协议栈——看到 push（`CSI >1u`）切到 kitty 编码、看到
+    pop（`CSI <u`）切回传统编码——但**延迟 `lag` 才生效**，模拟真实终端仿真器
+    / tmux / ssh 处理输出序列的延迟。这期间按下的 Ctrl 键仍以 CSI-u 发出，
+    正是漏给 shell 变成 `9;5u` 的那批。"""
+
+    PUSH = b"\x1b[>1u"
+    POP = b"\x1b[<u"
+
+    def __init__(self, fd, lag=0.04):
+        self.fd, self.lag = fd, lag
+        self.kitty = False          # 当前编码
+        self._switch_at = None      # 延迟生效的切换时刻
+        self._switch_to = None
+        self.buf = b""
+        self.pushes = self.pops = 0
+        self.last_pop_seen = None   # 最近一次在输出里读到 pop 的时刻（延迟从这里起算）
+
+    def _tick(self, now):
+        if self._switch_at is not None and now >= self._switch_at:
+            self.kitty = self._switch_to
+            self._switch_at = None
+
+    def read(self, seconds):
+        """读 `seconds`，沿途更新协议状态；返回这段时间到达的字节。"""
+        import select
+        got = b""
+        end = time.time() + seconds
+        while time.time() < end:
+            now = time.time()
+            self._tick(now)
+            r, _, _ = select.select([self.fd], [], [], 0.005)
+            if r:
+                try:
+                    chunk = os.read(self.fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                got += chunk
+                self.buf += chunk
+                for seq, state, counter in ((self.PUSH, True, "pushes"), (self.POP, False, "pops")):
+                    n = chunk.count(seq)
+                    if n:
+                        setattr(self, counter, getattr(self, counter) + n)
+                        if not state:
+                            self.last_pop_seen = now
+                        # 以最后一次出现的时刻为准；同批里先 pop 后 push 也按后者
+                        self._switch_at, self._switch_to = now + self.lag, state
+        return got
+
+    def wait(self, pattern, timeout):
+        """读直到 `pattern`（bytes）出现在累计缓冲里。"""
+        end = time.time() + timeout
+        while pattern not in self.buf:
+            if time.time() > end:
+                raise Fail(f"kitty-terminal: timeout {timeout}s waiting for {pattern!r}; tail={self.buf[-200:]!r}")
+            self.read(0.01)
+        return self.buf
+
+    def ctrl(self, letter):
+        """Ctrl+<letter>：kitty 编码是 `CSI <codepoint>;5u`，传统编码是裸控制字节。"""
+        self._tick(time.time())
+        if self.kitty:
+            return f"\x1b[{ord(letter)};5u".encode()
+        return bytes([ord(letter) & 0x1F])
+
+    def send(self, data):
+        # 进程已退、slave 侧没人持有时 macOS 对 pty 写入报 EIO——夹具层面
+        # 吞掉，判定交给各场景自己的断言。
+        try:
+            os.write(self.fd, data)
+        except OSError:
+            pass
+
+    @property
+    def writable(self):
+        try:
+            os.write(self.fd, b"")
+            return True
+        except OSError:
+            return False
+
+
+def _ziv_then_raw_reader(d, leakf):
+    """pty 子进程侧：先跑 ziv，退出后用 raw 模式（TCSANOW——不清输入队列，
+    残留的按键原样可读）把接下来到达的字节收进 leakf，扮演「接手的 shell」。
+    不用 `cat -v`：macOS 规范模式下「半行 + EOF」它读不到，判定不可靠。"""
+    import select as _sel
+    import termios as _t
+
+    def child():
+        os.chdir(d)
+        env = dict(os.environ, HOME=d, TERM="xterm-256color")
+        for k in list(env):
+            if k.startswith(("OPENAI_", "ANTHROPIC_", "OLLAMA_")):
+                env.pop(k)
+        subprocess.run([BIN], env=env)
+        attrs = _t.tcgetattr(0)
+        raw = list(attrs)
+        raw[3] = raw[3] & ~(_t.ICANON | _t.ECHO | _t.ISIG | _t.IEXTEN)
+        _t.tcsetattr(0, _t.TCSANOW, raw)
+        got = b""
+        end = time.time() + 1.5
+        while time.time() < end:
+            r, _, _ = _sel.select([0], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(0, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                got += chunk
+        with open(leakf, "wb") as f:
+            f.write(got)
+        os._exit(0)
+
+    return child
+
+
+def s59_exit_settles_late_keys():
+    """退出归还终端（2026-12-10）：终端仿真器处理弹协议序列有延迟，这期间
+    按的 Ctrl 键仍是 CSI-u 编码。此前 ziv 弹完协议立刻排空输入并退出，这批
+    按键落在排空之后、原样漏给 shell（`9;5u` 即此）。现在弹完协议沉降 80ms
+    持续丢弃。在弹协议序列之后的 0/10/20/30ms 各按一次 Ctrl-U、Ctrl-W
+    （延迟 40ms 内，全是 CSI-u）：接手的程序不得收到任何 ESC 序列。"""
+    for delay in (0.0, 0.010, 0.020, 0.030):   # must stay strictly inside the 40ms lag
+        d = tempfile.mkdtemp(prefix="ziv-settle-")
+        try:
+            os.makedirs(os.path.join(d, ".ziv"))
+            with open(os.path.join(d, ".ziv", "settings.json"), "w") as f:
+                f.write('{"permission_mode":"bypass"}\n')
+            leakf = os.path.join(d, "leak.txt")
+            pid, fd = pty.fork()
+            if pid == 0:
+                _ziv_then_raw_reader(d, leakf)()
+            term = _KittyTerminal(fd, lag=0.04)
+            try:
+                term.wait(b"Type your message", 20)
+                if term.pushes != 1:
+                    raise Fail(f"expected one protocol push at startup, got {term.pushes}")
+                term.send(b"/quit\r")
+                term.wait(b"Goodbye!", 15)
+                term.wait(_KittyTerminal.POP, 15)      # the pop goes out right after Goodbye
+                # 延迟从夹具「看到 pop」那一刻起算——Goodbye 与 pop 常在同一段
+                # 输出里到达，用 wait 返回的时刻会把夹具自己的延迟吃掉一截。
+                t_pop = term.last_pop_seen
+                while time.time() < t_pop + delay:
+                    time.sleep(0.002)
+                keys = term.ctrl("u") + term.ctrl("w")
+                if b"\x1b" not in keys:
+                    raise Fail(f"[delay {delay*1000:.0f}ms] setup: keys are no longer CSI-u ({keys!r})")
+                term.send(keys)
+                end = time.time() + 12
+                while time.time() < end:
+                    term.read(0.1)
+                    if os.waitpid(pid, os.WNOHANG)[0]:
+                        break
+                leaked = open(leakf, "rb").read() if os.path.exists(leakf) else b"<no file>"
+                if b"\x1b" in leaked or b";5u" in leaked:
+                    raise Fail(f"[delay {delay*1000:.0f}ms] CSI-u keys leaked to the next program: {leaked!r}")
+                if term.pops != term.pushes:
+                    raise Fail(f"protocol stack unbalanced: {term.pushes} push / {term.pops} pop")
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                except Exception:
+                    pass
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+    return "keys pressed inside the terminal's pop latency are discarded at every exit; protocol stack balanced ✓"
+
+
+def s60_suspend_pops_protocol():
+    """Ctrl-Z 挂起（2026-12-10）：挂起期间终端归 shell，键盘协议必须弹掉、
+    resume 后推回。此前只恢复模式：挂起期间 shell 里每个 Ctrl 键都是 CSI-u
+    （zsh 显示成 `9;5u`）。zsh -f -i 里跑 ziv → Ctrl-Z → shell 提示符下按
+    Ctrl-U、Ctrl-C（不得出现 `;5u`）→ fg → ziv 回来且协议重新推上 → /quit。"""
+    d = tempfile.mkdtemp(prefix="ziv-suspend-")
+    try:
+        os.makedirs(os.path.join(d, ".ziv"))
+        with open(os.path.join(d, ".ziv", "settings.json"), "w") as f:
+            f.write('{"permission_mode":"bypass"}\n')
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(d)
+            env = dict(os.environ, HOME=d, TERM="xterm-256color")
+            for k in list(env):
+                if k.startswith(("OPENAI_", "ANTHROPIC_", "OLLAMA_")):
+                    env.pop(k)
+            os.execve("/bin/zsh", ["/bin/zsh", "-f", "-i"], env)
+        term = _KittyTerminal(fd, lag=0.02)
+        try:
+            term.read(1.5)
+            term.send(f'"{BIN}"\r'.encode())
+            term.wait(b"Type your message", 20)
+            n_push0, n_pop0 = term.pushes, term.pops
+            mark = len(term.buf)
+            term.send(term.ctrl("z"))                    # kitty-encoded Ctrl-Z
+            end = time.time() + 10
+            while time.time() < end and term.pops == n_pop0:
+                term.read(0.05)
+            if term.pops != n_pop0 + 1:
+                raise Fail("Ctrl-Z did not pop the keyboard protocol before suspending")
+            time.sleep(0.3)                              # the fake terminal's lag elapses
+            term.read(0.5)
+            term.send(term.ctrl("u") + term.ctrl("c"))   # in zsh now: legacy bytes
+            out = term.read(0.8)
+            if b";5u" in out:
+                raise Fail(f"Ctrl keys reached zsh as CSI-u while ziv was suspended: {out[-120:]!r}")
+            term.send(b"fg\r")
+            end = time.time() + 15
+            while time.time() < end and term.pushes != n_push0 + 1:
+                term.read(0.05)
+            if term.pushes != n_push0 + 1:
+                raise Fail("the keyboard protocol was not pushed again on resume")
+            time.sleep(0.5)
+            term.read(0.8)
+            term.send(b"/quit\r")
+            end = time.time() + 15
+            while time.time() < end and term.pops < n_pop0 + 2:
+                term.read(0.05)
+            term.read(1.0)
+            if term.pops != term.pushes or term.pushes != 2:
+                raise Fail(f"protocol stack unbalanced across suspend/resume/exit: {term.pushes} push / {term.pops} pop")
+            term.send(b"exit\r")
+            term.read(0.5)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            except Exception:
+                pass
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return "Ctrl-Z pops the protocol (shell gets plain Ctrl keys), fg pushes it back, exit balances the stack ✓"
+
+
+def s61_sigterm_pops_protocol():
+    """被 SIGTERM 杀掉（2026-12-10）：兜底处理器此前只恢复终端模式，键盘协议
+    永远留在终端里——之后 shell 里每个 Ctrl 键都是 CSI-u。现在用不阻塞的写
+    把协议弹掉（缓冲满即放弃，不会卡死在处理器里）。"""
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        d = tempfile.mkdtemp(prefix="ziv-sigterm-")
+        try:
+            os.makedirs(os.path.join(d, ".ziv"))
+            with open(os.path.join(d, ".ziv", "settings.json"), "w") as f:
+                f.write('{"permission_mode":"bypass"}\n')
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.chdir(d)
+                env = dict(os.environ, HOME=d, TERM="xterm-256color")
+                for k in list(env):
+                    if k.startswith(("OPENAI_", "ANTHROPIC_", "OLLAMA_")):
+                        env.pop(k)
+                # 直接起 ziv（不套 sh）：信号要发给 ziv 自己——套在 `sh -c` 里时
+                # pid 是 sh，kill 打到的是外层 shell。
+                os.execve(BIN, [BIN], env)
+            term = _KittyTerminal(fd, lag=0.02)
+            try:
+                term.wait(b"Type your message", 20)
+                os.kill(pid, sig)
+                end = time.time() + 8
+                wpid, status = 0, 0
+                while time.time() < end:
+                    term.read(0.05)
+                    wpid, status = os.waitpid(pid, os.WNOHANG)
+                    if wpid:
+                        break
+                term.read(0.4)
+                if not wpid:
+                    raise Fail(f"{sig.name}: ziv did not die")
+                if term.pops != 1:
+                    raise Fail(f"{sig.name}: the keyboard protocol was not popped on signal death (pops={term.pops})")
+                if status & 0x7F != int(sig):
+                    raise Fail(f"{sig.name}: exit status does not reflect the signal: {status & 0x7F}")
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                except Exception:
+                    pass
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+    return "SIGTERM / SIGINT death pops the keyboard protocol and keeps the signal exit status ✓"
+
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -4332,6 +4643,9 @@ SCENARIOS = [
     ("S56 verbose expand at prompt", s56_verbose_expand_at_prompt),
     ("S57 instant command during tool", s57_instant_command_during_tool),
     ("S58 verbose expand midstream", s58_verbose_expand_midstream),
+    ("S59 exit settles late keys", s59_exit_settles_late_keys),
+    ("S60 suspend pops protocol", s60_suspend_pops_protocol),
+    ("S61 sigterm pops protocol", s61_sigterm_pops_protocol),
 ]
 
 

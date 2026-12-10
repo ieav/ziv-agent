@@ -95,9 +95,9 @@ pub fn init() void {
     vt_initialized = true;
     const out = w.GetStdHandle(w.STD_OUTPUT_HANDLE) orelse return;
     var mode: w.DWORD = 0;
-    if (@intFromEnum(w.GetConsoleMode(out, &mode)) != 0) {
+    if (@backingInt(w.GetConsoleMode(out, &mode)) != 0) {
         mode |= w.ENABLE_VIRTUAL_TERMINAL_PROCESSING;
-        vt_ok = @intFromEnum(w.SetConsoleMode(out, mode)) != 0;
+        vt_ok = @backingInt(w.SetConsoleMode(out, mode)) != 0;
         if (!vt_ok) {
             logger.warning("termio: VT processing not enabled (legacy conhost?)", .{});
         }
@@ -134,7 +134,7 @@ pub fn rawEnter(saved: *Mode, no_sig: bool) bool {
     if (windows) {
         const in = w.GetStdHandle(w.STD_INPUT_HANDLE) orelse return false;
         var mode: w.DWORD = 0;
-        if (@intFromEnum(w.GetConsoleMode(in, &mode)) == 0) return false; // pipe
+        if (@backingInt(w.GetConsoleMode(in, &mode)) == 0) return false; // pipe
         saved.* = mode;
         // Clear line discipline + echo; PROCESSED_INPUT off = Ctrl-C
         // arrives as byte 0x03 (no_sig is effectively always true on
@@ -153,9 +153,9 @@ pub fn rawEnter(saved: *Mode, no_sig: bool) bool {
         // explicitly is the stable contract. Older conhosts may reject the
         // bit: fall back to the mode without it rather than failing raw.
         raw_mode |= w.ENABLE_VIRTUAL_TERMINAL_INPUT;
-        if (@intFromEnum(w.SetConsoleMode(in, raw_mode)) == 0) {
+        if (@backingInt(w.SetConsoleMode(in, raw_mode)) == 0) {
             raw_mode &= ~w.ENABLE_VIRTUAL_TERMINAL_INPUT;
-            return @intFromEnum(w.SetConsoleMode(in, raw_mode)) != 0;
+            return @backingInt(w.SetConsoleMode(in, raw_mode)) != 0;
         }
         return true;
     } else {
@@ -225,15 +225,55 @@ pub fn discardPendingInput() void {
     _ = std.c.tcsetattr(0, .FLUSH, &m);
 }
 
+/// fcntl 的 F_GETFL / F_SETFL：0.17 的 std.posix 没导出 fcntl，直接走 libc
+/// （变参extern，实参传 c_int）。两常量 Darwin 与 Linux 数值相同。
+extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+/// Darwin 0x0004；Linux 0o4000。
+const O_NONBLOCK_BITS: c_int = if (builtin.os.tag == .linux) 0o4000 else 0x4;
+
+/// 把键盘协议弹掉，但**绝不阻塞**（2026-12-10）。给信号兜底处理器用：
+/// 那里此前刻意不写任何转义序列——pty 缓冲满时 write 会卡死在处理器里、
+/// 永远走不到 re-raise（2026-11-07 套件卡死的根因）。代价是被信号杀掉的
+/// ziv 把 kitty 协议永远留在终端里：之后 shell 里每个 Ctrl 键都是 CSI-u
+/// 编码，zsh 解析不了就插一串 `9;5u`。这里临时给 fd 1 加 O_NONBLOCK 再写，
+/// 缓冲满（EAGAIN）就放弃，写完立刻恢复原标志——O_NONBLOCK 留在共享的
+/// 打开文件描述上会连累继承它的父进程。
+pub fn popProtocolsNonBlocking() void {
+    if (builtin.os.tag == .windows) return;
+    const seq = "\x1b[<u\x1b[>4m\x1b[?2004l";
+    const fl = fcntl(1, F_GETFL, @as(c_int, 0));
+    if (fl < 0) return;
+    if (fcntl(1, F_SETFL, fl | O_NONBLOCK_BITS) != 0) return;
+    _ = std.c.write(1, seq.ptr, seq.len);
+    _ = fcntl(1, F_SETFL, fl);
+}
+
+/// 归还终端之前的「输入沉降」（2026-12-10）：弹协议的序列发出去，到终端
+/// 真正切换按键编码之间有延迟（终端仿真器忙、tmux / ssh 这类中间层转发
+/// 都会放大它）。这期间按下的 Ctrl 键**仍按 CSI-u 编码**到达，落在一次性的
+/// TCSAFLUSH 之后，于是漏给 shell（`9;5u7;5u` 即此）。所以弹完协议再等一小段，
+/// 期间持续丢弃到达的输入。只在退出 / 挂起链上调用，一次性 60–80 ms。
+/// 调用期间终端应保持 raw（ISIG 关），到达的只是被丢弃的字节，不产生信号。
+pub fn settleInput(grace_ms: u32) void {
+    if (builtin.os.tag == .windows) return;
+    var waited: u32 = 0;
+    while (waited < grace_ms) : (waited += 10) {
+        _ = pollInput(10);
+        discardPendingInput();
+    }
+}
+
 /// One cooked-with-echo confirmation read (menu.CookedGuard primitive).
 pub fn cookedEnter(saved: *Mode) bool {
     if (windows) {
         const in = w.GetStdHandle(w.STD_INPUT_HANDLE) orelse return false;
         var mode: w.DWORD = 0;
-        if (@intFromEnum(w.GetConsoleMode(in, &mode)) == 0) return false;
+        if (@backingInt(w.GetConsoleMode(in, &mode)) == 0) return false;
         saved.* = mode;
         const cooked = mode | w.ENABLE_LINE_INPUT | w.ENABLE_ECHO_INPUT;
-        return @intFromEnum(w.SetConsoleMode(in, cooked)) != 0;
+        return @backingInt(w.SetConsoleMode(in, cooked)) != 0;
     } else {
         if (std.c.tcgetattr(0, saved) != 0) return false;
         var cooked = saved.*;
@@ -260,7 +300,7 @@ pub fn termWidth() u16 {
     if (!windows) return sizePosix(.width);
     const out = w.GetStdHandle(w.STD_OUTPUT_HANDLE) orelse return 80;
     var info: w.CONSOLE_SCREEN_BUFFER_INFO = undefined;
-    if (@intFromEnum(w.GetConsoleScreenBufferInfo(out, &info)) == 0) return 80;
+    if (@backingInt(w.GetConsoleScreenBufferInfo(out, &info)) == 0) return 80;
     const cols = info.srWindow.Right - info.srWindow.Left + 1;
     return if (cols > 0) @intCast(cols) else 80;
 }
@@ -269,7 +309,7 @@ pub fn termHeight() u16 {
     if (!windows) return sizePosix(.height);
     const out = w.GetStdHandle(w.STD_OUTPUT_HANDLE) orelse return 24;
     var info: w.CONSOLE_SCREEN_BUFFER_INFO = undefined;
-    if (@intFromEnum(w.GetConsoleScreenBufferInfo(out, &info)) == 0) return 24;
+    if (@backingInt(w.GetConsoleScreenBufferInfo(out, &info)) == 0) return 24;
     const rows = info.srWindow.Bottom - info.srWindow.Top + 1;
     return if (rows > 0) @intCast(rows) else 24;
 }
@@ -281,14 +321,14 @@ pub fn stdinIsTty() bool {
     }
     const in = w.GetStdHandle(w.STD_INPUT_HANDLE) orelse return false;
     var mode: w.DWORD = 0;
-    return @intFromEnum(w.GetConsoleMode(in, &mode)) != 0;
+    return @backingInt(w.GetConsoleMode(in, &mode)) != 0;
 }
 
 pub fn stdoutIsTty() bool {
     if (!windows) return std.c.isatty(1) == 1;
     const out = w.GetStdHandle(w.STD_OUTPUT_HANDLE) orelse return false;
     var mode: w.DWORD = 0;
-    return @intFromEnum(w.GetConsoleMode(out, &mode)) != 0;
+    return @backingInt(w.GetConsoleMode(out, &mode)) != 0;
 }
 
 // ─── posix leftovers (poll + size still shared) ───
