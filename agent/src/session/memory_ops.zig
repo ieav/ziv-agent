@@ -18,6 +18,7 @@ const task_mod = @import("../task/mod.zig");
 const util_time = @import("../util/time.zig");
 const logger = @import("../util/log.zig");
 const effort_mod = @import("../llm/effort.zig");
+const menu = @import("../util/menu.zig");
 const math_mod = @import("../math/mod.zig");
 const env = @import("../util/env.zig");
 const system_dirs = @import("../util/system_dirs.zig");
@@ -240,6 +241,7 @@ const EXTRACT_INSTRUCTION =
     \\{"facts":[{"type":"user_preference|project_context|technical_fact|error_solution|pattern_observed","content":"..."}],"entities":[{"name":"...","type":"technology|person|concept|organization|code_pattern|api_endpoint"}],"relations":[{"from":"entity name","to":"entity name","relation":"short verb phrase"}]}
     \\Rules: each fact is ONE standalone statement, max 180 chars, in the conversation's dominant language; skip small talk, raw code dumps and transient state; at most 12 facts. user_preference is ONLY for preferences that hold in any project (reply language, communication style, general workflow); conventions of this one project are project_context. Entities are the concrete technologies, files, tools, commands and projects involved (max 15). Relations (max 20) only between listed entities.
     \\List the facts in the order they first appear in the conversation, oldest first. If a statement was later reversed (a decision changed, a rule dropped), still list the earlier one first and the newer one after it.
+    \\Work from a single read of the transcript and answer directly; do not deliberate at length — the output budget is small and reasoning counts against it.
     \\
 ;
 
@@ -442,7 +444,14 @@ fn llmExtractReplyText(alloc: std.mem.Allocator, prov: llm.Provider, tr: []const
     // 不入库，没有道理。现在的分工：响应层只负责把（可能不完整的）正文交出去
     // 并如实标注截断；解析层抢救，抢救不出才返回 ExtractTruncated。
     // Pull the text out before the response DOM arena is freed.
-    const truncated = replyTruncated(resp.stop_reason, resp.usage, @min(aux_cap, 2048));
+    const cap = @min(aux_cap, 2048);
+    const truncated = replyTruncated(resp.stop_reason, resp.usage, cap);
+    // 截断且大头是推理：模型把输出预算花在思考上、没来得及答。提示语压不住
+    // 这种模型（2026-12-10 实测），管用的是 reasoning_effort=low；网关不认
+    // 这个参数时这条路就是终点——记下数字，三振后的放弃提示才有据可查。
+    if (truncated and resp.usage.reasoning_tokens * 2 >= cap) {
+        logger.warning("extraction: the model spent the output cap on reasoning ({d} of {d} tokens) and never answered — this window's facts are lost", .{ resp.usage.reasoning_tokens, cap });
+    }
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);
     for (resp.content) |b| {
@@ -1428,10 +1437,11 @@ const BackgroundLlmConfig = struct {
     api_key: ?[]u8 = null,
     base_url: ?[]u8 = null,
     ollama_host: []u8,
-    /// 辅助调用的推理强度（effort.auxEffort：固定档照用、auto → low；null =
-    /// 不发参数）。提取 / 反思 / 质量门这类结构化小调用不带它时，思考型模型
-    /// 会把整份输出预算烧在推理上——2026-12-10 实测 glm-5.3：2048 的上限
-    /// 回来 2045 个思考 token、正文只有 `{"`；带 low 后 0 思考、7 秒出全量。
+    /// 辅助调用的推理强度（effort.auxEffort：一律 low；null = 不发参数）。
+    /// 提取 / 反思 / 质量门这类结构化小调用不带它时，思考型模型会把整份
+    /// 输出预算烧在推理上——2026-12-10 实测 glm-5.3：2048 的上限回来 2045
+    /// 个思考 token、正文只有 `{"`（high 档同样截断）；带 low 后 0 思考、
+    /// 7 秒出全量。
     effort: ?llm.provider.ReasoningEffort = null,
 
     /// pub（修复批 C4）：repl 的两处 spawn 调用点在不可能的配置上也要
@@ -3507,7 +3517,42 @@ pub fn runReflection(
 ///   /memory user <id>       搬到用户层（所有项目生效）
 ///   /memory project <id>    搬回项目层
 /// id 写前几位十六进制即可（至少 4 位，前缀匹配，两层都找）。
-pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySystem, injected_count: usize, args: []const u8, w: *std.Io.Writer) !void {
+/// `/memory` 选择器要用的两样东西（2026-12-10）：show / pin / unpin / forget /
+/// user / project 不带 id 时，交互终端下列出最近几条让用户选，选中即等价于
+/// 手输了 `U|P <id>`。非交互调用方（单测）传 null——行为与改动前逐字相同。
+pub const MemoryPicker = struct {
+    r: *std.Io.Reader,
+    file_writer: *std.Io.File.Writer,
+};
+
+/// 选择器里最多列这么多条（最近的在前——与 `/memory list` 同序）。
+const MEMORY_PICK_MAX: usize = 30;
+
+fn pickMemoryId(a: std.mem.Allocator, picker: MemoryPicker, w: *std.Io.Writer, entries: []const memory_mod.MemoryEntry) !?memory_mod.MemoryEntry {
+    var labels: std.ArrayList([]const u8) = .empty;
+    defer labels.deinit(a);
+    var shown: std.ArrayList(memory_mod.MemoryEntry) = .empty;
+    defer shown.deinit(a);
+    for (entries) |e| {
+        if (labels.items.len == MEMORY_PICK_MAX) break;
+        var hex: [32]u8 = undefined;
+        labels.append(a, a.print("[{s}] {s} {s}{s}", .{
+            if (e.tier == .user) @as([]const u8, "U") else "P",
+            hexId(e.id, &hex)[0..8],
+            if (e.pinned) "★ " else "",
+            singleLine(e.content, 64),
+        }) catch return null) catch return null;
+        shown.append(a, e) catch return null;
+    }
+    if (labels.items.len == 0) {
+        try std.Io.Writer.writeAll(w, "  没有可选的记忆（/memory list 查看）\n\n");
+        return null;
+    }
+    const idx = (menu.select(w, picker.r, picker.file_writer, "选择一条记忆（Esc 取消）:", labels.items, 0) catch null) orelse return null;
+    return shown.items[idx];
+}
+
+pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySystem, injected_count: usize, args: []const u8, w: *std.Io.Writer, picker: ?MemoryPicker) !void {
     const ms = mem_sys orelse {
         try std.Io.Writer.writeAll(w, "  Memory disabled (database unavailable).\n\n");
         return;
@@ -3601,8 +3646,22 @@ pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySy
         return;
     }
     if (id_arg.len == 0) {
-        try std.Io.Writer.print(w, "  Usage: /memory {s} [U|P] <id>   (see /memory list)\n\n", .{sub});
-        return;
+        // 不带 id（2026-12-10）：交互终端下列出最近几条让用户选——id 是十六
+        // 进制前缀，没人记得得住。选中后与手输 `U|P <id>` 走同一段。
+        if (picker) |pk| {
+            if (menu.isTty()) {
+                const picked = (try pickMemoryId(a, pk, w, entries)) orelse return;
+                // 选中的那一条：层与 id 分开交给下面的解析（与手输 `U|P <id>`
+                // 同一组变量），不把层字母拼回 id 串。
+                tier_filter = picked.tier;
+                var hex: [32]u8 = undefined;
+                id_arg = a.dupe(u8, hexId(picked.id, &hex)) catch return;
+            }
+        }
+        if (id_arg.len == 0) {
+            try std.Io.Writer.print(w, "  Usage: /memory {s} [U|P] <id>   (see /memory list)\n\n", .{sub});
+            return;
+        }
     }
     const found = resolveMemory(entries, id_arg, tier_filter) orelse {
         try std.Io.Writer.print(w, "  No memory id starts with \"{s}\" — ids are hex, at least 4 digits (/memory list).\n\n", .{id_arg});
@@ -4744,7 +4803,7 @@ test "/memory subcommands: list, search, show, pin, unpin, forget, move between 
     const run = struct {
         fn f(al: std.mem.Allocator, m: *memory_mod.MemorySystem, w: *std.Io.Writer.Allocating, args: []const u8) ![]const u8 {
             w.writer.end = 0;
-            try runMemoryCommand(al, m, 3, args, &w.writer);
+            try runMemoryCommand(al, m, 3, args, &w.writer, null);
             return w.written();
         }
     }.f;

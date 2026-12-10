@@ -306,7 +306,19 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.startsWith(u8, input, "/mcp")) {
-            const rest_mcp = std.mem.trim(u8, input[4..], " \t");
+            const rest_mcp_in = std.mem.trim(u8, input[4..], " \t");
+            // 选择器（2026-12-10）：交互终端下 remove / connect / disconnect
+            // 不带服务器名 → 从已配置的服务器里选；不带参数仍是列表（它在
+            // 回合中属于「轮间只读显示」，不能变成等人按键的菜单）。选出来的
+            // 写法之后与手输走同一段代码。
+            var picked_mcp: [192]u8 = undefined;
+            var rest_mcp = rest_mcp_in;
+            if (menu.isTty()) {
+                rest_mcp = (try completeMcpArgs(ctx, allocator, rest_mcp, &picked_mcp)) orelse {
+                    try std.Io.File.Writer.flush(ctx.file_writer);
+                    return .handled;
+                };
+            }
             if (rest_mcp.len == 0 or std.mem.eql(u8, rest_mcp, "list")) {
                 if (ctx.mcp_cfg.servers.items.len == 0) {
                     try std.Io.Writer.writeAll(ctx.w, "  No MCP servers configured. /mcp install <name> | /mcp add <name> <command>\n\n");
@@ -406,7 +418,18 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // Skill 管理：new/show/remove/reload。注意与 /skills 及
             // /<技能名> 调用的边界——本分支在前（内置命令优先），名为
             // "skill" 的用户技能会被遮蔽（保留名）。
-            const rest = std.mem.trim(u8, input[6..], " \t");
+            const rest_in = std.mem.trim(u8, input[6..], " \t");
+            // 选择器（2026-12-10）：交互终端下不带子命令 → 子菜单；show /
+            // remove 不带技能名 → 从已加载的技能里选。选出来的写法之后与手输
+            // 走同一段代码（带参行为一字未变）；管道 / 脚本仍是原来的用法提示。
+            var picked: [224]u8 = undefined;
+            var rest = rest_in;
+            if (menu.isTty()) {
+                rest = (try completeSkillArgs(ctx, allocator, rest, &picked)) orelse {
+                    try std.Io.File.Writer.flush(ctx.file_writer);
+                    return .handled;
+                };
+            }
             if (rest.len == 0) {
                 try std.Io.Writer.writeAll(ctx.w,
                     \\  用法:
@@ -673,7 +696,25 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
         } else if (std.mem.startsWith(u8, input, "/style")) {
             // Concise Output Style：/style 查看；/style concise|default 切换
             // （也绑 Ctrl+T 快捷键，两入口同一实现 applyOutputStyle）。
-            const rest = std.mem.trim(u8, input[6..], " \t");
+            const rest_in = std.mem.trim(u8, input[6..], " \t");
+            // 不带参数（2026-12-10）：交互终端出两档选择器，选中后走与带参
+            // 完全相同的一段；管道 / 脚本仍是原来的一行状态。
+            var rest = rest_in;
+            if (rest.len == 0 and menu.isTty()) {
+                const cur_is_concise = std.mem.eql(u8, ctx.switcher.settings.output_style, "concise");
+                var lb: [2][96]u8 = undefined;
+                var items = [_][]const u8{
+                    "default — 完整叙述",
+                    "concise — 结果优先（省略开场白 / 过程 / 结尾复述）",
+                };
+                // 当前档标 ●、光标落上去（INV4：菜单显示的当前值 = 实际值）。
+                items[if (cur_is_concise) 1 else 0] = config_menu.try_std_fmt(&lb[0], "{s}  ●", .{items[if (cur_is_concise) 1 else 0]});
+                const sp = (menu.select(ctx.w, ctx.r, ctx.file_writer, "输出风格（Esc 取消 · 也可会话中 Ctrl+T 互切）:", &items, if (cur_is_concise) 1 else 0) catch null) orelse {
+                    try std.Io.File.Writer.flush(ctx.file_writer);
+                    return .handled;
+                };
+                rest = if (sp == 0) "default" else "concise";
+            }
             if (rest.len == 0) {
                 try std.Io.Writer.print(ctx.w, "  当前输出风格: {s}（default / concise；/style concise 或 Ctrl+T 切换）\n\n", .{ctx.switcher.settings.output_style});
                 try std.Io.File.Writer.flush(ctx.file_writer);
@@ -786,8 +827,8 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // 无并发工具批次，改-恢复这个原子没有竞态窗口）。full/brief
             // 保持所选档不变（2026-12-09 三态）。
             const run_level = turn_tools.displayLevel();
-            if (run_level == .key) turn_tools.tool_display.store(@intFromEnum(turn_tools.DisplayLevel.brief), .monotonic);
-            defer if (run_level == .key) turn_tools.tool_display.store(@intFromEnum(turn_tools.DisplayLevel.key), .monotonic);
+            if (run_level == .key) turn_tools.tool_display.store(@backingInt(turn_tools.DisplayLevel.brief), .monotonic);
+            defer if (run_level == .key) turn_tools.tool_display.store(@backingInt(turn_tools.DisplayLevel.key), .monotonic);
 
             if (result.is_error) {
                 try std.Io.Writer.print(ctx.w, "  \x1b[31mERROR:\x1b[0m\n", .{});
@@ -820,6 +861,18 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/mode")) {
+            // 不带参数（2026-12-10）：交互终端出选择器（六档、光标在当前档、
+            // 每档一行说明）——取代旧的「轮换到下一档」：轮换要求恰好停在
+            // 目标档，多按一次滑进 bypass（2026-11-21 事故）。管道 / 脚本里
+            // 没有方向键，保留轮换。
+            if (menu.isTty()) {
+                try config_menu.runModePicker(ctx.w, ctx.r, ctx.file_writer, ctx.switcher, allocator, ctx.io);
+                // 菜单只改 settings；活权限门读的是 current_mode——与 /config
+                // 分支出口同一行同步，否则选了不生效、重启才跟上。
+                ctx.current_mode.* = ctx.switcher.settings.permission_mode;
+                try std.Io.File.Writer.flush(ctx.file_writer);
+                return .handled;
+            }
             // Cycle permission mode
             ctx.current_mode.* = auth.nextMode(ctx.current_mode.*);
             // Persist the mode choice — it was runtime-only before, so
@@ -1145,7 +1198,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // 不带参数 = 状态；list / search / show / pin / unpin / forget /
             // user / project 见 memory_ops.runMemoryCommand（续批 #20/#21）。
             const rest = if (input.len > "/memory".len) input["/memory".len..] else "";
-            try memory_ops.runMemoryCommand(allocator, if (ctx.mem_sys.*) |*ms| ms else null, ctx.injected_count.*, rest, ctx.w);
+            try memory_ops.runMemoryCommand(allocator, if (ctx.mem_sys.*) |*ms| ms else null, ctx.injected_count.*, rest, ctx.w, .{ .r = ctx.r, .file_writer = ctx.file_writer });
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.startsWith(u8, input, "/research ")) {
@@ -1559,6 +1612,86 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
 
 /// /bg 面板（P5 M1）。TTY：menu.select 两层（任务 → 操作）；管道/非
 /// TTY：纯文本列表。停止 = 杀整组（waiter 收割落状态）。
+/// `/skill` 的参数补齐（2026-12-10）。`rest` 已是完整的写法（带子命令且带
+/// 名）→ 原样返回；否则出菜单，把选出来的写法写进 `buf` 返回。null = 用户
+/// 取消或没有可选的对象（已提示）——调用方按「已处理、什么都不做」返回。
+fn completeSkillArgs(ctx: *ReplCtx, alloc: std.mem.Allocator, rest: []const u8, buf: []u8) !?[]const u8 {
+    const bare_show = std.mem.eql(u8, rest, "show");
+    const bare_remove = std.mem.eql(u8, rest, "remove");
+    if (rest.len != 0 and !bare_show and !bare_remove) return rest;
+    var sub: []const u8 = rest;
+    var for_remove = bare_remove;
+    if (rest.len == 0) {
+        const items = [_][]const u8{
+            "新建技能…（输入名称）",
+            "查看技能（从已加载的技能里选）",
+            "删除技能（从已加载的技能里选，需确认）",
+            "重扫技能目录（立即生效，无需重启）",
+            "取消",
+        };
+        const pick = (menu.select(ctx.w, ctx.r, ctx.file_writer, "Skill 管理:", &items, 0) catch null) orelse return null;
+        for_remove = pick == 2;
+        sub = switch (pick) {
+            0 => "new ",
+            1 => "show",
+            2 => "remove",
+            3 => "reload",
+            else => return null,
+        };
+        if (pick == 3) return sub;
+        if (pick == 0) {
+            var nb: [80]u8 = undefined;
+            const name = (menu.readLine(ctx.r, ctx.w, ctx.file_writer, "  技能名（1-64 字符，成为目录名）: ", &nb) catch return null) orelse return null;
+            if (name.len == 0) return null;
+            return try std.mem.print(buf, "new {s}", .{name});
+        }
+    }
+    const skills = ctx.skill_loader.skills.items;
+    if (skills.len == 0) {
+        try std.Io.Writer.print(ctx.w, "  没有已加载的技能（/skills 查看加载情况）\n\n", .{});
+        return null;
+    }
+    var labels = try alloc.alloc([]const u8, skills.len);
+    defer {
+        for (labels) |l| alloc.free(l);
+        alloc.free(labels);
+    }
+    for (skills, 0..) |sk, i| {
+        labels[i] = try alloc.print("{s} — {s}", .{ sk.name, if (sk.description.len > 0) sk.description else "(无描述)" });
+    }
+    const idx = (menu.select(ctx.w, ctx.r, ctx.file_writer, if (for_remove) "选择要删除的技能:" else "选择要查看的技能:", labels, 0) catch null) orelse return null;
+    return try std.mem.print(buf, "{s} {s}", .{ sub, skills[idx].name });
+}
+
+/// `/mcp` 的参数补齐（2026-12-10）：remove / connect / disconnect 不带服务器名
+/// → 从已配置的服务器里选（标明连接状态）。其余写法原样返回。
+fn completeMcpArgs(ctx: *ReplCtx, alloc: std.mem.Allocator, rest: []const u8, buf: []u8) !?[]const u8 {
+    const is_sub = struct {
+        fn f(s: []const u8) bool {
+            return std.mem.eql(u8, s, "remove") or std.mem.eql(u8, s, "connect") or std.mem.eql(u8, s, "disconnect");
+        }
+    }.f;
+    if (!is_sub(rest)) return rest;
+    const servers = ctx.mcp_cfg.servers.items;
+    if (servers.len == 0) {
+        try std.Io.Writer.print(ctx.w, "  没有已配置的 MCP 服务器。/mcp install <名> | /mcp add <名> <命令或 URL>\n\n", .{});
+        return null;
+    }
+    var labels = try alloc.alloc([]const u8, servers.len);
+    defer {
+        for (labels) |l| alloc.free(l);
+        alloc.free(labels);
+    }
+    for (servers, 0..) |srv, i| {
+        const sess = repl_mod.findMcpSession(ctx.mcp_sessions.items, srv.name);
+        const state: []const u8 = if (sess) |ss| (if (ss.connected) "connected" else "down") else "off";
+        labels[i] = try alloc.print("{s} [{s}] — {s}", .{ srv.name, state, if (srv.url) |u| u else srv.command });
+    }
+    const title: []const u8 = if (std.mem.eql(u8, rest, "remove")) "选择要移除的服务器:" else if (std.mem.eql(u8, rest, "connect")) "选择要连接的服务器:" else "选择要断开的服务器:";
+    const idx = (menu.select(ctx.w, ctx.r, ctx.file_writer, title, labels, 0) catch null) orelse return null;
+    return try std.mem.print(buf, "{s} {s}", .{ rest, servers[idx].name });
+}
+
 fn runBgTasksMenu(w: *std.Io.Writer, r: *std.Io.Reader, file_writer: *std.Io.File.Writer, alloc: std.mem.Allocator, io: std.Io) !void {
     const bg_tasks = @import("../tools/bg_tasks.zig");
     while (true) {

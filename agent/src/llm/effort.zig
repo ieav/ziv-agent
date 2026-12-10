@@ -94,13 +94,21 @@ pub fn effortFor(setting: Setting, signals: Signals) ?Effort {
     };
 }
 
-/// 辅助调用（压缩摘要、提取这类结构化输出）的强度：固定档照用；auto
-/// → low（摘要/抽取不需要深推理，且压缩在回合中途是阻塞的）。
+/// 辅助调用（压缩摘要、提取、反思、裁决这类结构化输出）的强度：**一律
+/// low**，不随 `/effort` 的档位——包括 max（主循环的 max = 不发参数、用模型
+/// 默认思考，辅助调用不能这样）。
+///
+/// 2026-12-10 实测（glm-5.3，同一份 15 KB 的会话存档，输出上限 2048）：
+///   high            截断——2048 个 token 里 2046 个是推理，正文只有 `{"`
+///   默认（不发参数） 截断——2045 个推理 token；在提示里写「别长篇分析」
+///                   也压不住（同样 2045）
+///   low             7.8 秒出全量 JSON，推理 0
+/// 摘要 / 抽取不需要深推理，压缩摘要的输出上限还只有 1024（见
+/// turn/history.zig），思考型模型在其它档位下必然截断。`setting` 参数留着
+/// 是为了调用点读起来是「按设置求辅助档」，以及日后要按档位放开时只改这里。
 pub fn auxEffort(setting: Setting) ?Effort {
-    return switch (setting) {
-        .auto => .low,
-        else => fixedEffort(setting),
-    };
+    _ = setting;
+    return .low;
 }
 
 // ── 请求级判定 ───────────────────────────────────────────────────────────
@@ -441,10 +449,12 @@ test "effort: explicit settings win over the signals" {
     try std.testing.expect(fixedEffort(.max) == null);
 }
 
-test "effort: aux calls follow the setting, auto maps to low" {
+test "effort: aux calls are always low, whatever the setting" {
+    // 2026-12-10 实测：high / 默认档下提取被推理截断（2046/2048 是推理），
+    // 只有 low 出全量——辅助调用不再跟主循环的档位走。
     try std.testing.expectEqual(Effort.low, auxEffort(.auto).?);
-    try std.testing.expect(auxEffort(.max) == null);
-    try std.testing.expectEqual(Effort.high, auxEffort(.high).?);
+    try std.testing.expectEqual(Effort.low, auxEffort(.max).?);
+    try std.testing.expectEqual(Effort.low, auxEffort(.high).?);
     try std.testing.expectEqual(Effort.low, auxEffort(.low).?);
 }
 

@@ -6,6 +6,7 @@ const llm_watchdog = @import("../util/llm_watchdog.zig");
 const logger = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const provider = @import("provider.zig");
+const http_body = @import("../util/http_body.zig");
 const message = @import("message.zig");
 
 pub const OllamaConfig = struct {
@@ -110,8 +111,14 @@ pub const OllamaProvider = struct {
         // Ollama streaming: each line is a JSON object (line-delimited, not SSE)
         // Read chunks and parse line by line incrementally
         var received_bytes: u64 = 0;
-        var resp_read_buf: [8192]u8 = undefined;
-        const resp_reader = response.reader(&resp_read_buf);
+        // 按协商到的编码解压（TODO P51 续）：客户端默认声明接受 gzip，会给
+        // 流式响应加压缩的网关此前交出的是压缩字节——SSE 一条都解析不出来。
+        var stream_decoder = http_body.Decoder.init(self.allocator, response.head.content_encoding) catch |e| {
+            provider.setErrorDetailIfEmpty("ollama stream: response content-encoding not decodable ({s})", .{@errorName(e)});
+            return e;
+        };
+        defer stream_decoder.deinit();
+        const resp_reader = stream_decoder.reader(&response);
         var chunk_buf: [4096]u8 = undefined;
 
         var line_buf: std.ArrayList(u8) = .empty;

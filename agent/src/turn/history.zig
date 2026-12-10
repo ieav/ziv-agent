@@ -284,9 +284,10 @@ const SummaryReply = struct {
 /// 发一次摘要请求（温度 0——P5 T3.2 前缀稳定：网关对确定性前缀有缓存 /
 /// 计价优势，同输入尽量同输出）。正文在 response 的 arena 释放前拷出来。
 fn callSummary(prov: llm.Provider, alloc: std.mem.Allocator, msgs: []const llm.Message, cap: u32, effort: ?llm.provider.ReasoningEffort) !SummaryReply {
-    // 辅助调用的强度（2026-12-06，llm/effort.auxEffort）：auto → low。压缩
-    // 摘要在回合中途是阻塞的——按 max 思考时这一步动辄十几秒；摘要/抽取
-    // 不需要深推理。null = 不发参数（与改动前相同）。
+    // 辅助调用的强度（llm/effort.auxEffort）：一律 low。压缩摘要在回合中途
+    // 是阻塞的——按 max 思考时这一步动辄十几秒；摘要/抽取不需要深推理。
+    // 2026-12-10 实测 high / 默认档都会把输出上限烧在推理上截断（这里的
+    // 上限只有 1024–2048）。null = 不发参数。
     var resp = try prov.complete(msgs, .{ .max_tokens = cap, .temperature = 0, .reasoning_effort = effort });
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);

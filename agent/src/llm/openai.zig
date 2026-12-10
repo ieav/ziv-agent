@@ -7,6 +7,7 @@ const llm_watchdog = @import("../util/llm_watchdog.zig");
 const logger = @import("../util/log.zig");
 const time_mod = @import("../util/time.zig");
 const provider = @import("provider.zig");
+const http_body = @import("../util/http_body.zig");
 const message = @import("message.zig");
 const streaming_mod = @import("streaming.zig");
 const tokens_mod = @import("../util/tokens.zig");
@@ -221,8 +222,14 @@ pub const OpenAIProvider = struct {
         // keeps sending never hits it, however long the turn runs.
         var first_byte_seen = false;
         var received_bytes: u64 = 0;
-        var resp_read_buf: [8192]u8 = undefined;
-        const resp_reader = response.reader(&resp_read_buf);
+        // 按协商到的编码解压（TODO P51 续）：客户端默认声明接受 gzip，会给
+        // 流式响应加压缩的网关此前交出的是压缩字节——SSE 一条都解析不出来。
+        var stream_decoder = http_body.Decoder.init(self.allocator, response.head.content_encoding) catch |e| {
+            provider.setErrorDetailIfEmpty("openai stream: response content-encoding not decodable ({s})", .{@errorName(e)});
+            return e;
+        };
+        defer stream_decoder.deinit();
+        const resp_reader = stream_decoder.reader(&response);
         var chunk_buf: [4096]u8 = undefined;
         var agg = OpenAIStreamState.init(self.allocator);
         defer agg.deinit();

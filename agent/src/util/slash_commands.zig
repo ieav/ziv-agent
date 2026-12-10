@@ -111,9 +111,9 @@ pub const table = [_]CommandSpec{
     .{ .name = "terminal-setup", .desc = "Shift+Enter setup guide for this terminal", .group = .meta, .midturn = .instant },
     // ── Model & Config ──
     .{ .name = "model", .aliases = &.{"models"}, .args = "[name]", .desc = "Model picker (arrows+Enter); /model <name> switches", .group = .model_config, .midturn = .settings },
-    .{ .name = "mode", .desc = "Cycle permission mode (persisted)", .group = .model_config, .midturn = .settings },
+    .{ .name = "mode", .args = "[name]", .desc = "Permission mode picker (arrows+Enter); /mode <name> switches", .group = .model_config, .midturn = .settings },
     .{ .name = "config", .desc = "Interactive configuration menu", .group = .model_config, .midturn = .settings },
-    .{ .name = "style", .args = "[name]", .desc = "Output style: default | concise (also Ctrl+T)", .group = .model_config, .midturn = .settings },
+    .{ .name = "style", .args = "[name]", .desc = "Output style picker (arrows+Enter); /style <name>, also Ctrl+T", .group = .model_config, .midturn = .settings },
     .{ .name = "effort", .args = "[auto|max|high|low]", .desc = "Reasoning effort picker (arrows+Enter); /effort <level> sets", .group = .model_config, .midturn = .settings },
     // ── Conversation ──
     .{ .name = "compact", .args = "[focus|phi]", .desc = "Summarize older history (LLM); phi = truncate, no LLM", .group = .conversation },
@@ -133,14 +133,14 @@ pub const table = [_]CommandSpec{
     // 子命令（list / search / show / pin / unpin / forget / user / project）。
     // 补全弹窗里回车 = 采纳补全再提交，带 args 的命令采纳后是 "/memory "
     // （多一个空格）——dispatch 两种写法都认。
-    .{ .name = "memory", .args = "[list|search|pin|forget|…]", .desc = "Browse / pin / forget / move stored memories", .group = .memory, .midturn = .display, .midturn_subs = &.{ "", "list", "search", "show" } },
+    .{ .name = "memory", .args = "[list|search|pin|forget|…]", .desc = "Browse / pin / forget / move memories (pick one when no id)", .group = .memory, .midturn = .display, .midturn_subs = &.{ "", "list", "search", "show" } },
     .{ .name = "research", .args = "<topic>", .desc = "Web research with phi-curated solutions", .group = .memory },
     .{ .name = "diagnose", .args = "<concern>", .desc = "Self-diagnose a weak answer vs your concern", .group = .memory },
     .{ .name = "knowledge", .desc = "Knowledge graph stats (semantic tier)", .group = .memory, .midturn = .display },
     // ── MCP & Skills ──
     .{ .name = "skills", .desc = "List available skills (/<name> to invoke)", .group = .mcp_skill, .midturn = .instant },
-    .{ .name = "skill", .args = "new|show|remove|reload", .desc = "Manage skills (reload rescans both roots)", .group = .mcp_skill },
-    .{ .name = "mcp", .args = "list|install|add|...", .desc = "MCP server management", .group = .mcp_skill, .midturn = .display, .midturn_subs = &.{ "", "list" } },
+    .{ .name = "skill", .args = "[new|show|remove|reload]", .desc = "Manage skills (menu when no subcommand; pick a skill by name)", .group = .mcp_skill },
+    .{ .name = "mcp", .args = "list|install|add|...", .desc = "MCP 服务器：list · connect · disconnect · install · add（不带名时从列表里选）", .group = .mcp_skill, .midturn = .display, .midturn_subs = &.{ "", "list" } },
     .{ .name = "agents", .args = "init|sync|reload", .desc = "Project rules (ziv.md): status and management", .group = .mcp_skill, .midturn = .display, .midturn_subs = &.{""} },
 };
 
@@ -256,6 +256,21 @@ pub fn filterRanked(allocator: std.mem.Allocator, query: []const u8) ![]Match {
     for (slice, 0..) |r, i| out[i] = r.match;
     allocator.free(slice);
     return out;
+}
+
+test "ranking: /mo keeps /mode first — a description must not resurrect a dropped prefix match" {
+    // 2026-12-10 S24 回归：/mcp 的说明里写了 "remove"，含子串 "mo"。选择保持
+    // 规则是「上次选中的命令还在列表里就继续选它」——敲 /m 时最短的名字 /mcp
+    // 被选中，再敲 o 本该因 /mcp 落选而回到 /mode；说明文字里的 "mo" 让它
+    // 以「描述命中」的身份留在列表里并继续被选中。说明措辞不许引入别的命令
+    // 名前缀的子串。
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const out = try filterRanked(arena.allocator(), "mo");
+    defer arena.allocator().free(out);
+    try std.testing.expect(out.len > 0);
+    try std.testing.expectEqualStrings("mode", table[out[0].idx].name);
+    for (out) |m| try std.testing.expect(!std.mem.eql(u8, table[m.idx].name, "mcp"));
 }
 
 /// Suggest known commands for the unknown-command hint (dispatch).

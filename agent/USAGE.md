@@ -11,7 +11,7 @@
 > **v0.9.4 — 工具面增量：ScheduleWakeup / plan_approve / `@` 引用 / 通知随行注入 + 生命周期钩子 + 三批审查修复**；
 > **v0.9.5 — /model 参数零校验双事故修复（flag / 空白 / 超长拒绝 + 未知名警示；0.9.4 曾覆盖重打同号，此号起版本与内容一一对应）**；
 > **v0.9.6 — /mode 带参直切（/mode 与 /model 冲突根修）+ pty S25/S26 端到端锁定**。
-> **v0.9.7（main 领先，未发版）— toolkit 工具对接层（现成工具经 MCP stdio 接入，ziv 侧零改动）、plan 模式契约每回合注入、记忆修复批次 memory-fix（写入止血 / 首条消息注入 / 按问题检索 / 遗忘续期 / 事实查重 / 分窗提取 / `/memory` 子命令 / 用户层，五轮复审再修；详见 docs/memory-fix-plan.md）、traces 逐出保留 500、MCP readOnlyHint 信任开关、`std.fmt.allocPrint` / `std.fmt.bufPrint` 两个 0.17 弃用 API 清零（→ `Allocator.print` / `std.mem.print`）、**效率批 P44**（退出不再等 cron 1 s tick、工具批次轮询 100→25 ms、后台任务完成不再多等 1 s、生成期敲入的 `/命令` 回合结束后执行而不喂给模型、失败 LLM 调用进 trace + 生成步带 token/TTFT + `/stats` TTFT 行、系统提示时间戳改日期精度）**、**效率批 P46（2026-12-06 真模型基准驱动）**：推理强度按轮次分配（`/effort` 选择菜单 + auto 策略：首轮 high / 工具轮 low / 工具报错升 high / 单轮想过头时下一轮提醒；网关 400 自动去参）、思考 token 观测（冻结行「思考 N」+ `/stats` Reasoning 行）、账户并发限流专用退避（429/1302 → 5/15/30/60 s，Esc 可取消）、网关 200 后断流按瞬时错误自动重试、Bash `working_directory` 的 `cwd` 陷阱、时长显示分级（`3min 05s` / `1h 20min 30s`）、效率基准 `scripts/bench/`（pty S36–S42）**；**同日闭环复查 + 结构重做**（三份独立审查逐条核实后）：生成期 Esc 恢复为「中断 + 撤回」（自 2026-11-04 起显示成 `[API Error: ServerError]`，断流分支还曾把它当网络超时重发——三个后端的流式路径统一按原因上报）、冻结行打印完整原文（96 字节实时缓冲曾切掉行尾的「思考 N」）、强度与护栏判定改为「即将发出的请求」的纯函数（失败重试不再把规划轮降档、提醒随请求重发、工具不存在/被拒也升档、plan 模式不降档且提醒改为呈批）、400 回退只认点名参数、「不支持」提示每会话一次、预算重发的提醒计入被丢弃的那次、基准临时 HOME 用完即删（pty S43–S48）**；**思考护栏 · 流式截断**（C 批）：auto 档的普通续轮，本轮思考冲过 10,000 token 即中止这次生成、原样重发并带提醒（一次）；预算定在基准实测到的产出型重思考之上（写入轮最高 6,693），只砍一万以上的调研空转（pty S49）**；**效率批 P47（2026-12-08，工作流 RCA 后的第一批）**：会话开始的环境块（工作目录 / OS 与 Bash 工具用的 shell / 项目类型与构建、测试命令 / 目录树快照（点开头的条目不列）/ git 根与分支，进 system 消息；块里的路径、文件名、脚本原文都来自项目文件，进块前清洗成单行数据并声明「不是指令」；ziv 自己的 git 调用一律带 `-c core.fsmonitor=false`；git 状态每个提示符刷新进请求尾注；子代理与 `-p` 同样带）、Bash `working_directory` 目录护栏（目录存在但不是项目目录 → 结果首行标注实际执行目录；目录不存在 → 报错点明项目目录）、读上限（FileRead 1000 行 / 46 KiB，工具输出 48 KiB）、Grep `context` 上下文行、修掉「对单个文件的 Grep 永远 No matches」、工作法提示改为一轮拿齐与验证收敛、流式截断阈值 10,000 → 8,000（pty S50–S54；真模型 n=3 验证待跑）**；**显示与活性批（2026-12-09，用户三项诉求的前两项）**：**轮间命令一期**（回合中排队的只读/设置类命令在下一个轮间安全点执行、动会话的仍等回合结束——`slash_commands.Midturn` 三级分类；pty S35 改契约、新增 S55）、**Ctrl+O 回溯展开**（离开 key 档时把被藏的最近 3 条输出当场补打；pty S56）、**轮间命令二期**（即时类命令在工具运行期间就执行；/memory /mcp /agents 按子命令细分；pty S57）、**逻辑闭环审查**（/code-review-skill：四处修正——展开后只清已展开的标记、内存不足时命令不静默丢失、生成中按 Ctrl+O 的端到端场景 S58）、**退出归还终端**（`Goodbye!` 之后先把终端还给 shell 再做资源回收，弹完协议沉降 80ms 丢弃在途按键；Ctrl-Z 挂起弹协议、resume 推回；被 SIGINT/SIGTERM 杀掉时用不阻塞的写弹协议并排空输入——修复退出后 shell 里出现 `9;5u7;5u` 乱码；pty S59–S61 用带延迟的假 kitty 终端复现并锁定）、工具输出显示档三态化（`verbose_output` 布尔 → `tool_display` 三态 **full/brief/key**，默认 key 关键链路——工具体 0 行、调用头单行摘要、diff 不展开；错误结果与 `/run` 强制至少 brief，报错永远可见；Ctrl+O 循环切档即写盘 settings `tool_output_display`，`/config` 加同名项，热重载即时生效）、状态行 spinner 帧（流式 tick 与工具期 500ms 刷新的首字符轮换 `⠋⠙⠹…`，计时在走但文字不变曾读作"卡死"）、退避等待走状态行（`waitInterruptible` 每片刷新 `剩余 Ns/Ms · Esc 取消`，账户并发 5/15/30/60 s 等待不再整屏静止；TTFT 重试的裸 sleepMs 一并换成可中断版——Esc 也能撤回）、自动提炼压缩期间状态行声明在做什么（同步 LLM 调用可达数十秒，此前是提示行之后的死屏窗口）；**非流式调用修复（2026-12-10，TODO P51）**：Zig 的 HTTP 客户端默认向网关声明接受 gzip，非流式响应体此前被当成明文解析——记忆提取 / 提炼压缩 / 子代理 / 权限分类器对会压缩 JSON 的网关全部静默失效（聊天是流式，不受影响），现在统一解压（`/config` 拉模型列表、远程 MCP 的 HTTP 响应同一处修——同一台网关对 `/models` 也回 gzip）；这类「状态码 200 但正文没法用」的失败会带上正文摘要写进 `ziv.log`；提取 / 反思 / 分类器等辅助调用按 `/effort` 的辅助档发 `reasoning_effort`（auto → low），思考型模型不再把输出预算全烧在推理上（pty S62）。
+> **v0.9.7（main 领先，未发版）— toolkit 工具对接层（现成工具经 MCP stdio 接入，ziv 侧零改动）、plan 模式契约每回合注入、记忆修复批次 memory-fix（写入止血 / 首条消息注入 / 按问题检索 / 遗忘续期 / 事实查重 / 分窗提取 / `/memory` 子命令 / 用户层，五轮复审再修；详见 docs/memory-fix-plan.md）、traces 逐出保留 500、MCP readOnlyHint 信任开关、`std.fmt.allocPrint` / `std.fmt.bufPrint` 两个 0.17 弃用 API 清零（→ `Allocator.print` / `std.mem.print`）、**效率批 P44**（退出不再等 cron 1 s tick、工具批次轮询 100→25 ms、后台任务完成不再多等 1 s、生成期敲入的 `/命令` 回合结束后执行而不喂给模型、失败 LLM 调用进 trace + 生成步带 token/TTFT + `/stats` TTFT 行、系统提示时间戳改日期精度）**、**效率批 P46（2026-12-06 真模型基准驱动）**：推理强度按轮次分配（`/effort` 选择菜单 + auto 策略：首轮 high / 工具轮 low / 工具报错升 high / 单轮想过头时下一轮提醒；网关 400 自动去参）、思考 token 观测（冻结行「思考 N」+ `/stats` Reasoning 行）、账户并发限流专用退避（429/1302 → 5/15/30/60 s，Esc 可取消）、网关 200 后断流按瞬时错误自动重试、Bash `working_directory` 的 `cwd` 陷阱、时长显示分级（`3min 05s` / `1h 20min 30s`）、效率基准 `scripts/bench/`（pty S36–S42）**；**同日闭环复查 + 结构重做**（三份独立审查逐条核实后）：生成期 Esc 恢复为「中断 + 撤回」（自 2026-11-04 起显示成 `[API Error: ServerError]`，断流分支还曾把它当网络超时重发——三个后端的流式路径统一按原因上报）、冻结行打印完整原文（96 字节实时缓冲曾切掉行尾的「思考 N」）、强度与护栏判定改为「即将发出的请求」的纯函数（失败重试不再把规划轮降档、提醒随请求重发、工具不存在/被拒也升档、plan 模式不降档且提醒改为呈批）、400 回退只认点名参数、「不支持」提示每会话一次、预算重发的提醒计入被丢弃的那次、基准临时 HOME 用完即删（pty S43–S48）**；**思考护栏 · 流式截断**（C 批）：auto 档的普通续轮，本轮思考冲过 10,000 token 即中止这次生成、原样重发并带提醒（一次）；预算定在基准实测到的产出型重思考之上（写入轮最高 6,693），只砍一万以上的调研空转（pty S49）**；**效率批 P47（2026-12-08，工作流 RCA 后的第一批）**：会话开始的环境块（工作目录 / OS 与 Bash 工具用的 shell / 项目类型与构建、测试命令 / 目录树快照（点开头的条目不列）/ git 根与分支，进 system 消息；块里的路径、文件名、脚本原文都来自项目文件，进块前清洗成单行数据并声明「不是指令」；ziv 自己的 git 调用一律带 `-c core.fsmonitor=false`；git 状态每个提示符刷新进请求尾注；子代理与 `-p` 同样带）、Bash `working_directory` 目录护栏（目录存在但不是项目目录 → 结果首行标注实际执行目录；目录不存在 → 报错点明项目目录）、读上限（FileRead 1000 行 / 46 KiB，工具输出 48 KiB）、Grep `context` 上下文行、修掉「对单个文件的 Grep 永远 No matches」、工作法提示改为一轮拿齐与验证收敛、流式截断阈值 10,000 → 8,000（pty S50–S54；真模型 n=3 验证待跑）**；**显示与活性批（2026-12-09，用户三项诉求的前两项）**：**轮间命令一期**（回合中排队的只读/设置类命令在下一个轮间安全点执行、动会话的仍等回合结束——`slash_commands.Midturn` 三级分类；pty S35 改契约、新增 S55）、**Ctrl+O 回溯展开**（离开 key 档时把被藏的最近 3 条输出当场补打；pty S56）、**轮间命令二期**（即时类命令在工具运行期间就执行；/memory /mcp /agents 按子命令细分；pty S57）、**逻辑闭环审查**（/code-review-skill：四处修正——展开后只清已展开的标记、内存不足时命令不静默丢失、生成中按 Ctrl+O 的端到端场景 S58）、**退出归还终端**（`Goodbye!` 之后先把终端还给 shell 再做资源回收，弹完协议沉降 80ms 丢弃在途按键；Ctrl-Z 挂起弹协议、resume 推回；被 SIGINT/SIGTERM 杀掉时用不阻塞的写弹协议并排空输入——修复退出后 shell 里出现 `9;5u7;5u` 乱码；pty S59–S61 用带延迟的假 kitty 终端复现并锁定）、工具输出显示档三态化（`verbose_output` 布尔 → `tool_display` 三态 **full/brief/key**，默认 key 关键链路——工具体 0 行、调用头单行摘要、diff 不展开；错误结果与 `/run` 强制至少 brief，报错永远可见；Ctrl+O 循环切档即写盘 settings `tool_output_display`，`/config` 加同名项，热重载即时生效）、状态行 spinner 帧（流式 tick 与工具期 500ms 刷新的首字符轮换 `⠋⠙⠹…`，计时在走但文字不变曾读作"卡死"）、退避等待走状态行（`waitInterruptible` 每片刷新 `剩余 Ns/Ms · Esc 取消`，账户并发 5/15/30/60 s 等待不再整屏静止；TTFT 重试的裸 sleepMs 一并换成可中断版——Esc 也能撤回）、自动提炼压缩期间状态行声明在做什么（同步 LLM 调用可达数十秒，此前是提示行之后的死屏窗口）；**非流式调用修复（2026-12-10，TODO P51）**：Zig 的 HTTP 客户端默认向网关声明接受 gzip，非流式响应体此前被当成明文解析——记忆提取 / 提炼压缩 / 子代理 / 权限分类器对会压缩 JSON 的网关全部静默失效（聊天是流式，不受影响），现在统一解压（`/config` 拉模型列表、远程 MCP 的 HTTP 响应同一处修——同一台网关对 `/models` 也回 gzip）；这类「状态码 200 但正文没法用」的失败会带上正文摘要写进 `ziv.log`；提取 / 反思 / 分类器等辅助调用发 `reasoning_effort=low`（**一律 low**，不随 `/effort` 档位——实测 high / 默认档都会把 2048 的输出上限烧在推理上截断，2026-12-10；pty S62）；流式（SSE）响应也按协商编码解压，给流式加 gzip 的网关不再整个回合失败（pty S63）；错误详情改为**线程局部**，后台线程与主线程的失败原因不再串台；**配置命令选择器（2026-12-10）**：`/mode` 不带参数出六档选择器（取代轮换）、`/style` 出两档选择器、`/config` 数值项改预设值菜单 + 自定义、`/skill` 出子菜单且 `show` / `remove` 从技能列表里选、`/mcp remove` / `connect` / `disconnect` 与 `/memory show` / `pin` / `forget` 等不带参数时从现成列表里选（pty S64）；带参数的写法与管道 / 脚本行为不变
 
 ---
 
@@ -226,14 +226,14 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 | `/stats` | 会话统计：消息数/token 估算/操作数、代码上下文片段数、压缩次数与回收量、**前缀缓存命中率**（cached_tokens，网关支持时显示）、**TTFT**（首字节时间：均值 / 最近值 / 样本数，流式成功响应才计）、**Reasoning**（思考 token 与占输出的比例 + 当前强度档，网关报 reasoning_tokens 时显示）、模式/模型/能力档、总 token |
 | `/tools` | 列出所有已注册工具（含安全属性） |
 | `/run <ToolName> <json>` | 直接执行工具（走同一权限门 + hooks，不再绕过 Plan 模式） |
-| `/style` | **输出风格开关**（v0.9.1）：`/style` 查看当前风格；`/style concise` 切换简洁模式（结果优先：省略开场白/过程叙述/结尾复述）；`/style default` 切回。**Ctrl+T 快捷键两态互切**（提示符与回合中都可按）。写入 settings 并立即重建 system prompt，下一回合生效；也可在 `/config` 菜单选择 |
+| `/style` | **输出风格开关**（v0.9.1）：`/style` 打开两档选择器（方向键 + Enter，当前档标 ●，Esc 取消——2026-12-10；管道里仍显示当前风格）；`/style concise` 切换简洁模式（结果优先：省略开场白/过程叙述/结尾复述）；`/style default` 切回。**Ctrl+T 快捷键两态互切**（提示符与回合中都可按）。写入 settings 并立即重建 system prompt，下一回合生效；也可在 `/config` 菜单选择 |
 | **模型 & 配置** | |
 | `/effort` | **推理强度选择菜单**（2026-12-06）：方向键选档，光标落在当前档（●），每档下方一行说明——不必记有哪些值。`/config` 里有同一入口 |
 | `/effort <档位>` | 直设：`auto`（默认：首轮规划 high、工具轮 low、模型即将看到的工具结果里有报错时下一轮升回 high、plan 模式每轮都 high；思考过头时下一次请求带提醒——本回合还没改动时提醒先落地，已有改动落盘后提醒验证收尾，plan 模式提醒呈批计划；写文件的那一轮不算空转；普通续轮的单轮思考冲过 8,000 token 则当场中止这次生成、带提醒重发一次，规划轮不截）/ `max`（= 原行为，不发参数）/ `high` / `low`。写入 settings（`reasoning_effort`），下一回合生效；子代理在下一次 dispatch 时读当前档（会话中途换档即可生效），压缩摘要同源。判定只看即将发出的请求：失败重试不会把规划轮降成续轮，提醒跟着请求走。仅对支持 `reasoning_effort` 的模型起作用（GLM-5.2+），网关拒绝时自动去掉该参数重发并在本会话停用（提示一次；菜单标题会标注） |
 | `/model`、`/models` | **交互式模型选择器**（方向键 + Enter；q 显示纯文本列表） |
 | `/model <name>` | 切换到指定模型（如 `claude-sonnet-4-6`、`gpt-4o`、`llama3.2`，自定义名如 `glm-4.6` 可选后端接入） |
-| `/mode [name]` | 权限模式切换（**已持久化**到 settings，重启不再回落）。v0.9.6 起支持带参直切：`/mode plan`、`/mode default`、`/mode auto`、`/mode accept_edits`、`/mode dont_ask`、`/mode bypass`（下划线/连字符等价、大小写不敏感；非法名列出合法值）；无参 `/mode` 仍为循环轮换 |
-| `/config` | 打开交互式配置菜单（中文，方向键导航，**改动自动保存**即时生效） |
+| `/mode [name]` | 权限模式切换（**已持久化**到 settings，重启不再回落）。v0.9.6 起支持带参直切：`/mode plan`、`/mode default`、`/mode auto`、`/mode accept_edits`、`/mode dont_ask`、`/mode bypass`（下划线/连字符等价、大小写不敏感；非法名列出合法值）；无参 `/mode` 打开**选择器**（六档、光标落在当前档、每档一行说明，Esc 取消零写入——2026-12-10，取代循环轮换：轮换要求恰好停在目标档，多按一次滑进 bypass）；管道 / 脚本里没有方向键，仍为循环轮换 |
+| `/config` | 打开交互式配置菜单（中文，方向键导航，**改动自动保存**即时生效）。数值项（最大 tokens / 记忆预算 / 子代理并发 / 回合上限 / 上下文窗口）是**预设值菜单**——当前值标 ●，表外值选「自定义…」再输入（2026-12-10） |
 | **对话管理** | |
 | `/compact` | LLM 提炼压缩：摘要替换较早历史、**最近消息原样保留**（双侧保护）；压缩前先把旧段里的决定/约束/路径提炼进关键事实块（挂在 system 消息上，不随压缩走）；可带自由文本引导重点——`/compact 重点保留数据库迁移的决策` |
 | `/compact phi` | φ 截断压缩：保留 system + 最近 61.8% 消息，无 LLM 调用 |
@@ -250,7 +250,7 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 | `/bg` | **后台任务面板**（v0.8.0）：`run_in_background:true` 启动的命令在此查看状态/耗时/输出预览（30 行帽，全文见 `.ziv/tasks/<id>.log`）与停止（杀整组）；非 TTY 环境降级纯文本列表 |
 | `/last [N]` | **工具输出全文回看**（v0.8.0）：`/last` = 最近一条，`/last 3` = 第 3 近（对话流里的预览刻意截断，这是展开阀；环容量 8 条） |
 | **记忆 & 自学习** | |
-| `/memory` | 查看本会话注入的记忆条数与最近存储的记忆。子命令：`list [N]` / `search <text>` / `show <id>` / `pin <id>` / `unpin <id>` / `forget <id>` / `user <id>`（提到用户层，跨项目生效）/ `project <id>`（搬回项目层）。id 写前几位十六进制即可（至少 4 位）；两层有同 id 时在 id 前加层字母 `U` / `P` |
+| `/memory` | 查看本会话注入的记忆条数与最近存储的记忆。子命令：`list [N]` / `search <text>` / `show <id>` / `pin <id>` / `unpin <id>` / `forget <id>` / `user <id>`（提到用户层，跨项目生效）/ `project <id>`（搬回项目层）。id 写前几位十六进制即可（至少 4 位）；两层有同 id 时在 id 前加层字母 `U` / `P`。交互终端里 `show` / `pin` / `unpin` / `forget` / `user` / `project` **不带 id** 时列出最近 30 条供方向键选择（2026-12-10） |
 | `/research <topic>` | 网络自主研究：φ 生成多组查询并发搜索、精选方案并给出 ★ 推荐 |
 | `/diagnose <concern>` | 自诊断：对薄弱回答建立决策链（live 埋点优先），定位低于 φ 置信度的环节并给建议 |
 | `/knowledge` | 查看知识图谱统计（节点总数、最近节点、π 周期扫描出的孤立节点/断边） |
@@ -258,7 +258,7 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 | `/skills` | 列出已安装 Skill + 未加载原因（详见 5.14） |
 | `/skill <sub>` | Skill 管理：new / show / remove / **reload 热重扫**（详见 5.14） |
 | `/agents <sub>` | **项目规则管理**（ziv.md 单一源）：状态 / init（整合 AGENTS.md、CLAUDE.md 生成）/ sync（刷新外来内容区，专属节不动）/ reload（重读注入）——详见下文「项目规则」节 |
-| `/mcp <sub>` | MCP 服务器管理：install / add / connect / disconnect / list / remove（详见 5.13） |
+| `/mcp <sub>` | MCP 服务器管理：install / add / connect / disconnect / list / remove（详见 5.13）。交互终端里 `remove` / `connect` / `disconnect` 不带服务器名时从已配置的服务器里选（标明连接状态，2026-12-10）；不带参数仍是列表 |
 
 输入框中斜杠命令实时着色：已知命令青色、未知暗灰；打错命令给出 Did-you-mean 提示。
 
@@ -698,7 +698,7 @@ comptime 泛型注册，零运行时开销。每个工具支持并发安全检�
 - 目录：`~/.config/ziv/skills/<名>/SKILL.md`（全局）+ `.ziv/skills/<名>/`（项目级，同名覆盖）
 - frontmatter：name / description / when_to_use / **tools**（v0.9.0 起为**强制门**：声明后本回合只许清单内工具；空声明 = 不设限，老 skill 兼容）
 - 调用：`/<技能名> [任务参数]`——触发时先打印预览（步数 + 声明工具），正文注入对话，`$ARGUMENTS` 占位替换；`/skills` 列出
-- **管理命令族**（`/skill`）：
+- **管理命令族**（`/skill`）——不带子命令时出子菜单；`show` / `remove` 不带技能名时从已加载的技能里选（2026-12-10，交互终端；管道里仍打印用法）：
   - `/skill new <名>`——生成模板到项目级 `.ziv/skills/<名>/SKILL.md`（frontmatter 骨架 + 步骤示例）
   - `/skill show <名>`——查看全文
   - `/skill remove <名>`——确认后删除整个技能目录
@@ -745,6 +745,8 @@ local_settings   → <项目根>/.ziv/settings.local.json
 ```
 
 另外两类非文件来源：API Key 与网关地址在三层文件都没给时才回落环境变量（`OPENAI_API_KEY` / `OPENAI_BASE_URL` / `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `BRAVE_API_KEY`；取自环境的字段不会写回文件）；其余字段取内置默认值。
+
+**保存写回哪一层**（2026-12-10）：运行时改设置（`/mode` `/style` `/effort` `/model` `/config`…）照旧写用户层 `settings.json`；如果项目层或本地层文件里**已经写了**这个键，再把它同步写成当前值——否则下一次热重载会被那一层盖回去，菜单却已经说了「已保存」。只动那一层里已有的键（不往可能入库的 `.ziv/settings.json` 里加新键、更不会带进 API Key）；值没变不重写；JSON 坏的文件不碰。规则表（allow / deny / ask）与钩子不走这条——它们是整表覆盖语义，各有既定落点。
 
 （项目级两层的「项目根」= 2.3 节的锚定根——子目录启动共享上级项目的配置。）
 
@@ -866,7 +868,7 @@ const provider = ollama.toProvider();
 | `USAGE.md` | 本文件 |
 | `TODO.md` | 待办事项 |
 | `docs/` | 专题文档（tui-architecture / ziv-project-root / harness-efficiency-plan / config-ux-design / bug-patterns / ziv-roadmap 等） |
-| `scripts/` | 开发脚本：`pty_suite.py`（62 个场景的 pty 端到端测试，TUI 行为改动的验收标准）、`bench/`（真模型效率基准：录制代理 / pty 驱动 / 沙盒 / 分析） |
+| `scripts/` | 开发脚本：`pty_suite.py`（64 个场景的 pty 端到端测试，TUI 行为改动的验收标准）、`bench/`（真模型效率基准：录制代理 / pty 驱动 / 沙盒 / 分析） |
 | `release.sh` / `deps/` | 出包脚本（多目标交叉编译）与 vendored C 依赖（sqlite3 / sqlite-vec / tree-sitter / utf8proc） |
 
 完整目录导览（含 git 跟踪状态、`.ziv/` 内部布局）见 `docs/repo-layout.md`。**注意：仓库没有 CI**——单测与 pty 套件都只在本地手跑。

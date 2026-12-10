@@ -647,6 +647,221 @@ pub fn saveSettings(settings: *const Settings, allocator: std.mem.Allocator, io:
 
     // Write file（F2 原子落盘——见 writeFileAtomic 注释）
     writeFileAtomic(io, path, buf.items, allocator) catch |err| return err;
+    // 用户层写完之后：被项目 / 本地层覆盖的键同步写回那一层（否则下次热重载
+    // 又被盖回去——见 syncOverriddenLayers）。
+    var paths_buf: [2][std.fs.max_path_bytes]u8 = undefined;
+    syncOverriddenLayersAt(settings, allocator, io, zivroot.sub(&paths_buf[0], "settings.json"), zivroot.sub(&paths_buf[1], "settings.local.json"));
+}
+
+// ─── 被高优先级层覆盖的键：写回那一层（2026-12-10，TODO P52 缺陷 3）──────────
+//
+// 三层加载是「后层整字段覆盖前层」：local > project > user。而运行时改设置
+// （/mode、/style、/config、/model…）只写用户层——项目层 `.ziv/settings.json`
+// 里只要写过 permission_mode，`/mode plan` 就在下一次热重载时被盖回去，
+// 菜单却已经说了「已保存」。现在用户层写完后，把项目 / 本地层文件里**已经
+// 存在**的受管键改成当前值：
+//   · 只动那一层文件里已有的键——不往项目文件里加新键（更不会把用户层的
+//     API Key 带进可能入库的 `.ziv/settings.json`）；
+//   · 值没变的键不写（文件不会被无故重排）；JSON 坏 / 不是对象的文件不碰；
+//   · 规则表（allow / deny / ask）与钩子不在此列——它们是整表语义，另有落点
+//     约定（appendUserAllowRule 的注释）。
+// 写回后三层口径一致，热重载得到的仍是刚保存的值。
+
+fn jsonValueText(a: std.mem.Allocator, v: std.json.Value) []const u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    std.json.Stringify.value(v, .{}, &aw.writer) catch return "";
+    return aw.writer.buffered();
+}
+
+fn jsonStringText(a: std.mem.Allocator, s: []const u8) []const u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    const w = &aw.writer;
+    w.writeAll("\"") catch {};
+    writeJsonEscapedTo(w, s) catch {};
+    w.writeAll("\"") catch {};
+    return aw.writer.buffered();
+}
+
+/// `key` 在设置里当前值的 JSON 文本；null = 不受管（原样保留）。`api_keys`
+/// 另走 syncedApiKeysText（只动那一层文件里已有的子键）。
+fn syncedValueText(settings: *const Settings, a: std.mem.Allocator, key: []const u8) ?[]const u8 {
+    const eq = std.mem.eql;
+    if (eq(u8, key, "permission_mode")) return jsonStringText(a, @tagName(settings.permission_mode));
+    if (eq(u8, key, "output_style")) return jsonStringText(a, settings.output_style);
+    if (eq(u8, key, "tool_output_display")) return jsonStringText(a, settings.tool_output_display);
+    if (eq(u8, key, "reasoning_effort")) return jsonStringText(a, settings.reasoning_effort);
+    if (eq(u8, key, "default_model")) return jsonStringText(a, settings.default_model);
+    if (eq(u8, key, "default_backend")) {
+        const b = settings.default_backend orelse return null;
+        return jsonStringText(a, b);
+    }
+    if (eq(u8, key, "system_prompt")) {
+        const sp = settings.system_prompt orelse return null;
+        return jsonStringText(a, sp);
+    }
+    if (eq(u8, key, "max_tokens")) return a.print("{d}", .{settings.max_tokens}) catch null;
+    if (eq(u8, key, "memory_budget_tokens")) return a.print("{d}", .{settings.memory_budget_tokens}) catch null;
+    if (eq(u8, key, "subagent_concurrency")) return a.print("{d}", .{settings.subagent_concurrency}) catch null;
+    if (eq(u8, key, "agent_loop_limit")) return a.print("{d}", .{settings.agent_loop_limit}) catch null;
+    if (eq(u8, key, "context_window")) return a.print("{d}", .{settings.context_window}) catch null;
+    if (eq(u8, key, "max_snapshots")) return a.print("{d}", .{settings.max_snapshots}) catch null;
+    if (eq(u8, key, "auto_fix")) return if (settings.auto_fix) "true" else "false";
+    if (eq(u8, key, "auto_deep_compact")) return if (settings.auto_deep_compact) "true" else "false";
+    if (eq(u8, key, "checkpointing_enabled")) return if (settings.checkpointing_enabled) "true" else "false";
+    if (eq(u8, key, "mcp_autostart")) return if (settings.mcp_autostart) "true" else "false";
+    if (eq(u8, key, "mcp_trust_readonly_hint")) return if (settings.mcp_trust_readonly_hint) "true" else "false";
+    return null;
+}
+
+/// 那一层文件里的 `api_keys` 对象：只把**它已有的**子键换成设置里的当前值
+/// （环境变量来的密钥不落盘——与 saveSettings 同一条纪律），其余子键原样。
+/// 返回 (文本, 是否有变化)；不是对象 → null。
+fn syncedApiKeysText(settings: *const Settings, a: std.mem.Allocator, existing: std.json.Value) ?struct { text: []const u8, changed: bool } {
+    if (existing != .object) return null;
+    const eq = std.mem.eql;
+    var changed = false;
+    var entries: std.ArrayList([]const u8) = .empty;
+    var it = existing.object.iterator();
+    while (it.next()) |e| {
+        const k = e.key_ptr.*;
+        var want: ?[]const u8 = null;
+        if (eq(u8, k, "openai") and !settings.env_sourced.openai) want = settings.api_keys.openai;
+        if (eq(u8, k, "openai_base_url") and !settings.env_sourced.openai_base_url) want = settings.api_keys.openai_base_url;
+        if (eq(u8, k, "anthropic") and !settings.env_sourced.anthropic) want = settings.api_keys.anthropic;
+        if (eq(u8, k, "anthropic_base_url") and !settings.env_sourced.anthropic_base_url) want = settings.api_keys.anthropic_base_url;
+        if (eq(u8, k, "brave") and !settings.env_sourced.brave) want = settings.api_keys.brave_api_key;
+        if (eq(u8, k, "ollama_host")) want = settings.api_keys.ollama_host;
+        const cur = jsonValueText(a, e.value_ptr.*);
+        var value_text = cur;
+        if (want) |wv| {
+            value_text = jsonStringText(a, wv);
+            if (!eq(u8, cur, value_text)) changed = true;
+        }
+        var aw: std.Io.Writer.Allocating = .init(a);
+        aw.writer.writeAll("\"") catch {};
+        writeJsonEscapedTo(&aw.writer, k) catch {};
+        aw.writer.writeAll("\": ") catch {};
+        aw.writer.writeAll(value_text) catch {};
+        entries.append(a, aw.writer.buffered()) catch return null;
+    }
+    var out: std.Io.Writer.Allocating = .init(a);
+    out.writer.writeAll("{") catch return null;
+    for (entries.items, 0..) |en, i| {
+        if (i > 0) out.writer.writeAll(", ") catch return null;
+        out.writer.writeAll(en) catch return null;
+    }
+    out.writer.writeAll("}") catch return null;
+    return .{ .text = out.writer.buffered(), .changed = changed };
+}
+
+/// 把一份层文件里受管的键改成设置里的当前值。返回是否写了文件。
+fn syncLayerFile(settings: *const Settings, allocator: std.mem.Allocator, io: std.Io, path: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, a, .limited(256 * 1024)) catch return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch return false; // 坏文件不碰
+    if (parsed.value != .object) return false;
+    const obj = parsed.value.object;
+
+    var entries: std.ArrayList([]const u8) = .empty;
+    var changed = false;
+    var it = obj.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        var value_text = jsonValueText(a, e.value_ptr.*);
+        if (syncedValueText(settings, a, key)) |want| {
+            if (!std.mem.eql(u8, value_text, want)) changed = true;
+            value_text = want;
+        } else if (std.mem.eql(u8, key, "api_keys")) {
+            if (syncedApiKeysText(settings, a, e.value_ptr.*)) |r| {
+                if (r.changed) changed = true;
+                value_text = r.text;
+            }
+        }
+        var aw: std.Io.Writer.Allocating = .init(a);
+        aw.writer.writeAll("\"") catch return false;
+        writeJsonEscapedTo(&aw.writer, key) catch return false;
+        aw.writer.writeAll("\": ") catch return false;
+        aw.writer.writeAll(value_text) catch return false;
+        entries.append(a, aw.writer.buffered()) catch return false;
+    }
+    if (!changed) return false;
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    w.writeAll("{\n") catch return false;
+    for (entries.items, 0..) |en, i| {
+        if (i > 0) w.writeAll(",\n") catch return false;
+        w.writeAll("  ") catch return false;
+        w.writeAll(en) catch return false;
+    }
+    w.writeAll("\n}\n") catch return false;
+    writeFileAtomic(io, path, w.buffered(), allocator) catch return false;
+    return true;
+}
+
+/// saveSettings 的收尾（带显式路径的版本供单测用临时文件）：先项目层、后
+/// 本地层——两层都定义了同一个键时本地层优先，最终以它为准。
+pub fn syncOverriddenLayersAt(settings: *const Settings, allocator: std.mem.Allocator, io: std.Io, project_path: []const u8, local_path: []const u8) void {
+    _ = syncLayerFile(settings, allocator, io, project_path);
+    _ = syncLayerFile(settings, allocator, io, local_path);
+}
+
+test "overridden keys are written back to the layer that defines them" {
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const dir = ".zig-cache/t-p52-layers";
+    std.Io.Dir.cwd().createDirPath(io, dir) catch return error.TestSetup;
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const project = dir ++ "/settings.json";
+    const local = dir ++ "/settings.local.json";
+    const bad = dir ++ "/broken.json";
+
+    const project_src = "{\n  \"permission_mode\": \"bypass\",\n  \"max_tokens\": 4096,\n  \"api_keys\": {\n    \"openai\": \"old-key\",\n    \"note\": \"keep\"\n  },\n  \"custom_thing\": [1, 2],\n  \"mystery\": {\"a\": true}\n}\n";
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = project, .data = project_src });
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = local, .data = "{\"output_style\": \"default\", \"permission_mode\": \"bypass\"}\n" });
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = bad, .data = "{not json" });
+
+    // 全是字面量：Settings{} 的默认值与这里赋的值都不归测试释放（释放只读
+    // 段里的字面量 = P47 那类崩溃）。
+    var settings = Settings{};
+    settings.permission_mode = .plan;
+    settings.max_tokens = 8192;
+    settings.output_style = "concise";
+    settings.api_keys.openai = "new-key";
+    syncOverriddenLayersAt(&settings, alloc, io, project, local);
+    _ = syncLayerFile(&settings, alloc, io, bad);
+
+    const pt = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, project, alloc, .limited(64 * 1024));
+    defer alloc.free(pt);
+    // 受管的键改了；外来键、外来子键原样；没有新增任何键。
+    try std.testing.expect(std.mem.indexOf(u8, pt, "\"permission_mode\": \"plan\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pt, "\"max_tokens\": 8192") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pt, "\"openai\": \"new-key\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pt, "\"note\": \"keep\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pt, "\"custom_thing\": [1,2]") != null); // 值被原样回写（Stringify 的紧凑写法）
+    try std.testing.expect(std.mem.indexOf(u8, pt, "\"mystery\": {\"a\":true}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pt, "auto_fix") == null);
+    try std.testing.expect(std.mem.indexOf(u8, pt, "\"anthropic\"") == null);
+    // 该层没写的键不动：项目层没有 output_style → 不补。
+    try std.testing.expect(std.mem.indexOf(u8, pt, "output_style") == null);
+    const lt = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, local, alloc, .limited(64 * 1024));
+    defer alloc.free(lt);
+    try std.testing.expect(std.mem.indexOf(u8, lt, "\"output_style\": \"concise\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lt, "\"permission_mode\": \"plan\"") != null);
+    const bt = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, bad, alloc, .limited(64 * 1024));
+    defer alloc.free(bt);
+    try std.testing.expectEqualStrings("{not json", bt); // 坏文件不碰
+
+    // 幂等：值都一致了再同步一次，文件逐字节不变（不无故重排）。
+    syncOverriddenLayersAt(&settings, alloc, io, project, local);
+    const pt2 = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, project, alloc, .limited(64 * 1024));
+    defer alloc.free(pt2);
+    try std.testing.expectEqualStrings(pt, pt2);
 }
 
 /// settings.json 原子落盘(F2,2026-11-20)。实现 2026-11-22 提公用到

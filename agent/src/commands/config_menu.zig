@@ -105,51 +105,55 @@ pub fn runConfigMenu(
             0 => try runApiKeysMenu(w, r, file_writer, switcher, alloc, io),
             1 => try configPickModel(w, r, file_writer, switcher, alloc, io),
             2 => {
-                var vbuf: [32]u8 = undefined;
-                const val = (menu.readLine(r, w, file_writer, "  最大 tokens (1-128000): ", &vbuf) catch continue) orelse continue;
-                if (val.len == 0) continue;
-                const mt = std.fmt.parseInt(u32, val, 10) catch {
-                    try std.Io.Writer.writeAll(w, "  无效数字\n");
-                    continue;
+                const presets = [_]NumPreset{
+                    .{ .value = 4096, .label = "4096 — 普通问答" },
+                    .{ .value = 8192, .label = "8192" },
+                    .{ .value = 16384, .label = "16384 — 思考型模型" },
+                    .{ .value = 32768, .label = "32768" },
+                    .{ .value = 65536, .label = "65536" },
+                    .{ .value = 128000, .label = "128000（上限）" },
                 };
+                const mt = (try pickNumber(w, r, file_writer, "最大 tokens（单次回复的输出上限，思考也算 token）:", switcher.settings.max_tokens, &presets, "  最大 tokens (1-128000): ")) orelse continue;
                 if (mt > 0 and mt <= 128000) {
                     switcher.settings.max_tokens = mt;
                     autoSaveSettings(w, file_writer, switcher, alloc, io);
                 } else try std.Io.Writer.writeAll(w, "  超出范围\n");
             },
             3 => {
-                var mbbuf: [32]u8 = undefined;
-                const mval = (menu.readLine(r, w, file_writer, "  记忆注入预算 tokens (200-8000): ", &mbbuf) catch continue) orelse continue;
-                if (mval.len == 0) continue;
-                const mbt = std.fmt.parseInt(u32, mval, 10) catch {
-                    try std.Io.Writer.writeAll(w, "  无效数字\n");
-                    continue;
+                const presets = [_]NumPreset{
+                    .{ .value = 500, .label = "500 — 精简" },
+                    .{ .value = 1000, .label = "1000" },
+                    .{ .value = 2000, .label = "2000" },
+                    .{ .value = 4000, .label = "4000" },
+                    .{ .value = 8000, .label = "8000（上限）" },
                 };
+                const mbt = (try pickNumber(w, r, file_writer, "记忆注入预算（每次会话注入多少历史记忆）:", switcher.settings.memory_budget_tokens, &presets, "  记忆注入预算 tokens (200-8000): ")) orelse continue;
                 if (mbt >= 200 and mbt <= 8000) {
                     switcher.settings.memory_budget_tokens = mbt;
                     autoSaveSettings(w, file_writer, switcher, alloc, io);
                 } else try std.Io.Writer.writeAll(w, "  超出范围\n");
             },
             4 => {
-                var scbuf: [32]u8 = undefined;
-                const sval = (menu.readLine(r, w, file_writer, "  子代理并发数 (1-10，1=串行): ", &scbuf) catch continue) orelse continue;
-                if (sval.len == 0) continue;
-                const sc = std.fmt.parseInt(u32, sval, 10) catch {
-                    try std.Io.Writer.writeAll(w, "  无效数字\n");
-                    continue;
+                // 1–10 就十个值，全部列出来——不需要自定义输入。
+                const presets = [_]NumPreset{
+                    .{ .value = 1, .label = "1 — 串行" },
+                    .{ .value = 2, .label = "2" },
+                    .{ .value = 3, .label = "3" },
+                    .{ .value = 4, .label = "4" },
+                    .{ .value = 5, .label = "5（默认）" },
+                    .{ .value = 6, .label = "6" },
+                    .{ .value = 7, .label = "7" },
+                    .{ .value = 8, .label = "8" },
+                    .{ .value = 9, .label = "9" },
+                    .{ .value = 10, .label = "10（上限）" },
                 };
+                const sc = (try pickNumber(w, r, file_writer, "子代理并发数（agent 工具一次并行派发几个）:", switcher.settings.subagent_concurrency, &presets, null)) orelse continue;
                 if (sc >= 1 and sc <= 10) {
                     switcher.settings.subagent_concurrency = sc;
                     autoSaveSettings(w, file_writer, switcher, alloc, io);
                 } else try std.Io.Writer.writeAll(w, "  超出范围\n");
             },
-            5 => {
-                const mode_items = [_][]const u8{ "Default — 危险操作询问", "Accept Edits — 自动接受编辑", "Plan — 只读", "Bypass — 跳过检查", "Don't Ask — 自动拒绝", "Auto — LLM 分类" };
-                const mode_map = [_]auth.PermissionMode{ .default, .accept_edits, .plan, .bypass, .dont_ask, .auto };
-                const mp = (menu.select(w, r, file_writer, "选择权限模式:", &mode_items, 0) catch continue) orelse continue;
-                switcher.settings.permission_mode = mode_map[mp];
-                autoSaveSettings(w, file_writer, switcher, alloc, io);
-            },
+            5 => try runModePicker(w, r, file_writer, switcher, alloc, io),
             6 => {
                 switcher.settings.checkpointing_enabled = !switcher.settings.checkpointing_enabled;
                 autoSaveSettings(w, file_writer, switcher, alloc, io);
@@ -186,26 +190,27 @@ pub fn runConfigMenu(
                 try std.Io.Writer.print(w, "  自动错误修复: {s}\n", .{if (switcher.settings.auto_fix) "开" else "关"});
             },
             10 => {
-                var lbuf: [32]u8 = undefined;
-                const lval = (menu.readLine(r, w, file_writer, "  回合工具轮上限 (1-200，50=默认，200=最宽): ", &lbuf) catch continue) orelse continue;
-                if (lval.len == 0) continue;
-                const lv = std.fmt.parseInt(u32, lval, 10) catch {
-                    try std.Io.Writer.writeAll(w, "  无效数字\n");
-                    continue;
+                const presets = [_]NumPreset{
+                    .{ .value = 20, .label = "20 — 短任务" },
+                    .{ .value = 50, .label = "50" },
+                    .{ .value = 100, .label = "100" },
+                    .{ .value = 200, .label = "200（上限）" },
                 };
+                const lv = (try pickNumber(w, r, file_writer, "回合工具轮上限（单回合 LLM 迭代上限，到限预填「继续」）:", switcher.settings.agent_loop_limit, &presets, "  回合工具轮上限 (1-200): ")) orelse continue;
                 if (lv >= 1 and lv <= 200) {
                     switcher.settings.agent_loop_limit = lv;
                     autoSaveSettings(w, file_writer, switcher, alloc, io);
                 } else try std.Io.Writer.writeAll(w, "  超出范围（1-200）\n");
             },
             11 => {
-                var cwbuf2: [32]u8 = undefined;
-                const cwal = (menu.readLine(r, w, file_writer, "  上下文窗口 tokens（0=自动按模型估，如 131072，上限一千万）: ", &cwbuf2) catch continue) orelse continue;
-                if (cwal.len == 0) continue;
-                const cw = std.fmt.parseInt(u32, cwal, 10) catch {
-                    try std.Io.Writer.writeAll(w, "  无效数字\n");
-                    continue;
+                const presets = [_]NumPreset{
+                    .{ .value = 0, .label = "自动 — 按模型名估（默认）" },
+                    .{ .value = 32768, .label = "32768 — 32K" },
+                    .{ .value = 131072, .label = "131072 — 128K" },
+                    .{ .value = 200000, .label = "200000 — 200K" },
+                    .{ .value = 1000000, .label = "1000000 — 1M" },
                 };
+                const cw = (try pickNumber(w, r, file_writer, "上下文窗口（表外模型被误算成 32K 时在此显式指定）:", switcher.settings.context_window, &presets, "  上下文窗口 tokens（0=自动，上限一千万）: ")) orelse continue;
                 if (cw <= 10_000_000) {
                     switcher.settings.context_window = cw;
                     autoSaveSettings(w, file_writer, switcher, alloc, io);
@@ -230,6 +235,105 @@ pub fn runConfigMenu(
 fn effortLabel(switcher: *ModelSwitcher) []const u8 {
     const current = effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max;
     return current.name();
+}
+
+/// 六种权限模式，顺序 = 轮换顺序（auth.nextMode）= /config 旧菜单的顺序。
+pub const mode_items = [_][]const u8{
+    "Default — 危险操作询问",
+    "Accept Edits — 自动接受编辑",
+    "Plan — 只读",
+    "Bypass — 跳过检查",
+    "Don't Ask — 自动拒绝",
+    "Auto — LLM 分类",
+};
+pub const mode_hints = [_][]const u8{
+    "危险操作先问，其余直接执行（默认）",
+    "文件编辑自动放行，其它危险操作照问",
+    "只读：不能改文件、不能跑有改动的命令，先出计划",
+    "全部放行、不问——只在隔离环境用",
+    "不问：需要审批的操作直接拒绝",
+    "由模型逐次判定：安全的放行、危险的拦下",
+};
+pub const mode_map = [_]auth.PermissionMode{ .default, .accept_edits, .plan, .bypass, .dont_ask, .auto };
+
+pub fn modeIndexOf(m: auth.PermissionMode) usize {
+    for (mode_map, 0..) |x, i| if (x == m) return i;
+    return 0;
+}
+
+/// 权限模式选择器（2026-12-10）——`/mode`（不带参数）与 `/config` 同一入口：
+/// 光标落在当前档、每档一行说明。选中即落盘。调用方记得把活权限门用的
+/// `current_mode` 同步成 `switcher.settings.permission_mode`（/config 分支与
+/// /mode 分支都这么做——菜单只改 settings，不碰 ctx）。
+pub fn runModePicker(
+    w: *std.Io.Writer,
+    r: *std.Io.Reader,
+    file_writer: *std.Io.File.Writer,
+    switcher: *ModelSwitcher,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+) !void {
+    const cur = switcher.settings.permission_mode;
+    var tb: [96]u8 = undefined;
+    const title = try_std_fmt(&tb, "=== 权限模式（当前: {s}） ===", .{auth.modeLabel(cur)});
+    var lb: [mode_items.len][80]u8 = undefined;
+    var items: [mode_items.len][]const u8 = undefined;
+    for (mode_items, 0..) |label, i| {
+        items[i] = if (mode_map[i] == cur) try_std_fmt(&lb[i], "{s}  ●", .{label}) else label;
+    }
+    const picked = (menu.selectWithHints(w, r, file_writer, title, &items, &mode_hints, modeIndexOf(cur)) catch null) orelse return;
+    switcher.settings.permission_mode = mode_map[picked];
+    autoSaveSettings(w, file_writer, switcher, alloc, io);
+    try w.print("  Permission mode: {s}（已保存）\n", .{auth.modeLabel(mode_map[picked])});
+}
+
+const NumPreset = struct { value: u32, label: []const u8 };
+
+/// 数值配置项的选择器（2026-12-10）：预设值 + 「自定义…」+「返回」——常用值
+/// 不必手输，表外值走自定义输入。当前值命中的预设标 ●、光标落上去。返回选中
+/// 的数值（范围校验仍由调用方做）；取消 / 选「返回」/ 自定义输入为空或不是
+/// 数字 → null，调用方按「未更改」处理（INV2：Esc 绝不写入）。
+fn pickNumber(
+    w: *std.Io.Writer,
+    r: *std.Io.Reader,
+    file_writer: *std.Io.File.Writer,
+    title: []const u8,
+    current: u32,
+    presets: []const NumPreset,
+    /// 自定义值的输入提示；null = 取值就是这几个预设，不给自定义入口。
+    custom_prompt: ?[]const u8,
+) !?u32 {
+    var lb: [16][96]u8 = undefined;
+    var items: [18][]const u8 = undefined;
+    var start: usize = 0;
+    var n: usize = 0;
+    for (presets) |p| {
+        if (p.value == current) {
+            items[n] = try_std_fmt(&lb[n], "{s}  ●", .{p.label});
+            start = n;
+        } else items[n] = p.label;
+        n += 1;
+    }
+    if (custom_prompt != null) {
+        items[n] = "自定义…（输入数值）";
+        n += 1;
+    }
+    items[n] = "返回";
+    n += 1;
+    const picked = (menu.select(w, r, file_writer, title, items[0..n], start) catch null) orelse return null;
+    const custom_idx: ?usize = if (custom_prompt != null) presets.len else null;
+    if (picked >= presets.len) {
+        const ci = custom_idx orelse return null;
+        if (picked != ci) return null; // 「返回」
+        var vbuf: [32]u8 = undefined;
+        const val = (menu.readLine(r, w, file_writer, custom_prompt.?, &vbuf) catch return null) orelse return null;
+        if (val.len == 0) return null;
+        return std.fmt.parseInt(u32, val, 10) catch {
+            try std.Io.Writer.writeAll(w, "  无效数字\n");
+            return null;
+        };
+    }
+    return presets[picked].value;
 }
 
 /// 工具输出显示档选择器（2026-12-09）——/config 与 Ctrl+O 同一份设置。
@@ -258,9 +362,9 @@ pub fn runToolDisplayPicker(
     const order = [_]turn_tools.DisplayLevel{ .full, .brief, .key };
     var tb: [96]u8 = undefined;
     const title = try_std_fmt(&tb, "=== 工具输出显示（当前: {s}，会话中 Ctrl+O 可随时切） ===", .{turn_tools.displayLevelName(current)});
-    const picked = (menu.selectWithHints(w, r, file_writer, title, &items, &hints, @intFromEnum(current)) catch null) orelse return;
+    const picked = (menu.selectWithHints(w, r, file_writer, title, &items, &hints, @backingInt(current)) catch null) orelse return;
     switcher.settings.tool_output_display = turn_tools.displayLevelName(order[picked]);
-    turn_tools.tool_display.store(@intFromEnum(order[picked]), .monotonic);
+    turn_tools.tool_display.store(@backingInt(order[picked]), .monotonic);
     autoSaveSettings(w, file_writer, switcher, alloc, io);
     try w.print("  工具输出显示: {s}（即时生效）\n", .{switcher.settings.tool_output_display});
 }
@@ -312,7 +416,7 @@ pub fn applyEffortSetting(
     try w.print("  推理强度: {s}（下一回合生效；仅对支持 reasoning_effort 的模型起作用）\n", .{setting.name()});
 }
 
-fn try_std_fmt(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+pub fn try_std_fmt(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
     return std.mem.print(buf, fmt, args) catch fmt;
 }
 

@@ -259,30 +259,28 @@ pub fn noteUnparseableBody(tag: []const u8, body: []const u8) void {
 /// status + body excerpt). The error union carries only a TAG; this
 /// side-channel carries the WHY so the TUI can show the gateway's own
 /// message instead of leaning on a raw stderr log line.
-var detail_buf: [512]u8 = undefined;
-var detail_len: usize = 0;
-/// Tiny spin lock (std.Thread.Mutex is gone in 0.17): critical sections
-/// are a bufPrint and a slice copy — nanoseconds under lock.
-var detail_lock: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
-
-fn detailLock() void {
-    while (detail_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {}
-}
-
-fn detailUnlock() void {
-    detail_lock.store(false, .release);
-}
+///
+/// **线程局部**（2026-12-10，TODO P52）：一块缓冲只属于「发出那次请求的
+/// 线程」。规则与依据：
+///   · 同一线程上的请求是串行的——入口 `clearErrorDetail`，失败时写，
+///     调用方紧跟着读。全部读点（repl 的错误行、`effortRejection`、各后端
+///     的 `[ERR]` 行、`pendingWorker` 的退避日志）都是「读本线程刚失败的
+///     那次请求的原因」。
+///   · 线程之间**不共享**：主线程的流式请求与后台线程的提取 / 子代理可以
+///     同时在飞。此前这里是进程级全局 + 自旋锁——锁只保证不读到半截，
+///     挡不住串台：后台线程的「HTTP 200 但正文不是补全」会顶掉主线程
+///     这次请求的原因（或反过来被主线程入口的 clear 抹掉）。
+///   · 需要跨线程传原因时，把它**写进数据**随结果走（反思结果经收件箱、
+///     提取失败写进 .retry 并由 worker 自己记日志），不走这里。
+threadlocal var detail_buf: [512]u8 = undefined;
+threadlocal var detail_len: usize = 0;
 
 pub fn setErrorDetail(comptime fmt: []const u8, args: anytype) void {
-    detailLock();
-    defer detailUnlock();
     const s = std.mem.print(&detail_buf, fmt, args) catch detail_buf[0..0];
     detail_len = s.len;
 }
 
 pub fn lastErrorDetail() []const u8 {
-    detailLock();
-    defer detailUnlock();
     return detail_buf[0..detail_len];
 }
 
@@ -293,8 +291,6 @@ pub fn lastErrorDetail() []const u8 {
 /// reason on this request's failure. Both Provider entry points call it,
 /// so every backend and every caller is covered.
 pub fn clearErrorDetail() void {
-    detailLock();
-    defer detailUnlock();
     detail_len = 0;
 }
 
@@ -303,10 +299,7 @@ pub fn clearErrorDetail() void {
 /// recorded the gateway's own message, that reason wins over a generic
 /// "transport error: X".
 pub fn setErrorDetailIfEmpty(comptime fmt: []const u8, args: anytype) void {
-    detailLock();
-    const empty = detail_len == 0;
-    detailUnlock();
-    if (empty) setErrorDetail(fmt, args);
+    if (detail_len == 0) setErrorDetail(fmt, args);
 }
 
 /// Record the reason carried by an in-band error payload — HTTP 200, then
@@ -378,6 +371,25 @@ test "noteInBandError extracts the gateway's message" {
     , .{});
     noteInBandError("openai", parsed_ml);
     try std.testing.expectEqualStrings("openai: in-band error: line1 line2", lastErrorDetail());
+    clearErrorDetail();
+}
+
+test "error detail is thread-local: another thread's failure never shows up here" {
+    // 2026-12-10：此前是进程级全局——后台线程（提取 / 子代理）的失败原因会
+    // 顶掉主线程这次请求的原因，或被主线程入口的 clear 抹掉。
+    clearErrorDetail();
+    setErrorDetail("main thread: status=429 rate limited", .{});
+    const Worker = struct {
+        fn run() void {
+            if (!std.mem.eql(u8, lastErrorDetail(), "")) @panic("worker saw the main thread's detail");
+            setErrorDetail("worker: HTTP 200 but the body is not a completion", .{});
+            clearErrorDetail(); // 另一个线程的入口 clear 不该影响主线程
+            setErrorDetail("worker: second failure", .{});
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Worker.run, .{});
+    th.join();
+    try std.testing.expectEqualStrings("main thread: status=429 rate limited", lastErrorDetail());
     clearErrorDetail();
 }
 

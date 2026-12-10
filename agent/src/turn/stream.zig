@@ -408,6 +408,13 @@ const StreamJob = struct {
     /// written BEFORE it, so an acquire read of done makes err visible.
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     err: ?anyerror = null,
+    /// 泵线程那次请求的失败原因（2026-12-10）。错误详情是**线程局部**的
+    /// （llm/provider.zig），而请求在泵线程上发出、错误在调用 pumpOnce 的
+    /// 线程上处理——原因得随结果带过线程边界：泵线程在 done 之前拷进来，
+    /// 调用线程等泵落地后认领进自己的详情槽（adoptErrDetail）。没有这一步，
+    /// 主线程读到的是空串：账户并发判定、「[网关返回: …]」行全部失效。
+    err_detail: [512]u8 = undefined,
+    err_detail_len: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// 这次取消是思考护栏的截断（UI 循环先置它、再 requestCancel）——不是
     /// 用户按的 Esc。streamComplete 据此把 provider 报出的 EscCancelled 改走
@@ -430,6 +437,14 @@ const StreamJob = struct {
 
     fn isDone(self: *StreamJob) bool {
         return self.done.load(.acquire) and self.queue.isEmpty();
+    }
+
+    /// 调用线程侧：把泵线程带来的失败原因认领进本线程的详情槽（仅当泵线程
+    /// 记了一份）。同步降级（没有线程可用）时请求本就在本线程，槽里已经有。
+    fn adoptErrDetail(self: *StreamJob) void {
+        const n = self.err_detail_len.load(.acquire);
+        if (n == 0) return;
+        llm.provider.setErrorDetail("{s}", .{self.err_detail[0..n]});
     }
 
     /// Deep-copy an event's payloads into job-owned storage (provider
@@ -479,6 +494,11 @@ const StreamJob = struct {
     fn pump(self: *StreamJob, prov: llm.provider.Provider, history: []const llm.Message, opts: llm.provider.CompleteOptions) void {
         prov.stream(history, opts, @ptrCast(self), callback) catch |e| {
             self.err = e;
+            // 本线程的详情槽里是这次请求的原因——拷进 job 带回调用线程。
+            const detail = llm.provider.lastErrorDetail();
+            const n = @min(detail.len, self.err_detail.len);
+            @memcpy(self.err_detail[0..n], detail[0..n]);
+            self.err_detail_len.store(@intCast(n), .release);
         };
         self.done.store(true, .release);
     }
@@ -763,6 +783,7 @@ fn pumpOnce(
             }
             util_time.sleepMs(10);
         }
+        job.adoptErrDetail();
     } else {
         // No thread available: degrade to the synchronous pump (no
         // live editing, no cut — same shape as before P2).

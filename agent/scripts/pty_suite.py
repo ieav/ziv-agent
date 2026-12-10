@@ -352,7 +352,9 @@ def s6_command_smoke():
         # and would match instantly BEFORE the cancel line lands (the
         # lone-Esc litmus polls 25ms first; latent race exposed 2026-11-13
         # when modalExit stopped re-arming and output volume shrank).
-        z.send("3\r")  # digit moves, Enter selects → 最大 tokens prompt
+        z.send("3\r")  # digit moves, Enter selects → 最大 tokens 的预设值菜单（2026-12-10）
+        z.read_until("最大 tokens（", 10)
+        z.send("7\r")  # 第 7 项 = 自定义… → 数值输入提示
         z.read_until("1-128000", 10)  # unique to the VALUE prompt
         z.clear_buf()
         z.send("\x1b")
@@ -1357,11 +1359,16 @@ def s23_output_style():
                                                           "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{port}/v1"}}))
         try:
             z.wait_prompt()
-            # 非法值拒绝 + 无参显示当前。
+            # 非法值拒绝；无参 = 选择器（2026-12-10 取代「显示当前」）：当前档
+            # 标 ●，Esc 零写入。
             z.send("/style loud\r")
             z.read_until("未知风格", 10)
             z.send("/style\r")
-            out = z.read_until("当前输出风格: default", 10)
+            out = z.read_until("输出风格（", 10)
+            if "default — 完整叙述  ●" not in re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", out):
+                raise Fail("bare /style must open the picker on the current style: " + out[-300:])
+            z.send("\x1b")
+            z.read_until("[取消]", 10)
             # 切 concise → 首个请求的 system 必须含风格特征串。
             z.clear_buf()
             z.send("/style concise\r")
@@ -2092,8 +2099,20 @@ def s31_skill_frames():
         z.clear_buf()
         z.send("/demo-review 检查登录接口报 500 的问题，复现步骤是先登录再查询订单详情，"
                  "线上环境不要重启 pod 也不要清缓存，先看日志里的错误堆栈再决定方案\n")
-        z.read_until("完成", 60)
-        last = reqs[-1]
+        # 不等屏幕上的「完成」：敲 "/" 打开补全面板时，上一回合的冻结行会重画一
+        # 次，read_until 立刻命中那一行旧的。等的是「带这条用户任务的请求到达
+        # mock」。回合结束后后台反思还会朝同一个 mock 再发请求——所以要找的是
+        # 这一次请求，不是字面上的最后一个。
+        deadline = time.time() + 60
+        last = None
+        while time.time() < deadline:
+            last = next((r for r in reversed(reqs) if any("Task: 检查登录接口报 500" in c for c in r)), None)
+            if last is not None:
+                break
+            z.drain(0.2)
+        if last is None:
+            raise Fail(f"the skill-frame request never reached the gateway (requests={len(reqs)})")
+        z.drain(1.5)  # 让回合收尾（收尾行可能已经打过了，不能再等屏幕标记）
         if not any("SKILL-BODY-MARKER" in c for c in last):
             raise Fail("skill body did not reach the request")
         if not any("Task: 检查登录接口报 500" in c for c in last):
@@ -2765,6 +2784,33 @@ def s35_midturn_slash_cmd():
         srv.shutdown()
 
 
+class _GzipWriter:
+    """把响应正文压成 gzip 再写下去（_ScriptedGateway.gzip_all 用）。标准库的
+    处理器收尾时依次 flush / close 本对象：flush 只同步刷（流式分块到客
+    户端），close 才落 gzip 尾。"""
+
+    def __init__(self, base):
+        import gzip as _gz
+        self.base = base
+        self.zw = _gz.GzipFile(fileobj=base, mode="wb", mtime=0)
+
+    def write(self, b):
+        return self.zw.write(b)
+
+    def flush(self):
+        self.zw.flush()
+        self.base.flush()
+
+    @property
+    def closed(self):
+        return self.base.closed
+
+    def close(self):
+        if not self.zw.closed:
+            self.zw.close()
+        self.base.close()
+
+
 class _ScriptedGateway:
     """Mock gateway for S36–S48 (2026-12-06 效率批 + 闭环复查): records every
     request body; behaviour comes from `mode`:
@@ -2821,6 +2867,8 @@ class _ScriptedGateway:
         self.failed_once = False
         self.final_usage = None  # usage object for final answers (None → 7 reasoning tokens)
         self.request_times = []  # time.time() of every request (Esc-window timing)
+        self.gzip_all = False  # S63: gzip every response when the client offers gzip
+        self.gzip_calls = 0  # responses that were actually gzipped
         self.script = []  # mode "script": [(tool name, arguments)] per streaming round, then final
         mock = self
         probe = ("Bash", {"command": "echo effort-probe"})
@@ -2832,6 +2880,20 @@ class _ScriptedGateway:
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
+
+            def end_headers(self):
+                # gzip_all（S63）：与真实网关同一口径——客户端声明了 gzip 才
+                # 压缩，流式（SSE）与非流式响应都压。Content-Length 去掉（长度
+                # 变了），正文经 _GzipWriter 压缩后写出，连接关闭时落 gzip 尾。
+                gz = getattr(mock, "gzip_all", False) and "gzip" in (self.headers.get("Accept-Encoding") or "")
+                if gz:
+                    mock.gzip_calls += 1
+                    self._headers_buffer = [l for l in (getattr(self, "_headers_buffer", None) or [])
+                                            if not l.lower().startswith(b"content-length")]
+                    self.send_header("Content-Encoding", "gzip")
+                super().end_headers()
+                if gz:
+                    self.wfile = _GzipWriter(self.wfile)
 
             def _error(self, status, obj):
                 payload = _json.dumps(obj).encode()
@@ -4672,6 +4734,227 @@ def s62_gzip_gateway():
         srv.shutdown()
 
 
+def s63_gzip_stream():
+    """流式路径的 gzip（2026-12-10，TODO P51 续）：Zig 的 HTTP 客户端默认声明
+    接受 gzip，给流式（SSE）响应也加压缩的网关此前直接读出乱码——一条 SSE
+    事件都解析不出来，整个回合失败。网关按 Accept-Encoding 压缩（与真实
+    网关同一口径）：主循环的工具轮 + 最终回复（流式）和子代理请求（非流式）
+    全部走压缩体，回合照常完成。"""
+    mock = _ScriptedGateway("agent_once")
+    mock.gzip_all = True
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            z.send("dispatch one probe\r")
+            z.read_until("完成", 60)
+            z.drain(1.0)
+            subs = _subagent_bodies(mock.bodies)
+            if len(mock.bodies) < 3 or not subs:
+                raise Fail(f"expected a tool round, a non-stream subagent request and a final round: bodies={len(mock.bodies)} subs={len(subs)}")
+            if mock.gzip_calls < 3:
+                raise Fail(f"the gateway did not gzip the responses: {mock.gzip_calls}")
+            out = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", z.buf.decode("utf-8", "replace"))
+            if "done" not in out:
+                raise Fail("the final answer never reached the screen through the gzip stream: " + out[-300:])
+            quit_and_wait(z)
+            return f"{mock.gzip_calls} gzipped responses (stream + non-stream), turn completed"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s64_config_pickers():
+    """带参数的配置命令改成选择器（2026-12-10）：不带参数敲进去出方向键菜单、
+    回车确认；带参数照旧直切；管道里没有方向键，保持原来的行为。
+    ① /mode：六档菜单（光标在当前档）取代轮换——选中即生效（提示符标签）并
+       落盘；Esc 零写入；/mode <名> 不变。
+    ② /style：两档菜单；Esc 零写入。
+    ③ /config 的数值项：预设值菜单（当前值标 ●）+ 自定义输入 + 返回。
+    ④ /skill：不带子命令出子菜单；show / remove 不带名从已加载技能里选，
+       删除仍要过确认、Esc 取消后目录还在。
+    ⑤ /mcp remove 不带名从已配置的服务器里选。
+    ⑥ /memory pin / forget 不带 id 从记忆列表里选。
+    ⑦ 项目层写了 permission_mode 时，/mode 的改动写回项目层，不被热重载盖回去。"""
+    import sqlite3, json as _json, re as _re
+    d = tempfile.mkdtemp(prefix="ziv-s64-")
+    # 一个技能、一条记忆——给 ④⑥ 的列表提供可选项。
+    sk = os.path.join(d, ".ziv", "skills", "demo")
+    os.makedirs(sk)
+    with open(os.path.join(sk, "SKILL.md"), "w", encoding="utf-8") as f:
+        f.write("---\nname: demo\ndescription: S64 demo skill\n---\nS64-SKILL-BODY\n")
+    db = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"))
+    db.execute("""CREATE TABLE IF NOT EXISTS memories (id BLOB PRIMARY KEY, type TEXT, scope TEXT DEFAULT 'private',
+        name TEXT, description TEXT DEFAULT '', content TEXT, access_count INTEGER DEFAULT 0,
+        embedding_id INTEGER, model TEXT DEFAULT '', dimensions INTEGER DEFAULT 0,
+        created_at INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0)""")
+    now = int(time.time() * 1000)
+    db.execute("INSERT INTO memories (id, type, name, content, created_at, updated_at) VALUES (?, 'project', ?, ?, ?, ?)",
+               (bytes(15) + bytes([7]), "S64 memory fact", "S64-MEMORY-FACT we decided to use sqlite WAL mode", now, now))
+    db.commit(); db.close()
+    user_settings = os.path.join(d, ".config", "ziv", "settings.json")
+
+    def settings_json():
+        with open(user_settings, encoding="utf-8") as f:
+            return _json.load(f)
+
+    def hit(pattern, timeout=10.0, seen=False):
+        """等到标记后清空缓冲：同一个标记会再次出现（✓ 已自动保存、[取消]…），
+        留在缓冲里的上一次出现会让下一次 read_until 在新字节到达时立刻命中
+        旧的那一份（S64 开发中实证——自定义值「没存上」其实是等早了）。"""
+        out = z.read_until_seen(pattern, timeout) if seen else z.read_until(pattern, timeout)
+        z.clear_buf()
+        return out
+
+    def plain(text):
+        return _re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", text)
+
+    z = ZivSession(reuse_dir=d)
+    try:
+        z.wait_prompt()
+        # ① /mode 选择器
+        z.clear_buf()
+        z.send("/mode\r")
+        hit("权限模式（当前: Bypass All）")
+        z.send("\x1b[B\r")
+        out = hit("Permission mode: Don't Ask")
+        if "✓ 已自动保存" not in out:
+            raise Fail("① picking a mode must save: " + out[-300:])
+        hit("ziv[dontask]")  # 活权限门跟着走（提示符标签读 current_mode）
+        if settings_json().get("permission_mode") != "dont_ask":
+            raise Fail("① permission_mode not persisted: " + str(settings_json().get("permission_mode")))
+        z.send("/mode\r")
+        out = hit("权限模式（当前: Don't Ask）")
+        if "Don't Ask — 自动拒绝  ●" not in plain(out):
+            raise Fail("① the current mode must be marked and focused: " + out[-300:])
+        z.send("\x1b[B\x1b")
+        hit("[取消]")
+        if settings_json().get("permission_mode") != "dont_ask":
+            raise Fail("① Esc must not write: " + str(settings_json().get("permission_mode")))
+        z.send("/mode plan\r")
+        hit("Permission mode: Plan (read-only)")  # 带参直切不变
+        # ② /style 选择器
+        z.send("/style\r")
+        hit("输出风格（")
+        z.send("\x1b[B\r")
+        hit("输出风格已切换: concise")
+        if settings_json().get("output_style") != "concise":
+            raise Fail("② output_style not persisted: " + str(settings_json().get("output_style")))
+        z.send("/style\r")
+        hit("输出风格（")
+        z.send("\x1b")
+        hit("[取消]")
+        if settings_json().get("output_style") != "concise":
+            raise Fail("② Esc must not write: " + str(settings_json().get("output_style")))
+        # ⑦ 项目层写回（2026-12-10）：项目级 .ziv/settings.json 里写着 bypass，① 末尾
+        #    /mode plan 之后 ② 又改了输出风格（一次保存 + 热重载）——模式不能被
+        #    项目层盖回去。修复前这里会打印 [settings reloaded | mode: Bypass All]
+        #    并退回 bypass。
+        with open(os.path.join(d, ".ziv", "settings.json"), encoding="utf-8") as f:
+            proj = _json.load(f)
+        if proj.get("permission_mode") != "plan":
+            raise Fail("⑦ /mode plan must be written back to the project layer that overrides it: " + str(proj.get("permission_mode")))
+        z.send("/stats\r")
+        hit("ziv[plan]")
+        z.drain(0.5)
+        z.clear_buf()
+        # ③ /config 数值项：预设 → 自定义输入。菜单数字是 1 基：3 = 最大 tokens，5 = 并发。
+        z.send("/config\r")
+        hit("=== Ziv 配置 ===")
+        z.send("3")
+        z.drain(0.4)
+        z.clear_buf()
+        z.send("\r")
+        out = hit("最大 tokens（")
+        if "16384 — 思考型模型  ●" not in plain(out) or "自定义…（输入数值）" not in plain(out):
+            raise Fail("③ the preset menu must mark the current value and offer custom input: " + plain(out)[-400:])
+        z.send("\x1b[B\x1b[B\r")
+        z.read_until("✓ 已自动保存", 10)  # 不清缓冲：主菜单标题多半已在这批字节里
+        if settings_json().get("max_tokens") != 65536:
+            raise Fail("③ preset 65536 not saved: " + str(settings_json().get("max_tokens")))
+        z.read_until_seen("=== Ziv 配置 ===", 10)  # 选完回主菜单，不必重进 /config
+        z.clear_buf()
+        z.send("3")
+        z.drain(0.4)
+        z.clear_buf()
+        z.send("\r")
+        hit("最大 tokens（")
+        z.send("7\r")  # 第 7 项 = 自定义
+        hit("最大 tokens (1-128000): ")
+        z.send("5555\r")
+        z.read_until("✓ 已自动保存", 10)  # 不清缓冲：主菜单标题多半已在这批字节里
+        if settings_json().get("max_tokens") != 5555:
+            raise Fail("③ custom value 5555 not saved: " + str(settings_json().get("max_tokens")))
+        z.read_until_seen("=== Ziv 配置 ===", 10)
+        z.clear_buf()
+        z.send("5")
+        z.drain(0.4)
+        z.clear_buf()
+        z.send("\r")
+        out = hit("子代理并发数（")
+        if "1 — 串行" not in plain(out) or "10（上限）" not in plain(out) or "自定义" in plain(out):
+            raise Fail("③ concurrency lists all ten values and needs no custom entry: " + plain(out)[-400:])
+        z.send("\x1b")
+        hit("[取消]")  # 子菜单 Esc → 回主菜单
+        z.send("\x1b")
+        hit("[取消]")  # 主菜单 Esc → 退出
+        if settings_json().get("subagent_concurrency") not in (None, 4, 5):
+            raise Fail("③ Esc in the preset menu must not write: " + str(settings_json().get("subagent_concurrency")))
+        # ④ /skill 选择器
+        z.send("/skill\r")
+        hit("Skill 管理:")
+        z.send("\x1b[B\r")
+        hit("选择要查看的技能:")
+        z.send("\r")
+        hit("S64-SKILL-BODY")
+        z.send("/skill remove\r")
+        out = hit("选择要删除的技能:")
+        if "demo — S64 demo skill" not in plain(out):
+            raise Fail("④ the skill list must offer the loaded skill: " + out[-300:])
+        z.send("\r")
+        hit("确认删除？")
+        z.send("\x1b")
+        hit("已取消")
+        if not os.path.isdir(sk):
+            raise Fail("④ Esc at the confirm step must keep the skill directory")
+        z.send("/skill\r")
+        hit("Skill 管理:")
+        z.send("\r")  # 第一项 = 新建技能… → 输入名称
+        hit("技能名（")
+        z.send("s64new\r")
+        hit("已创建: ")
+        if not os.path.isfile(os.path.join(d, ".ziv", "skills", "s64new", "SKILL.md")):
+            raise Fail("④ 新建技能 must create the template under .ziv/skills/<名>/")
+        # ⑤ /mcp remove 不带名
+        z.send("/mcp add s64-echo echo hello\r")
+        hit("Added.")
+        z.send("/mcp remove\r")
+        out = hit("选择要移除的服务器:")
+        if "s64-echo" not in out:
+            raise Fail("⑤ the server list must offer the configured server: " + out[-300:])
+        z.send("\r")
+        hit("Removed s64-echo")
+        # ⑥ /memory pin / forget 不带 id
+        z.send("/memory pin\r")
+        out = hit("选择一条记忆")
+        if "S64-MEMORY-FACT" not in out:
+            raise Fail("⑥ the memory list must offer the stored fact: " + out[-300:])
+        z.send("\r")
+        hit("Pinned: S64-MEMORY-FACT")
+        z.send("/memory forget\r")
+        hit("选择一条记忆")
+        z.send("\r")
+        hit("Forgot (")  # 列表本身含事实文本——等的是结果行
+        quit_and_wait(z)
+        return "mode/style/config presets/skill/mcp/memory pickers ✓"
+    finally:
+        z.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -4735,6 +5018,8 @@ SCENARIOS = [
     ("S60 suspend pops protocol", s60_suspend_pops_protocol),
     ("S61 sigterm pops protocol", s61_sigterm_pops_protocol),
     ("S62 gzip gateway non-stream", s62_gzip_gateway),
+    ("S63 gzip gateway stream", s63_gzip_stream),
+    ("S64 config pickers", s64_config_pickers),
 ]
 
 
