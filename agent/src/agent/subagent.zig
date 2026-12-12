@@ -18,6 +18,7 @@ const auth = @import("../tools/auth_mode.zig");
 const hooks_mod = @import("../hooks/hooks.zig");
 const env_context = @import("../util/env_context.zig");
 const working = @import("../memory/working.zig");
+const logger = @import("../util/log.zig");
 
 /// F4a（2026-11-15）：10→16。委派的编码任务（读 N 文件 + grep + 写 + 验
 /// 证）在 10 轮内经常做不完——触顶即半途而废（#4 修复保住了报告，任务
@@ -291,6 +292,16 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
         // 续轮在读到一大批结果后升 high（SUBAGENT_HEAVY_BATCH_BYTES）——
         // 子代理的续轮里混着它最终的那份报告。
         const round_effort = effort_mod.effortForRequest(cfg.effort_setting, .{ .msgs = history.items, .subagent = true });
+        // 留一行日志（2026-12-12）：从外面（/trace、回合收尾行）看不出子代理的某
+        // 一轮用的是哪一档——续轮升 high 这件事此前只能靠读代码相信。首轮在 auto
+        // 下本来就是 high，一并记下，按 history 条数区分。
+        if (cfg.effort_setting == .auto) {
+            if (round_effort == .high) {
+                logger.info("subagent: round sent at high (history {d} messages — first round, or a heavy batch of tool results precedes it)", .{history.items.len});
+            } else if (round_effort == .low) {
+                logger.info("subagent: round sent at low (history {d} messages)", .{history.items.len});
+            }
+        }
         var resp = cfg.provider.complete(history.items, .{
             .max_tokens = cfg.response_budget,
             .tools = specs.items,
