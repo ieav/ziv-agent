@@ -89,6 +89,11 @@ pub const Settings = struct {
     /// extraction (summary + recent rounds verbatim) before any φ
     /// truncation. Off → pressure falls straight to the lossy φ path.
     auto_deep_compact: bool = true,
+    /// 按问题检索（每回合拿当前消息再查一遍记忆库，字面相近的几条走请求
+    /// 尾注）。**默认关**（2026-12-11）：真实库 + 真实提问实测，97% 的提问都会
+    /// 带回东西、几乎全是噪声（TODO P55 B）。记忆块照常注入；要开回来在
+    /// settings.json 里设 true。
+    related_memory_retrieval: bool = false,
     /// Agent-loop iterations per turn (LLM rounds). A systematic
     /// debugging marathon legitimately needs more than 50 — reaching the
     /// cap now prefills 「继续」 instead of a bare stop; raise via
@@ -244,6 +249,9 @@ fn loadJsonIntoSettings(settings: *Settings, allocator: std.mem.Allocator, io: s
     }
     if (json_helpers.getBool(value, "auto_deep_compact")) |adc| {
         settings.auto_deep_compact = adc;
+    }
+    if (json_helpers.getBool(value, "related_memory_retrieval")) |rmr| {
+        settings.related_memory_retrieval = rmr;
     }
     if (json_helpers.getInt(value, "subagent_concurrency")) |sc| {
         if (sc >= 1 and sc <= 10) {
@@ -577,6 +585,7 @@ pub fn saveSettings(settings: *const Settings, allocator: std.mem.Allocator, io:
     buf.print(allocator, "  \"subagent_concurrency\": {d},\n", .{settings.subagent_concurrency}) catch {};
     buf.print(allocator, "  \"auto_fix\": {},\n", .{settings.auto_fix}) catch {};
     buf.print(allocator, "  \"auto_deep_compact\": {},\n", .{settings.auto_deep_compact}) catch {};
+    buf.print(allocator, "  \"related_memory_retrieval\": {},\n", .{settings.related_memory_retrieval}) catch {};
     buf.print(allocator, "  \"agent_loop_limit\": {d},\n", .{settings.agent_loop_limit}) catch {};
     buf.print(allocator, "  \"context_window\": {d},\n", .{settings.context_window}) catch {};
     buf.print(allocator, "  \"max_snapshots\": {d},\n", .{settings.max_snapshots}) catch {};
@@ -708,6 +717,7 @@ fn syncedValueText(settings: *const Settings, a: std.mem.Allocator, key: []const
     if (eq(u8, key, "max_snapshots")) return a.print("{d}", .{settings.max_snapshots}) catch null;
     if (eq(u8, key, "auto_fix")) return if (settings.auto_fix) "true" else "false";
     if (eq(u8, key, "auto_deep_compact")) return if (settings.auto_deep_compact) "true" else "false";
+    if (eq(u8, key, "related_memory_retrieval")) return if (settings.related_memory_retrieval) "true" else "false";
     if (eq(u8, key, "checkpointing_enabled")) return if (settings.checkpointing_enabled) "true" else "false";
     if (eq(u8, key, "mcp_autostart")) return if (settings.mcp_autostart) "true" else "false";
     if (eq(u8, key, "mcp_trust_readonly_hint")) return if (settings.mcp_trust_readonly_hint) "true" else "false";

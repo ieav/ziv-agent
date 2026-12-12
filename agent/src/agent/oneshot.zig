@@ -24,7 +24,13 @@ const llm = @import("../llm/mod.zig");
 const subagent = @import("subagent.zig");
 const system_prompt_mod = @import("../system_prompt.zig");
 const zivroot = @import("../util/zivroot.zig");
+const fs_ops = @import("../util/fs_ops.zig");
 const logger = @import("../util/log.zig");
+const database_mod = @import("../storage/database.zig");
+const memory_mod = @import("../memory/mod.zig");
+const knowledge_graph = @import("../knowledge/graph.zig");
+const knowledge_graph_tool = @import("../tools/knowledge_graph.zig");
+const memory_search_tool = @import("../tools/memory_search.zig");
 
 /// Run one prompt to completion. `out` receives the final assistant text
 /// (what a script consumes); diagnostics go to `err_w`. Returns the process
@@ -92,6 +98,34 @@ pub fn run(
         .allocator = alloc,
         .model_name = switcher.modelName(),
     };
+
+    // 记忆与图谱的只读快照（2026-12-11 审查）：-p 里模型同样能调 MemorySearch /
+    // KnowledgeGraph，此前没有快照，两个工具一律回答"还没有记忆 / 图谱"——
+    // 模型据此以为用户没有相关记忆。库文件已存在才打开、不跑迁移（-p 不为了
+    // 自己在项目里新建 .ziv/，也不做记忆注入）。
+    var shot_db: ?database_mod.Database = null;
+    var shot_mem: ?memory_mod.MemorySystem = null;
+    var shot_kg: ?knowledge_graph.KnowledgeGraph = null;
+    defer {
+        memory_search_tool.clear(alloc);
+        knowledge_graph_tool.clear(alloc);
+        if (shot_kg) |*g| g.deinit();
+        if (shot_mem) |*m| m.deinit();
+        if (shot_db) |*db| db.deinit();
+    }
+    {
+        var mbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const mem_path = zivroot.sub(&mbuf, "memory.db");
+        if (fs_ops.fileExists(mem_path)) {
+            if (database_mod.Database.init(alloc, mem_path)) |db_in| {
+                shot_db = db_in;
+                shot_mem = memory_mod.MemorySystem.init(alloc, &shot_db.?);
+                shot_kg = knowledge_graph.KnowledgeGraph.init(alloc, &shot_db.?);
+                memory_search_tool.refreshIfNeeded(alloc, &shot_mem.?);
+                knowledge_graph_tool.refresh(alloc, &shot_kg.?);
+            } else |_| {}
+        }
+    }
 
     const res = subagent.run(.{
         .task = prompt,

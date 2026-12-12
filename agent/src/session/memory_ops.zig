@@ -1,8 +1,9 @@
-//! Session memory operations — the reflection/extraction cluster carved
-//! out of repl.zig (P1 step 5, pure move): session-fact extraction (LLM
-//! primary + keyword fallback), periodic reflection with background
-//! dispatch and inbox drain, memory decay / health cron tasks, /memory
-//! /research /diagnose command bodies. Turn-loop wiring stays in repl.zig.
+//! Session memory operations — the extraction cluster carved out of
+//! repl.zig (P1 step 5, pure move): session-fact extraction (LLM primary +
+//! keyword fallback; "lessons learned" ride along since 2026-12-11, when
+//! the separate reflection engine was folded into extraction), memory
+//! decay / health cron tasks, /memory /research /diagnose command bodies.
+//! Turn-loop wiring stays in repl.zig.
 
 const std = @import("std");
 const llm = @import("../llm/mod.zig");
@@ -12,7 +13,7 @@ const memory_mod = @import("../memory/mod.zig");
 const vec_dedup = @import("../memory/vec_dedup.zig");
 const injection_mod = @import("../memory/injection.zig");
 const extraction_mod = @import("../memory/extraction.zig");
-const reflection_mod = @import("../memory/reflection.zig");
+const worth = @import("../memory/worth.zig");
 const knowledge_graph = @import("../knowledge/graph.zig");
 const task_mod = @import("../task/mod.zig");
 const util_time = @import("../util/time.zig");
@@ -31,6 +32,8 @@ const knowledge_search = @import("../knowledge/search.zig");
 const researcher_mod = @import("../research/optimization_researcher.zig");
 const database_mod = @import("../storage/database.zig");
 const session_notes = @import("../tools/notes_store.zig");
+const memory_forget = @import("../tools/memory_forget.zig");
+const memory_search = @import("../tools/memory_search.zig");
 const fs_ops = @import("../util/fs_ops.zig");
 const repl_mod = @import("../repl.zig");
 
@@ -39,27 +42,8 @@ const allocator = std.heap.smp_allocator; // test-path only; same stateless glob
 
 /// T2.3 noise gate: mostly punctuation/symbols carries no signal but
 /// scores like real content in the hash-wordbag ranking and φ condensation.
-fn isLowSignal(content: []const u8) bool {
-    if (content.len == 0) return true;
-    var signal: usize = 0;
-    var runes: usize = 0;
-    var i: usize = 0;
-    while (i < content.len) {
-        const seq = std.unicode.utf8ByteSequenceLength(content[i]) catch 1;
-        if (i + seq > content.len) break;
-        const r = std.unicode.utf8Decode(content[i .. i + seq]) catch 0xFFFD;
-        runes += 1;
-        if (r < 0x80) {
-            if (std.ascii.isAlphanumeric(@intCast(r))) signal += 1;
-        } else if ((r >= 0x4E00 and r <= 0x9FFF) or // CJK unified ideographs
-            (r >= 0x3040 and r <= 0x30FF) or // kana
-            (r >= 0xAC00 and r <= 0xD7AF)) signal += 1; // hangul
-        // everything else (ASCII/CJK punctuation, symbols, emoji) is noise
-        i += seq;
-    }
-    if (runes == 0) return true;
-    return signal * 4 < runes * 3; // <75% signal runes
-}
+/// 2026-12-11 挪进 memory/worth.zig（入库前过滤的一部分），这里留名引用。
+pub const isLowSignal = worth.isLowSignal;
 
 fn splitTokens(text: []const u8, out: *[16][]const u8) usize {
     var n: usize = 0;
@@ -121,11 +105,42 @@ pub const skillTaskText = llm.frame.skillTaskText;
 ///     原话进不了提取）。
 ///   · 工具调用参数与工具结果只留头部：转录只取末尾 24K，两条大结果就能把
 ///     整段对话挤出窗口。
+/// 保留块里用户原话条的定界（与 turn/history.zig 的 buildKeptBlock 同一份
+/// 字面；那边是唯一事实源，这里只读）。
+const kept_user_open = "<ziv:user-said>\n";
+const kept_user_close = "\n</ziv:user-said>";
+
+/// system 消息上的保留块里，被压缩收走的用户原话——渲染成转录开头的
+/// `[user]` 行（2026-12-10）。提取输入不含 system，而压缩之后用户的任务与
+/// 途中的纠正只剩摘要里的一句转述：2026-12-10 的一份真实存档第一行就是
+/// 工具调用，原始任务在转录里根本不出现。
+fn writeKeptUserSaid(pw: *std.Io.Writer, messages: []const llm.Message) !void {
+    if (messages.len == 0) return;
+    var found = false;
+    for (messages[0].content) |block| {
+        if (block != .text) continue;
+        var rest = block.text;
+        while (std.mem.indexOf(u8, rest, kept_user_open)) |at| {
+            const body_start = at + kept_user_open.len;
+            const end = std.mem.indexOfPos(u8, rest, body_start, kept_user_close) orelse break;
+            if (!found) {
+                try pw.writeAll(KEPT_USER_HEADER);
+                found = true;
+            }
+            try pw.print("[user] {s}\n", .{std.mem.trim(u8, rest[body_start..end], "\r")});
+            rest = rest[end + kept_user_close.len ..];
+        }
+    }
+}
+
+pub const KEPT_USER_HEADER = "— user messages from before the compacted part of this session (verbatim, oldest first) —\n";
+
 fn renderExtractionTranscript(alloc: std.mem.Allocator, messages: []const llm.Message) ![]u8 {
     const tool_head: usize = 400;
     var aw: std.Io.Writer.Allocating = .init(alloc);
     errdefer aw.deinit();
     const pw = &aw.writer;
+    try writeKeptUserSaid(pw, messages);
     for (messages) |msg| {
         if (msg.role == .system) continue;
         if (isHarnessFrame(msg)) {
@@ -141,7 +156,9 @@ fn renderExtractionTranscript(alloc: std.mem.Allocator, messages: []const llm.Me
         };
         for (msg.content) |block| {
             switch (block) {
-                .text => |t| try pw.print("[{s}] {s}\n", .{ label, t }),
+                // 上一版摘要（user 角色、模型写的）不进转录：以 [user] 的身份
+                // 出现，提取会把它当成用户说过的话。
+                .text => |t| if (msg.role == .user and compaction.isSummaryText(t)) continue else try pw.print("[{s}] {s}\n", .{ label, t }),
                 .thinking => {},
                 .tool_use => |tu| {
                     const input_json = std.json.Stringify.valueAlloc(alloc, tu.input, .{}) catch "{}";
@@ -201,7 +218,13 @@ const LlmExtraction = struct {
     origin_ms: ?i64 = null,
 
     fn deinit(self: *LlmExtraction, alloc: std.mem.Allocator) void {
-        for (self.facts.items) |f| alloc.free(f.content);
+        for (self.facts.items) |f| {
+            alloc.free(f.content);
+            for (f.supersedes) |old| alloc.free(old);
+            // 解析路径的切片来自 alloc.alloc / toOwnedSlice；别处构造的空切片
+            // 长度为 0，释放是空操作。
+            if (f.supersedes.len > 0) alloc.free(f.supersedes);
+        }
         self.facts.deinit(alloc);
         for (self.entities.items) |e| alloc.free(e.name);
         self.entities.deinit(alloc);
@@ -232,18 +255,149 @@ const ExtractedRelation = struct {
 /// knowledge (llmExtractSession: one call per transcript window). The keyword
 /// heuristics in extractSessionMemories remain as the fallback (gateway down
 /// at exit, unparseable reply, no provider).
+///
+/// 教训（lesson_learned）也从这里产出（2026-12-11）：独立的反思引擎此前只
+/// 看得到用户的提问原文、看不到工具与报错，产出的是套话，且不到 10 轮的会话
+/// 什么都不留；提取本来就看得到完整对话，由它顺带回答"这次走弯路了吗"。
 
 /// 提取指令（同步路径与延迟补提共用同一提示词——同一事实源）。
 /// 分窗之后每个窗口各发一次（续批 #19）——"at most 12 facts" 是每个窗口的上限。
 const EXTRACT_INSTRUCTION =
     \\Extract durable knowledge from this coding-agent conversation for long-term memory.
     \\Respond with ONLY a JSON object (no markdown fences, no commentary), exactly this schema:
-    \\{"facts":[{"type":"user_preference|project_context|technical_fact|error_solution|pattern_observed","content":"..."}],"entities":[{"name":"...","type":"technology|person|concept|organization|code_pattern|api_endpoint"}],"relations":[{"from":"entity name","to":"entity name","relation":"short verb phrase"}]}
-    \\Rules: each fact is ONE standalone statement, max 180 chars, in the conversation's dominant language; skip small talk, raw code dumps and transient state; at most 12 facts. user_preference is ONLY for preferences that hold in any project (reply language, communication style, general workflow); conventions of this one project are project_context. Entities are the concrete technologies, files, tools, commands and projects involved (max 15). Relations (max 20) only between listed entities.
+    \\{"facts":[{"type":"user_preference|project_context|technical_fact|error_solution|pattern_observed|lesson_learned","content":"..."}],"entities":[{"name":"...","type":"technology|person|concept|organization|code_pattern|api_endpoint"}],"relations":[{"from":"entity name","to":"entity name","relation":"short verb phrase"}]}
+    \\Rules: each fact is ONE standalone statement, max 180 chars, in the conversation's dominant language; skip small talk, raw code dumps and transient state; at most 12 facts. Never record the assistant's own greetings, apologies, offers to help, progress reports or self-description. user_preference is ONLY for preferences that hold in any project (reply language, communication style, general workflow); conventions of this one project are project_context. lesson_learned is for what went wrong in THIS session and what to do differently: a dead end that cost time, a misread of what the user wanted, an approach that failed and the one that worked — state the lesson itself in one sentence (imperative, usable next time), not the story; at most 3; leave them out when nothing went wrong. Entities are the concrete technologies, files, tools, commands and projects involved (max 15). Relations (max 20) only between listed entities.
     \\List the facts in the order they first appear in the conversation, oldest first. If a statement was later reversed (a decision changed, a rule dropped), still list the earlier one first and the newer one after it.
     \\Work from a single read of the transcript and answer directly; do not deliberate at length — the output budget is small and reasoning counts against it.
     \\
 ;
+
+/// 一条事实最多推翻几条旧记忆。
+pub const SUPERSEDE_MAX: usize = 4;
+
+/// "改口"的识别（2026-12-10）。查重只认得出"同句加/去否定词"这一种改口，
+/// 其余新旧并存、都注入、模型分不清哪条新。提取时把库里已有的事实行给模型
+/// 看，由它判断新事实是不是推翻了其中某一条——回抄那一行的正文，入库时在
+/// 库里按正文**逐字**找那一行、软删除（见 types.SUPERSEDED_PREFIX）。
+/// 回抄对不上、指向置顶行、或这份存档比库里那条说法还早的，一律不动。
+pub const SUPERSEDE_HEAD =
+    \\Existing memory rows from earlier sessions (one per line, numbered):
+    \\
+;
+pub const SUPERSEDE_TAIL =
+    \\For each fact that CONTRADICTS or REPLACES one of these rows — the user changed their mind, a rule was dropped, a value was restated differently — that fact MUST carry an optional field "supersedes": an array with that row's content copied exactly from the list above (not from the conversation's wording). Only a genuine change of the same rule counts; related or compatible facts carry no "supersedes". A fact that merely restates a row is not a change either — leave it to normal handling.
+    \\Example: row 3. says "提交前都要先跑一遍完整测试。" and the conversation has the user saying full runs are too slow and only the affected modules' tests should run from now on. The fact "提交前只跑受影响模块的测试" then gets "supersedes":["提交前都要先跑一遍完整测试。"]. State the NEW rule as the fact; do not write a fact that retells both the old and the new rule.
+    \\
+;
+
+/// 进这份清单的行数上限：清单每个提取窗口都要带一遍。
+const EXISTING_ROWS_MAX: usize = 100;
+/// 清单里单行的字节上限（与注入的正文上限同源）。
+const EXISTING_ROW_BYTES: usize = injection_mod.MAX_CONTENT_BYTES;
+
+/// 当前库里的"已有事实"清单文本（给提取提示词用）。主线程在提示符循环顶
+/// 刷新（refreshExistingPromptIfNeeded）；worker 线程只读。
+var existing_prompt_buf: []const u8 = "";
+var existing_prompt_seq: u64 = 0;
+/// 清单建过没有。2026-12-11 真模型核对发现：进程刚启动时 seq 和 landed_batches
+/// 都是 0，原先的"seq 没变就不建"直接返回——**第一次补提（下次启动提取上次
+/// 会话的主路径）拿到的清单是空的**，模型没法回抄 supersedes，"推翻"在这条
+/// 主路径上从来没生效过。
+var existing_prompt_built: bool = false;
+var existing_prompt_alloc: ?std.mem.Allocator = null;
+
+/// 有新事实落库之后重建清单（主线程；worker 在飞时不动它正在读的那份）。
+pub fn refreshExistingPromptIfNeeded(alloc: std.mem.Allocator, ms: *memory_mod.MemorySystem) void {
+    if (existing_prompt_built and existing_prompt_seq == landed_batches) return;
+    if (pending_worker_busy.load(.acquire)) return;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const entries = ms.retrieveTiersArena(arena.allocator(), 1000) catch {
+        // 这次没读出来（库忙）：不标记"已建"，循环顶下一次再试——否则这一轮
+        // 补提的清单是空的，而且要到下一批落库才会重建（第二轮审查）。
+        return;
+    };
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer aw.deinit();
+    var got: usize = 0;
+    for (entries) |e| {
+        if (got >= EXISTING_ROWS_MAX) break;
+        // 只要模型提取的事实行：反思 / 诊断 / 研究那些不是"说法"。
+        if (std.meta.stringToEnum(extraction_mod.FactType, e.description) == null) continue;
+        got += 1;
+        aw.writer.print("{d}. ", .{got}) catch break;
+        // 单行截到清单行的上限（存量里整条消息入库的行有几 KB，不该每个窗口
+        // 都带一遍）；换行抹成空格，supersedeOld 那头按同样口径比。
+        const shown = e.content[0..injection_mod.utf8Boundary(e.content, EXISTING_ROW_BYTES)];
+        for (shown) |c| aw.writer.writeByte(if (c == '\n') ' ' else c) catch break;
+        aw.writer.writeByte('\n') catch break;
+    }
+    var list = aw.toArrayList();
+    const text = list.toOwnedSlice(alloc) catch return;
+    if (existing_prompt_alloc) |a| a.free(@constCast(existing_prompt_buf));
+    existing_prompt_alloc = alloc;
+    existing_prompt_buf = text;
+    existing_prompt_seq = landed_batches;
+    existing_prompt_built = true;
+}
+
+/// 取走模型排进来的删记忆请求（MemoryForget 工具），在主线程逐条落库。
+/// 一条请求 = 记忆行正文的开头：两层里恰好一行以它开头、且没置顶 → 删；
+/// 匹配到多行 / 只有置顶行 / 没有匹配 → 不删，如实提示。提示符循环顶调用
+/// （此时没有请求在飞）。本会话提示里已经注入的那一份要等 /clear 或下次
+/// 会话才消失——与 /memory forget 相同。
+pub fn applyForgetRequests(ms: *memory_mod.MemorySystem, w: *std.Io.Writer) void {
+    const alloc = ms.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const batch = memory_forget.take(a) catch return;
+    if (batch.len == 0) return;
+    const entries = ms.retrieveTiersArena(a, 1000) catch {
+        // 队列已经被取空：不说话的话这几条请求就无声无息地没了。
+        logger.warning("memory: forget requests dropped — the memory store could not be read", .{});
+        std.Io.Writer.print(w, "  \x1b[2m[记忆删除未执行：记忆库暂时读不出来——本回合的 {d} 条删除请求没有处理，可以再提一次]\x1b[0m\n", .{batch.len}) catch {};
+        return;
+    };
+    for (batch) |prefix| {
+        var hit: ?memory_mod.MemoryEntry = null;
+        var matches: usize = 0;
+        for (entries) |e| {
+            if (!std.mem.startsWith(u8, e.content, prefix)) continue;
+            matches += 1;
+            hit = e;
+        }
+        if (matches == 1 and hit != null and !hit.?.pinned) {
+            const e = hit.?;
+            if (ms.forget(e.tier, e.id)) {
+                logger.info("memory: forgotten on the model's request — {s}", .{e.content});
+                std.Io.Writer.print(w, "  \x1b[2m[记忆删除（模型请求）· {s} · {s}]\x1b[0m\n", .{ tierLabel(e.tier), singleLine(e.content, 100) }) catch {};
+                continue;
+            }
+            // 删失败（库只读 / 被占用）：不是"置顶不删"，如实说。
+            logger.warning("memory: forget request not applied (库暂时不可写) — {s}", .{prefix});
+            std.Io.Writer.print(w, "  \x1b[2m[记忆删除未执行：记忆库暂时不可写（只读或被占用） — {s}]\x1b[0m\n", .{singleLine(prefix, 60)}) catch {};
+            continue;
+        }
+        const why: []const u8 = if (matches == 0)
+            "没有以这段文字开头的记忆"
+        else if (matches > 1)
+            "有多条记忆以这段文字开头，分不清是哪一条"
+        else
+            "那一条是置顶的，不删";
+        logger.warning("memory: forget request not applied ({s}) — {s}", .{ why, prefix });
+        std.Io.Writer.print(w, "  \x1b[2m[记忆删除未执行：{s} — {s}]\x1b[0m\n", .{ why, singleLine(prefix, 60) }) catch {};
+    }
+}
+
+/// 测试用：清掉进程级的清单状态。
+pub fn resetExistingPromptForTest() void {
+    if (existing_prompt_alloc) |a| a.free(@constCast(existing_prompt_buf));
+    existing_prompt_alloc = null;
+    existing_prompt_buf = "";
+    existing_prompt_seq = 0;
+    existing_prompt_built = false;
+}
 
 // ─── 分窗提取（2026-11-27 续批 #19）────────────────────────────────────
 // 原实现：转录只取末尾 24K，一次模型调用。马拉松会话的前半段从未进入
@@ -420,6 +574,14 @@ fn llmExtractReplyText(alloc: std.mem.Allocator, prov: llm.Provider, tr: []const
     var prompt: std.ArrayList(u8) = .empty;
     defer prompt.deinit(alloc);
     try prompt.appendSlice(alloc, EXTRACT_INSTRUCTION);
+    // 库里已有的事实行（2026-12-10）：让模型认得出"这条新事实是改口"。
+    // 清单为空（库空 / 没刷新过 / 测试）时提示词与此前逐字节相同。
+    const existing = existing_prompt_buf;
+    if (existing.len > 0) {
+        try prompt.appendSlice(alloc, SUPERSEDE_HEAD);
+        try prompt.appendSlice(alloc, existing);
+        try prompt.appendSlice(alloc, SUPERSEDE_TAIL);
+    }
     try prompt.appendSlice(alloc, tr);
 
     var blocks = try alloc.alloc(llm.ContentBlock, 1);
@@ -784,10 +946,38 @@ fn mergeFactItem(alloc: std.mem.Allocator, out: *LlmExtraction, item: std.json.V
     if (content.len < 8 or content.len > injection_mod.MAX_CONTENT_BYTES) return;
     if (hasFact(out.facts.items, content)) return;
     const ftype = std.meta.stringToEnum(extraction_mod.FactType, type_v.string) orelse .pattern_observed;
+    var supersedes: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (supersedes.items) |old| alloc.free(old);
+        supersedes.deinit(alloc);
+    }
+    if (item.object.get("supersedes")) |sv| {
+        // 被这条事实推翻的旧记忆行（正文逐字回抄，见 SUPERSEDE_TAIL）。
+        // 认不出的形状、超长的、重复的都不要——宁漏勿错。
+        if (sv == .array) {
+            for (sv.array.items[0..@min(sv.array.items.len, SUPERSEDE_MAX)]) |ov| {
+                if (ov != .string) continue;
+                const old = std.mem.trim(u8, ov.string, " \t\r\n");
+                if (old.len < 8 or old.len > injection_mod.MAX_CONTENT_BYTES) continue;
+                var dup = false;
+                for (supersedes.items) |have| {
+                    if (std.mem.eql(u8, have, old)) dup = true;
+                }
+                if (dup) continue;
+                try supersedes.append(alloc, try alloc.dupe(u8, old));
+            }
+        }
+    }
+    // 没有 supersedes 时不分配（零长切片的分配在测试分配器下是一笔泄漏）。
+    const owned_supersedes: []const []const u8 = if (supersedes.items.len == 0) &.{} else try supersedes.toOwnedSlice(alloc);
+    errdefer if (owned_supersedes.len > 0) alloc.free(owned_supersedes);
+    const content_copy = try alloc.dupe(u8, content);
+    errdefer alloc.free(content_copy);
     try out.facts.append(alloc, .{
-        .content = try alloc.dupe(u8, content),
+        .content = content_copy,
         .fact_type = ftype,
         .importance = 0.85,
+        .supersedes = owned_supersedes,
     });
 }
 
@@ -889,7 +1079,7 @@ fn hasRelation(relations: []const ExtractedRelation, from: []const u8, to: []con
 
 // ─── 事实入库：查重 + 分层（2026-11-27 续批 #18 / #21）─────────────────
 
-pub const FactOutcome = enum { inserted, merged };
+pub const FactOutcome = enum { inserted, merged, stale_statement };
 
 /// 一批事实入库期间的查重索引：每个层的现有条目各加载一次（arena），本批
 /// 新增 / 更新的条目同步进来——同一批里跨窗口重复的事实也对得上。
@@ -897,6 +1087,9 @@ pub const FactIndex = struct {
     arena: std.mem.Allocator,
     rows: [2]std.ArrayList(memory_mod.MemoryEntry) = .{ .empty, .empty },
     loaded: [2]bool = .{ false, false },
+    /// 最近一次 storeFact 命中并原地更新的那一行（没命中 = null）。新事实
+    /// 刚并进去的那一行不能又被同一条事实的 supersedes 推翻。
+    last_hit: ?[16]u8 = null,
 };
 
 fn factEntry(f: extraction_mod.ExtractedFact, now: i64) memory_mod.MemoryEntry {
@@ -904,7 +1097,7 @@ fn factEntry(f: extraction_mod.ExtractedFact, now: i64) memory_mod.MemoryEntry {
         .id = injection_mod.memoryId(f.content, @tagName(f.fact_type)),
         .mem_type = switch (f.fact_type) {
             .user_preference => .user,
-            .project_context, .technical_fact, .error_solution, .pattern_observed => .project,
+            .project_context, .technical_fact, .error_solution, .pattern_observed, .lesson_learned => .project,
         },
         .name = f.content[0..injection_mod.utf8Boundary(f.content, 48)],
         .description = @tagName(f.fact_type),
@@ -971,6 +1164,14 @@ fn loadSlot(idx: *FactIndex, slot_i: usize, st: *memory_mod.episodic.EpisodicSto
     for (rows) |r| idx.rows[slot_i].append(idx.arena, r) catch break;
 }
 
+/// 库里有没有"这句话、且已被推翻"的行（同一句话的 id 相同）。
+fn supersededRowIn(idx: *FactIndex, slot_i: usize, id: [16]u8) ?memory_mod.MemoryEntry {
+    for (idx.rows[slot_i].items) |r| {
+        if (r.superseded() and std.mem.eql(u8, &r.id, &id)) return r;
+    }
+    return null;
+}
+
 fn storeFact(ms: *memory_mod.MemorySystem, tier: memory_mod.Tier, entry: memory_mod.MemoryEntry, idx: *FactIndex) !FactOutcome {
     // 用户层没接入时 .user 回落到项目层的库——索引也要跟着用同一份。
     const effective_user = tier == .user and ms.hasUserStore();
@@ -991,23 +1192,37 @@ fn storeFact(ms: *memory_mod.MemorySystem, tier: memory_mod.Tier, entry: memory_
         best = findFactInSlot(idx, 0, entry, &inc_vec);
         hit_slot = 0;
     }
+    idx.last_hit = null;
     if (best) |bi| {
         const old = idx.rows[hit_slot].items[bi];
+        idx.last_hit = old.id;
         const st_hit = if (hit_slot == 0) &ms.episodic_mem else st;
         var updated = entry;
         updated.id = old.id;
         // same_fact 且旧正文信息更多（归一化后更长——标点不算、且是句子级
         // 的产物）→ 正文留旧的，只刷新更新时间。superseded（否定翻转）与
         // 一样长 → 以新说法为准。
-        if (memory_mod.fact_dedup.classify(old.content, entry.content) == .same_fact and
+        const verdict = memory_mod.fact_dedup.classify(old.content, entry.content);
+        // 学到的日期：重申 / 补充（same_fact）还是第一次学到的那天；说法被翻转
+        // （「提交前跑测试」→「提交前不要跑测试」）才是新说法的时间——块尾写着
+        // "两条冲突时日期晚的为准"，留着旧日期模型就会选回旧规矩。（第二轮审查：
+        // 第一版只改了内存里的结构体，updateContent 的 SQL 根本不写 created_at，
+        // 等于没改——现在翻转走 updateContentRelearned。）
+        updated.created_at = if (verdict == .superseded) entry.created_at else old.created_at;
+        if (verdict == .same_fact and
             memory_mod.fact_dedup.normalizedLen(old.content) > memory_mod.fact_dedup.normalizedLen(entry.content) and
             memory_mod.fact_dedup.normalizedLen(old.content) <= LEGACY_ROW_MAX_RUNES)
         {
             updated.content = old.content;
             updated.name = old.name;
         }
-        try st_hit.updateContent(updated);
+        if (verdict == .superseded) {
+            try st_hit.updateContentRelearned(updated);
+        } else {
+            try st_hit.updateContent(updated);
+        }
         vec_dedup.indexMemory(st_hit.db, updated.id, updated.content);
+        ms.changes += 1; // 原地更新的那一行：只读快照（tools/memory_search.zig）要重建
         // 索引同步：字符串拷进 arena（调用方缓冲会回收——两个路径同一口径，
         // 修复批 C7）。
         const slot = &idx.rows[hit_slot].items[bi];
@@ -1016,6 +1231,21 @@ fn storeFact(ms: *memory_mod.MemorySystem, tier: memory_mod.Tier, entry: memory_
         slot.content = idx.arena.dupe(u8, updated.content) catch updated.content;
         slot.updated_at = updated.updated_at;
         return .merged;
+    }
+    // 已被推翻的行不被一字不差的旧说法救活（2026-12-11 审查）：同一句话的 id
+    // 相同，upsert 会把 "superseded:" 前缀冲掉。这次的说法不比那次推翻晚
+    // （多半是补提一份旧存档）→ 不写；比推翻晚 = 用户在推翻之后又亲口说的
+    // → 照常写回去（恢复）。被推翻的行的 updated_at 就是推翻它的那天。
+    if (effective_user) loadSlot(idx, 0, &ms.episodic_mem);
+    const slots: usize = if (effective_user) 2 else 1;
+    for (0..slots) |si| {
+        if (supersededRowIn(idx, si, entry.id)) |row| {
+            if (entry.created_at <= row.updated_at) {
+                logger.info("memory: an overturned statement was repeated verbatim by something older than the overturn — left overturned: {s}", .{row.content});
+                return .stale_statement;
+            }
+            break;
+        }
     }
     try ms.storeTo(tier, entry);
     // 进索引，供本批后面的事实比对（字符串拷到 arena，调用方的缓冲会回收）。
@@ -1035,10 +1265,27 @@ fn storeFact(ms: *memory_mod.MemorySystem, tier: memory_mod.Tier, entry: memory_
     return .inserted;
 }
 
+/// 本进程里"有新事实落库"的批次数（只在主线程读写——DB 写不出主线程）。
+/// 记忆块建好之后这个数变了，块里就没有刚落库的那批事实；调用方据此重排
+/// （repl 的 reRankMemoryBlock，2026-12-10）。
+var landed_batches: u64 = 0;
+
+pub fn landedFactSeq() u64 {
+    return landed_batches;
+}
+
+/// 图谱变过几次（提取写进了节点 / 边）。图谱快照的持有方拿它判断要不要重建——
+/// 只看 landedFactSeq 的话，"事实全被过滤、但实体落了图"的那一批就看不到。
+var graph_batches: u64 = 0;
+
+pub fn graphSeq() u64 {
+    return landed_batches + graph_batches;
+}
+
 /// applyLlmExtraction 的结果计数（修复批 A2）：collect 侧据此决定删不删档、
 /// 打不打"已完成"。write_failed > 0 且一条都没写进去 = 库暂时不可写，
 /// 存档必须留下重试，不能当成功。
-pub const ApplyCounts = struct { stored: usize = 0, merged: usize = 0, write_failed: usize = 0, skipped_windows: usize = 0, unattempted_windows: usize = 0 };
+pub const ApplyCounts = struct { stored: usize = 0, merged: usize = 0, write_failed: usize = 0, skipped_windows: usize = 0, unattempted_windows: usize = 0, superseded: usize = 0, filtered: usize = 0, stale_statements: usize = 0 };
 
 /// Store an LLM extraction (facts + graph). Split out so the bounded
 /// exit path can run the LLM call off-thread and apply on the main thread
@@ -1067,7 +1314,10 @@ fn applyLlmExtraction(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.Knowl
     } else {
         for (out.facts.items) |f| storeLlmFact(mem, &idx, f, &counts, out.origin_ms);
     }
+    var graph_added: usize = 0;
     if (kg) |g| {
+        const nodes_before = g.nodeCount() catch 0;
+        const edges_before = g.edgeCount() catch 0;
         for (out.entities.items) |e| {
             _ = g.addNode(e.name, e.etype, "llm") catch {};
         }
@@ -1076,9 +1326,28 @@ fn applyLlmExtraction(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.Knowl
             const tid = g.findNodeId(r.to) orelse continue;
             g.addEdge(fid, tid, r.relation, 1.0) catch {};
         }
+        // 图谱有新增 → 发事件（例行事件；环的读者是退出存档的会话信号，只收异常）。
+        const added = (g.nodeCount() catch nodes_before) -| nodes_before + ((g.edgeCount() catch edges_before) -| edges_before);
+        graph_added = added;
+        if (added > 0) {
+            if (bus) |b| b.emit(.{ .knowledge_updated = .{ .added = @intCast(@min(added, 255)) } });
+        }
+    }
+    // 这批事实里有教训（原"反思"并入提取后的产出）→ 发事件。
+    {
+        var lessons: usize = 0;
+        for (out.facts.items) |f| {
+            if (f.fact_type == .lesson_learned) lessons += 1;
+        }
+        if (lessons > 0) {
+            if (bus) |b| b.emit(.{ .lessons_produced = .{ .count = @intCast(@min(lessons, 255)), .background = out.origin_ms != null } });
+        }
     }
     counts.skipped_windows = out.skipped_windows;
     counts.unattempted_windows = out.unattempted_windows;
+    if (counts.stored + counts.merged > 0) landed_batches += 1;
+    // 图谱有新增（哪怕一条事实都没入库）：图谱快照的持有方（repl.zig）要重建。
+    if (graph_added > 0) graph_batches += 1;
     if (counts.stored > 0) {
         var note_buf: [48]u8 = undefined;
         const note = if (counts.merged > 0) std.mem.print(&note_buf, "; {d} updated in place", .{counts.merged}) catch "" else "";
@@ -1113,19 +1382,130 @@ fn applyLlmExtraction(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.Knowl
         var fail_buf: [64]u8 = undefined;
         w.print("  No memories stored (LLM extraction){s}{s}{s}.\n", .{ skippedWindowsNote(counts.skipped_windows, &buf), unattemptedWindowsNote(counts.unattempted_windows, &left_buf), writeFailureNote(counts.write_failed, &fail_buf) }) catch {};
     }
+    // 入库前过滤（memory/worth.zig）：单独一行，不然"模型给了 8 条、入库 5 条"
+    // 对不上账。
+    w.writeAll(filteredNote(counts.filtered)) catch {};
+    w.writeAll(staleNote(counts.stale_statements)) catch {};
+    if (counts.superseded > 0) {
+        w.print("  [记忆更新] {d} 条旧说法被新说法推翻——留在库里但不再注入（/memory list 可见，/memory pin <id> 恢复）。\n", .{counts.superseded}) catch {};
+    }
     return counts;
 }
 
+/// 入库前过滤掉的条数怎么说（memory/worth.zig：套话 / 进度旁白 / 说了一半）。
+fn filteredNote(n: usize) []const u8 {
+    if (n == 0) return "";
+    return "  [过滤] 有候选被入库前过滤掉（套话 / 进度旁白 / 说了一半），未入库、未建向量。\n";
+}
+
+/// 被推翻过的旧说法又被原样提出来、而这次的说法不比那次推翻晚（多半是补提
+/// 一份旧存档）：没有写回，那条旧说法仍是作废状态。条数对不上账时靠这行解释。
+fn staleNote(n: usize) []const u8 {
+    if (n == 0) return "";
+    return "  [未恢复] 有候选是被推翻过的旧说法的原句，而这次的说法不比那次推翻晚——未写回，旧说法仍作废。\n";
+}
+
+/// 关键词兜底路径的入库前过滤（memory/worth.zig）：不值长记的不进库、不写
+/// 向量，只计数。返回 true = 可以入库。`shape_only`：这条取自用户自己的话
+/// （`ExtractedFact.from_user`）——只查形状，"助手口吻 / 进度旁白 / 自我介绍"
+/// 那几类内容规则不适用于用户说的话（第二轮审查发现）。
+fn worthStoringAs(content: []const u8, shape_only: bool, counts: *ApplyCounts) bool {
+    const verdict = if (shape_only) worth.judgeShape(content) else worth.judge(content);
+    if (verdict == .keep) return true;
+    counts.filtered += 1;
+    logger.info("memory: fact not worth keeping ({s}) — {s}", .{ worth.label(verdict), content });
+    return false;
+}
+
 /// 一条模型事实入库（applyLlmExtraction 的循环体；写失败只计数，不中断）。
-fn storeLlmFact(mem: *memory_mod.MemorySystem, idx: *FactIndex, f: extraction_mod.ExtractedFact, counts: *ApplyCounts, origin_ms: ?i64) void {
-    const outcome = storeFact(mem, factTier(mem, f.fact_type, true), factEntry(f, origin_ms orelse util_time.nowMillis()), idx) catch {
+///
+/// 2026-12-11 审查修正两处：
+///   · 开头的客套先去掉再判、再入库（"你说得对，构建统一用 zig build"——原样
+///     会被当成"助手在对用户说话"挡掉，库里那条错的旧说法就一直留着）；
+///   · 带 `supersedes` 的新说法只查形状：它推翻的是一行旧说法，内容类规则
+///     （套话 / 旁白 / 自我介绍）不该拦它。
+fn storeLlmFact(mem: *memory_mod.MemorySystem, idx: *FactIndex, f_in: extraction_mod.ExtractedFact, counts: *ApplyCounts, origin_ms: ?i64) void {
+    var f = f_in;
+    // 切片仍指进 out.facts 里那一份（释放的是原指针，这里不动所有权）。
+    f.content = worth.stripOpener(f.content);
+    // 只查形状的三种：带 supersedes 的新说法、用户偏好（它本来就是用户的
+    // 规矩，模型可能照用户的原话抄：「不要每次都问有什么可以帮忙的」）。
+    const shape_only = f.supersedes.len > 0 or f.fact_type == .user_preference;
+    const verdict = if (shape_only) worth.judgeShape(f.content) else worth.judge(f.content);
+    if (verdict != .keep) {
+        counts.filtered += 1;
+        logger.info("memory: fact not worth keeping ({s}) — {s}", .{ worth.label(verdict), f.content });
+        return;
+    }
+    const learned_at = origin_ms orelse util_time.nowMillis();
+    const outcome = storeFact(mem, factTier(mem, f.fact_type, true), factEntry(f, learned_at), idx) catch {
         counts.write_failed += 1;
         return;
     };
     switch (outcome) {
         .inserted => counts.stored += 1,
         .merged => counts.merged += 1,
+        .stale_statement => counts.stale_statements += 1,
     }
+    if (f.supersedes.len > 0) counts.superseded += supersedeOld(mem, idx, f, learned_at, counts);
+}
+
+/// 库里那一行（换行抹成空格、截到清单上限之后）是不是清单里回抄的那一条。
+fn sameFlattened(content: []const u8, want: []const u8, arena: std.mem.Allocator) bool {
+    const shown = content[0..injection_mod.utf8Boundary(content, EXISTING_ROW_BYTES)];
+    if (std.mem.indexOfScalar(u8, shown, '\n') == null) return std.mem.eql(u8, shown, want);
+    const buf = arena.alloc(u8, shown.len) catch return false;
+    for (shown, 0..) |c, i| buf[i] = if (c == '\n') ' ' else c;
+    return std.mem.eql(u8, buf, want);
+}
+
+/// 把模型判定被 `f` 推翻的旧说法软删除（description 加 types.SUPERSEDED_PREFIX
+/// 前缀：行留着，不再注入）。对不上 / 指向置顶行 / 指向这条新事实刚并进去的
+/// 那一行 / 这份存档比库里那条说法还早——都不动（宁漏勿错）。返回推翻了几行。
+fn supersedeOld(mem: *memory_mod.MemorySystem, idx: *FactIndex, f: extraction_mod.ExtractedFact, learned_at: i64, counts: *ApplyCounts) usize {
+    loadSlot(idx, 0, &mem.episodic_mem);
+    if (mem.hasUserStore()) loadSlot(idx, 1, &mem.user_mem.?);
+    var n: usize = 0;
+    // 这条新说法自己的 id：supersedes 指向它自己时（模型把新旧写成同一句）
+    // 不能软删——否则新事实刚入库就被它自己作废（2026-12-11 审查）。
+    const new_id = injection_mod.memoryId(f.content, @tagName(f.fact_type));
+    for (f.supersedes) |old_text| {
+        const want = std.mem.trim(u8, old_text, " \t\r\n");
+        if (want.len < 8) continue;
+        const slots: usize = if (mem.hasUserStore()) 2 else 1;
+        for (0..slots) |slot_i| {
+            const st = if (slot_i == 0) &mem.episodic_mem else &mem.user_mem.?;
+            for (idx.rows[slot_i].items) |*row| {
+                if (std.mem.eql(u8, &row.id, &new_id)) continue;
+                // 逐字对：清单里的每一行就是库里的正文原样（换行抹成空格之后）。
+                if (!sameFlattened(row.content, want, idx.arena)) continue;
+                if (row.pinned or row.superseded()) continue;
+                if (idx.last_hit) |lh| {
+                    if (std.mem.eql(u8, &lh, &row.id)) continue;
+                }
+                // 来的说法比库里那条早：不是改口，是旧说法（与查重同一条规矩）。
+                if (learned_at < row.created_at) continue;
+                const desc = idx.arena.print("superseded:{s}", .{row.description}) catch continue;
+                var updated = row.*;
+                updated.description = desc;
+                // 续期：被推翻的行要留出"发现推翻错了、/memory pin 恢复"的窗口——
+                // 不续期的话它就是一个过期候选，下一次清理（至多 81.5 分钟后）
+                // 就被硬删，恢复的安全网也就没了。
+                updated.updated_at = learned_at;
+                // 写不进去要计数：库暂时不可写时存档得留下重试，不能当成功
+                // 删掉（否则新旧两个说法都留在库里、都注入）。
+                st.updateContent(updated) catch {
+                    counts.write_failed += 1;
+                    continue;
+                };
+                mem.changes += 1;
+                row.description = desc;
+                n += 1;
+                logger.info("memory: superseded by a newer statement — {s}", .{row.content});
+            }
+        }
+    }
+    return n;
 }
 
 /// 入库结果里"没写进去的那几条"怎么说——模型路径、关键词路径、放弃 / 挤出
@@ -1174,15 +1554,17 @@ pub fn extractSessionMemories(mem: *memory_mod.MemorySystem, kg: ?*knowledge_gra
 
 /// 同 extractSessionMemories，返回入库结果（退出存档时据此决定要不要给存档
 /// 打 .kw 标记：标记的意思是"这次退出的关键词兜底已经把事实收下了"，有写
-/// 失败就不能打——日后被挤出 / 放弃时还得再跑一遍）。
+/// 失败就不能打——日后被挤出 / 放弃时还得再跑一遍）。`kg` 保留在签名里
+/// 与调用方对齐，不再使用：兜底事实不写图谱（见 storeCandidates）。
 fn extractSessionMemoriesCounted(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.KnowledgeGraph, history: *std.ArrayList(llm.Message), bus: ?*task_mod.EventBus, w: *std.Io.Writer) !ApplyCounts {
+    _ = kg;
     // ── Keyword heuristics（无 provider 的兜底路径；LLM 主路径在
     //    llmExtractSession / extractSessionMemoriesBounded，修复批 C7 删掉了
     //    这里从不可达的 prov 分支）。──
     var candidates: std.ArrayList(extraction_mod.ExtractedFact) = .empty;
     defer freeCandidates(mem.allocator, &candidates);
     try collectHistoryCandidates(mem.allocator, history, &candidates);
-    return storeCandidates(mem, kg, bus, w, candidates.items);
+    return storeCandidates(mem, bus, w, candidates.items, null);
 }
 
 /// 候选列表的释放：每条 content 是提取引擎按同一分配器分配的堆字符串。
@@ -1191,7 +1573,11 @@ fn freeCandidates(alloc: std.mem.Allocator, candidates: *std.ArrayList(extractio
     candidates.deinit(alloc);
 }
 
-/// 关键词兜底的候选，按时间顺序：整段会话的用户 / 助手发言，外加会话笔记。
+/// 关键词兜底的候选，按时间顺序：整段会话的**用户**发言，外加会话笔记。
+/// 助手的发言不扫（2026-12-10 止噪批，此前用户 / 助手都扫）：助手的技术
+/// 说明里 always / never / fix 极常见，一句「The cache is never invalidated
+/// here」会被当成永不过期的用户偏好入库；没有模型可用时，用户自己说过的话
+/// 才是这个库唯一可靠的来源。
 fn collectHistoryCandidates(
     alloc: std.mem.Allocator,
     history: *std.ArrayList(llm.Message),
@@ -1201,7 +1587,7 @@ fn collectHistoryCandidates(
     defer engine.deinit();
     // Collect candidates across the whole session first.
     for (history.items) |msg| {
-        if (msg.role != .user and msg.role != .assistant) continue;
+        if (msg.role != .user) continue;
         if (isHarnessFrame(msg)) {
             // 技能帧只扫用户写的 Task 段（B5）。
             if (skillTaskText(msg)) |task| try collectCandidates(&engine, candidates, "user", task, alloc);
@@ -1209,6 +1595,8 @@ fn collectHistoryCandidates(
         }
         for (msg.content) |block| {
             if (block != .text) continue;
+            // 上一版摘要（user 角色、模型写的）不是用户说的话（第二轮审查发现）。
+            if (compaction.isSummaryText(block.text)) continue;
             try collectCandidates(&engine, candidates, @tagName(msg.role), block.text, alloc);
         }
     }
@@ -1225,12 +1613,29 @@ fn collectHistoryCandidates(
 /// 处理者胜"——同一会话里先说的「提交前跑测试」可能排在后说的「不要跑
 /// 测试」之后处理，把新说法翻回去。候选按出现顺序收集，这里先按重要度
 /// 选出前 target 条，再按出现顺序排回去。
-fn storeCandidates(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.KnowledgeGraph, bus: ?*task_mod.EventBus, w: *std.Io.Writer, candidates: []const extraction_mod.ExtractedFact) !ApplyCounts {
+/// 不写知识图谱（2026-12-10 止噪批）：原先把每条兜底事实的**前 48 字节**
+/// 当一个节点、相邻事实连 co_extracted 边——节点内容是记忆行的截断复制品，
+/// 而图谱只写不读，这部分只贡献孤立节点。
+fn storeCandidates(mem: *memory_mod.MemorySystem, bus: ?*task_mod.EventBus, w: *std.Io.Writer, candidates: []const extraction_mod.ExtractedFact, origin_ms: ?i64) !ApplyCounts {
     const alloc = mem.allocator;
     var counts = ApplyCounts{};
     if (candidates.len == 0) return counts;
-    const target = @min(math_mod.condensationTarget(candidates.len), candidates.len);
-    const order = try alloc.alloc(usize, candidates.len);
+    // 入库前过滤放在 φ **之前**（2026-12-11 审查修正）：先筛掉不值长记的，再按
+    // 重要度取前 target 条。放在后面的话，噪声会先占掉 φ 的名额，正经的技术
+    // 事实还没轮到被评判就被挤掉了。
+    var kept: std.ArrayList(extraction_mod.ExtractedFact) = .empty;
+    defer kept.deinit(alloc);
+    for (candidates) |f| {
+        if (!worthStoringAs(f.content, f.from_user, &counts)) continue;
+        kept.append(alloc, f) catch break;
+    }
+    const live = kept.items;
+    if (live.len == 0) {
+        w.writeAll(filteredNote(counts.filtered)) catch {};
+        return counts;
+    }
+    const target = @min(math_mod.condensationTarget(live.len), live.len);
+    const order = try alloc.alloc(usize, live.len);
     defer alloc.free(order);
     for (order, 0..) |*v, i| v.* = i;
     const ByImportance = struct {
@@ -1240,7 +1645,7 @@ fn storeCandidates(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.Knowledg
             return a < b; // 重要度相同：先出现的在前（结果确定）
         }
     };
-    std.sort.pdq(usize, order, ByImportance{ .c = candidates }, ByImportance.lessThan);
+    std.sort.pdq(usize, order, ByImportance{ .c = live }, ByImportance.lessThan);
     const picked = order[0..target];
     std.sort.pdq(usize, picked, {}, comptime std.sort.asc(usize));
 
@@ -1250,30 +1655,26 @@ fn storeCandidates(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.Knowledg
     var idx = FactIndex{ .arena = arena.allocator() };
     var stored: usize = 0;
     var merged: usize = 0;
-    var last_node_id: ?i64 = null;
     for (picked) |i| {
-        const f = candidates[i];
-        const outcome = storeFact(mem, factTier(mem, f.fact_type, false), factEntry(f, util_time.nowMillis()), &idx) catch {
+        const f = live[i];
+        var entry = factEntry(f, origin_ms orelse util_time.nowMillis());
+        // 对一份存档跑兜底时（放弃 / 挤出）：这份存档的时间只当"学到的日期"
+        // ——它决定这条说法比不比得上后来的一次推翻（见 storeFact）；更新时间
+        // 仍是现在，否则一个月前的存档兜底入库的行立刻成了清理候选。
+        if (origin_ms != null) entry.updated_at = util_time.nowMillis();
+        const outcome = storeFact(mem, factTier(mem, f.fact_type, false), entry, &idx) catch {
             counts.write_failed += 1;
             continue;
         };
         switch (outcome) {
             .inserted => stored += 1,
             .merged => merged += 1,
-        }
-
-        // Semantic tier: mirror the stored fact as a graph node.
-        if (kg) |g| {
-            if (g.addNode(f.content[0..@min(48, f.content.len)], entityTypeForFact(f.fact_type), @tagName(f.fact_type)) catch null) |nid| {
-                if (last_node_id) |prev| {
-                    g.addEdge(prev, nid, "co_extracted", 0.618) catch {};
-                }
-                last_node_id = nid;
-            }
+            .stale_statement => counts.stale_statements += 1, // 被推翻过的旧说法原句、又不比推翻晚：不恢复
         }
     }
     counts.stored = stored;
     counts.merged = merged;
+    if (stored + merged > 0) landed_batches += 1;
     if (stored > 0) {
         var note_buf: [48]u8 = undefined;
         var fail_buf: [64]u8 = undefined;
@@ -1287,14 +1688,18 @@ fn storeCandidates(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.Knowledg
         var fail_buf: [64]u8 = undefined;
         try w.print("  Keyword extraction found {d} candidate(s){s}.\n", .{ counts.write_failed, writeFailureNote(counts.write_failed, &fail_buf) });
     }
+    w.writeAll(filteredNote(counts.filtered)) catch {};
+    w.writeAll(staleNote(counts.stale_statements)) catch {};
     return counts;
 }
 
 // ─── 关键词兜底的另一个文本源：存档转录（放弃模型提取时用，复审 N-c）────
 
-const TranscriptBlock = struct { role: []const u8, text: []const u8 };
+/// `notes`：这一块是会话笔记（模型自写的决定 / 已确认事实 / 下一步），不是
+/// 助手的发言——关键词兜底扫用户发言和笔记，不扫助手发言。
+const TranscriptBlock = struct { role: []const u8, text: []const u8, notes: bool = false };
 
-const TranscriptLine = enum { user, assistant, tool, continuation };
+const TranscriptLine = enum { user, assistant, notes, tool, signals, continuation };
 
 /// 转录一行的类别。行首标签见 renderExtractionTranscript：`[user] …`、
 /// `[assistant] …` 是发言；`[… ] calls tool …`、`[tool result] …`、
@@ -1313,8 +1718,9 @@ fn transcriptLineKind(line: []const u8) TranscriptLine {
     if (std.mem.eql(u8, label, "assistant")) {
         return if (std.mem.startsWith(u8, rest, " calls tool ")) .tool else .assistant;
     }
-    // 笔记段的段头："[assistant notes — the decisions, …]"，也算助手发言。
-    if (std.mem.startsWith(u8, label, "assistant notes")) return .assistant;
+    // 笔记段的段头："[assistant notes — the decisions, …]"。
+    if (std.mem.startsWith(u8, label, "assistant notes")) return .notes;
+    if (std.mem.startsWith(u8, label, "session signals")) return .signals;
     if (std.mem.eql(u8, label, "tool result") or std.mem.eql(u8, label, "tool error")) return .tool;
     return .continuation;
 }
@@ -1324,6 +1730,7 @@ fn transcriptLineKind(line: []const u8) TranscriptLine {
 fn nextTranscriptBlock(text: []const u8, from: *usize) ?TranscriptBlock {
     var i = from.*;
     var role: ?[]const u8 = null;
+    var in_notes: bool = false;
     var start: usize = 0;
     while (i < text.len) {
         const nl = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
@@ -1333,20 +1740,29 @@ fn nextTranscriptBlock(text: []const u8, from: *usize) ?TranscriptBlock {
             .continuation => {
                 // 多行正文的后续行：属于当前块；当前没有块就是开头的半截行。
             },
-            .user, .assistant => {
+            .user, .assistant, .notes => {
                 if (role) |r| {
                     // 新的一条发言：上一块到此为止（不含行尾的换行）。
                     from.* = i;
-                    return .{ .role = r, .text = text[start .. i - 1] };
+                    return .{ .role = r, .text = text[start .. i - 1], .notes = in_notes };
                 }
                 role = if (kind == .user) "user" else "assistant";
+                in_notes = kind == .notes;
                 const label_end = std.mem.indexOfScalar(u8, line, ']').? + 2; // "] " 之后
                 start = i + @min(label_end, line.len);
             },
             .tool => {
                 if (role) |r| {
                     from.* = i;
-                    return .{ .role = r, .text = text[start .. i - 1] };
+                    return .{ .role = r, .text = text[start .. i - 1], .notes = in_notes };
+                }
+            },
+            // 会话信号段（退出时附在转录尾部的计数）：不是谁的发言——结束当前
+            // 块；它后面的行都是没有块头的 continuation，自然被跳过。
+            .signals => {
+                if (role) |r| {
+                    from.* = i;
+                    return .{ .role = r, .text = text[start .. i - 1], .notes = in_notes };
                 }
             },
         }
@@ -1358,13 +1774,14 @@ fn nextTranscriptBlock(text: []const u8, from: *usize) ?TranscriptBlock {
     while (end > start and text[end - 1] == '\n') end -= 1;
     var body = text[start..end];
     while (body.len > 0 and (body[0] == '\n' or body[0] == ' ')) body = body[1..];
-    return .{ .role = r, .text = body };
+    return .{ .role = r, .text = body, .notes = in_notes };
 }
 
 /// 对一份存档转录跑关键词兜底（不需要模型）。模型提取被放弃时用——与同步档
 /// "LLM 失败 → 关键词"同一口径；此前延迟档放弃后这份会话什么都不会留下，
 /// 提示里却写着"关键词兜底"。返回入库结果；写不出提示行也照常入库。
-fn keywordFallbackFromTranscript(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.KnowledgeGraph, bus: ?*task_mod.EventBus, w: ?*std.Io.Writer, transcript: []const u8) ?ApplyCounts {
+fn keywordFallbackFromTranscript(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.KnowledgeGraph, bus: ?*task_mod.EventBus, w: ?*std.Io.Writer, transcript: []const u8, origin_ms: ?i64) ?ApplyCounts {
+    _ = kg; // 兜底事实不写图谱（见 storeCandidates）
     const alloc = mem.allocator;
     var candidates: std.ArrayList(extraction_mod.ExtractedFact) = .empty;
     defer freeCandidates(alloc, &candidates);
@@ -1372,19 +1789,16 @@ fn keywordFallbackFromTranscript(mem: *memory_mod.MemorySystem, kg: ?*knowledge_
     defer engine.deinit();
     var pos: usize = 0;
     while (nextTranscriptBlock(transcript, &pos)) |blk| {
+        // 只扫用户发言和会话笔记；助手的发言跳过（同 collectHistoryCandidates）。
+        if (std.mem.eql(u8, blk.role, "assistant") and !blk.notes) continue;
         collectCandidates(&engine, &candidates, blk.role, blk.text, alloc) catch break;
     }
     var sink: [512]u8 = undefined;
     var sink_writer = std.Io.Writer.fixed(&sink);
     const ww: *std.Io.Writer = w orelse &sink_writer;
-    return storeCandidates(mem, kg, bus, ww, candidates.items) catch null;
+    return storeCandidates(mem, bus, ww, candidates.items, origin_ms) catch null;
 }
 
-/// M4: run a reflection pass over the query window and persist the insight
-/// as a feedback memory. Resets the window.
-/// Ownership: dupes every string it keeps onto the session allocator before the
-/// window slices (cleared right after) are reused; the reflection insight is
-/// owned by the memory system after store. No borrows outlive this call.
 /// Write text with a left margin: `indent` before every line. `at_line_start`
 /// carries the line position ACROSS calls (streaming deltas split lines
 /// mid-chunk) — display only, the stored text stays raw.
@@ -1405,29 +1819,14 @@ pub fn writeMarginLines(w: *std.Io.Writer, s: []const u8, indent: []const u8, at
     }
 }
 
-/// Drop the reflection window (shared by the actionable and clean paths).
-/// pub（修复批复审 I-2）：对话边界收尾（closeConversation）要清掉被换走
-/// 对话的反思窗口——窗口里留着旧查询会污染下一段对话的失败率。
-pub fn resetReflectionWindow(
-    window_queries: *std.ArrayList([]u8),
-    window_tools: *u32,
-    window_errors: *u32,
-    alloc: std.mem.Allocator,
-) void {
-    for (window_queries.items) |q| alloc.free(q);
-    window_queries.clearRetainingCapacity();
+/// 对话边界收尾（closeConversation）：清掉被换走那段对话的工具 / 报错
+/// 计数——留着旧数字会污染 /diagnose 对下一段对话的判断。（原
+/// resetReflectionWindow：反思引擎 2026-12-11 并入提取后只剩这两个计数。）
+pub fn resetToolWindow(window_tools: *u32, window_errors: *u32) void {
     window_tools.* = 0;
     window_errors.* = 0;
 }
 
-/// Reflection LLM call under a hard deadline: a hung gateway must not
-/// stall the exit (or the prompt). Safety contract for the abandon path:
-///   · Shared lives on the HEAP — a detached worker keeps writing to it
-///     after this frame returns (a stack Shared was a dangling-frame write).
-///   · queries are duped up front — the caller's window list can be freed
-///     while a slow worker is still copying them.
-///   · on timeout the worker, the Shared block and the dupes are all
-///     abandoned (leak with the process) — never freed under a live worker.
 /// Snapshot of everything a background LLM worker needs to build its OWN
 /// provider — values copied at dispatch time so settings hot-reloads and
 /// model switches cannot dangle under a running worker.
@@ -1438,7 +1837,7 @@ const BackgroundLlmConfig = struct {
     base_url: ?[]u8 = null,
     ollama_host: []u8,
     /// 辅助调用的推理强度（effort.auxEffort：一律 low；null = 不发参数）。
-    /// 提取 / 反思 / 质量门这类结构化小调用不带它时，思考型模型会把整份
+    /// 提取这类结构化小调用不带它时，思考型模型会把整份
     /// 输出预算烧在推理上——2026-12-10 实测 glm-5.3：2048 的上限回来 2045
     /// 个思考 token、正文只有 `{"`（high 档同样截断）；带 low 后 0 思考、
     /// 7 秒出全量。
@@ -1488,90 +1887,6 @@ pub fn backgroundLlmConfig(alloc: std.mem.Allocator, switcher: *ModelSwitcher) ?
     };
 }
 
-/// Dispatch the background reflection (fire-and-forget; results arrive in
-/// the inbox and are drained at the next prompt).
-fn dispatchBackgroundReflection(
-    alloc: std.mem.Allocator,
-    queries: []const []const u8,
-    cfg: BackgroundLlmConfig,
-    trigger_name: []const u8,
-    quality: f64,
-) void {
-    const t0 = util_time.nowMillis();
-    // deep-copy queries (the window resets as soon as we return)
-    const qs = alloc.alloc([:0]u8, queries.len) catch {
-        cfg.deinit(alloc);
-        return;
-    };
-    var filled: usize = 0;
-    for (queries) |q| {
-        // 0.17 has no dupeZ, and dupe(..)[0..len:0] PANICS at runtime —
-        // the sentinel check reads past the slice (crashed the 10th-turn
-        // reflection dispatch). Allocate len+1, copy, NUL-terminate.
-        const buf = alloc.alloc(u8, q.len + 1) catch break;
-        @memcpy(buf[0..q.len], q);
-        buf[q.len] = 0;
-        qs[filled] = buf[0..q.len :0];
-        filled += 1;
-    }
-    if (filled < queries.len) {
-        for (qs[0..filled]) |d| alloc.free(d);
-        alloc.free(qs);
-        cfg.deinit(alloc);
-        return;
-    }
-    reflect_inflight = true;
-    const t = std.Thread.spawn(.{}, reflectWorkerOwned, .{ alloc, qs, cfg, trigger_name, quality, t0 }) catch {
-        reflect_inflight = false;
-        for (qs) |d| alloc.free(d);
-        alloc.free(qs);
-        cfg.deinit(alloc);
-        return;
-    };
-    t.detach(); // single-flight flag is cleared by the worker itself
-}
-
-/// Thin adapter: owns the config snapshot alongside reflectWorker.
-fn reflectWorkerOwned(alloc: std.mem.Allocator, queries: [][:0]u8, cfg: BackgroundLlmConfig, trigger_name: []const u8, quality: f64, t0: i64) void {
-    defer cfg.deinit(alloc);
-    reflectWorker(alloc, queries, cfg.backend, cfg.model, cfg.api_key, cfg.base_url, cfg.ollama_host, cfg.effort, trigger_name, quality, t0);
-}
-
-/// Drain finished background reflections on the MAIN thread: store as
-/// .feedback memory (SQLite stays main-thread) and print the arrival.
-pub fn drainReflectionInbox(alloc: std.mem.Allocator, mem: ?*memory_mod.MemorySystem, bus: ?*task_mod.EventBus, w: *std.Io.Writer) void {
-    if (!reflect_inbox_init) return;
-    while (reflect_inbox.pop()) |out| {
-        defer {
-            alloc.free(out.insights);
-            alloc.destroy(out);
-        }
-        if (mem == null) continue;
-        if (reflectionIsDuplicate(mem.?, out.insights)) {
-            logger.info("reflection: background llm insight near-duplicate — store skipped", .{});
-            var r_tb: [24]u8 = undefined;
-            std.Io.Writer.print(w, "  [Reflection+ {s}] {s}\n", .{ util_time.writeElapsed(&r_tb, out.elapsed_ms, .precise), out.insights }) catch {};
-            continue;
-        }
-        const name = "reflection (background llm)";
-        const now = util_time.nowMillis();
-        mem.?.store(.{
-            .id = injection_mod.memoryId(out.insights, "reflection"),
-            .mem_type = .feedback,
-            .name = name,
-            .description = out.trigger_name,
-            .content = out.insights,
-            .access_count = 0,
-            .created_at = now,
-            .updated_at = now,
-        }) catch {};
-        logger.info("reflection: background llm insight stored ({d}ms)", .{out.elapsed_ms});
-        if (bus) |b| b.emit(.{ .reflection_produced = .{ .quality = @floatCast(out.quality), .background = true } });
-        var r_tb: [24]u8 = undefined;
-        std.Io.Writer.print(w, "  [Reflection+ {s}] {s}\n", .{ util_time.writeElapsed(&r_tb, out.elapsed_ms, .precise), out.insights }) catch {};
-    }
-}
-
 pub const MemoryDecayCtx = struct {
     mem: ?*memory_mod.MemorySystem,
     /// 本会话是否已经注入过记忆。清理以"30 天没更新"为候选、靠注入续期
@@ -1616,6 +1931,8 @@ pub fn memoryDecayTask(opaque_ctx: ?*anyopaque) anyerror!void {
             logger.warning("memory decay in the {s} store failed: {}", .{ @tagName(st.tier), e });
         };
     }
+    // 清理可能删了行：只读快照（tools/memory_search.zig）下次在提示符处重建。
+    ms.changes += 1;
 }
 
 /// 一个库的清理：候选 = 30 天没更新、非 user 类、没置顶的条目，按
@@ -1663,6 +1980,26 @@ fn decayStore(st: *memory_mod.episodic.EpisodicStore, a: std.mem.Allocator, befo
 pub var last_graph_scan: ?knowledge_graph.KnowledgeGraph.GraphHealth = null;
 pub var last_graph_scan_at: i64 = 0;
 
+/// 向量索引对版（2026-12-11 审查）：库里的向量不是按现在的嵌入算法算的，就把
+/// 两层库的行向量整张重建（启动时、主线程调用一次；≤1000 行，很快）。返回
+/// 重建了几条。
+pub fn reindexVectorsIfNeeded(ms: *memory_mod.MemorySystem) usize {
+    var n: usize = 0;
+    var si: usize = 0;
+    while (ms.nthStore(si)) |st| : (si += 1) {
+        if (vec_dedup.indexIsCurrent(st.db)) continue;
+        vec_dedup.clearIndex(st.db);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const rows = st.retrieveAllArena(arena.allocator()) catch continue;
+        for (rows) |r| vec_dedup.indexMemory(st.db, r.id, r.content);
+        vec_dedup.markIndexCurrent(st.db);
+        logger.info("memory: vector index rebuilt for the {s} store ({d} rows) — embedding algorithm changed", .{ @tagName(st.tier), rows.len });
+        n += rows.len;
+    }
+    return n;
+}
+
 pub fn runGraphScan(kg: ?*knowledge_graph.KnowledgeGraph) void {
     const g = kg orelse return;
     if (last_graph_scan) |*h| h.deinit(allocator);
@@ -1701,9 +2038,39 @@ pub const HealthCtx = struct {
     est_tokens: *std.atomic.Value(u32),
     /// Dedup: print only when the failing-rule signature CHANGES — the
     /// same warning every 60s used to stack into noise walls.
-    last_warn_count: usize = std.math.maxInt(usize),
-    last_warn_first: []const u8 = "",
+    /// 上一次检查没过的规则（规则表顺序；前 last_warn_n 个）。规则表是编译期的，
+    /// 不会超过 MAX_RULES。`warn_seen` = 上一次检查有规则没过。
+    /// 2026-12-11 审查：原先只比"条数 + 第一条"——两条都没过、换成另一条时
+    /// 条数与第一条都没变，新的事故不提示、不计数。
+    last_warn_ids: [runtime_monitor.MAX_RULES][]const u8 = @splat(""),
+    last_warn_n: usize = 0,
+    warn_seen: bool = false,
+    /// 记忆系统（2026-12-11 给监控喂真数据）：条数随查随取；库完整性每
+    /// INTEGRITY_INTERVAL_MS 查一次——integrity_check 不是白拿的。null = 记忆
+    /// 不可用，存储完整性规则照旧喂 true。
+    mem: ?*memory_mod.MemorySystem = null,
+    last_integrity_at: i64 = 0,
+    last_integrity_ok: bool = true,
+    /// 上一次检查时事件环里的子代理成败累计：任务健康规则看的是**两次检查
+    /// 之间**的成败（一次事故只在那一次检查里没过），不是整段对话的累计——
+    /// 否则开头失败过一次，后面每一分钟都报"任务失败率过高"。
+    last_sub_ok: u32 = 0,
+    last_sub_failed: u32 = 0,
+    /// 网络类 LLM 失败（超时 / 连接被拒 / 被重置）的计数，每次检查 swap 清零。
+    llm_neterrs: ?*std.atomic.Value(u32) = null,
 };
+
+pub const INTEGRITY_INTERVAL_MS: i64 = 10 * 60 * 1000;
+
+/// 这次没过的规则与上一次记下的是不是同一组。规则按表顺序产出，顺序确定，
+/// 按序逐个比即可。
+pub fn warnSetChanged(prev: []const []const u8, failures: []const runtime_rules.FailedCheck) bool {
+    if (prev.len != failures.len) return true;
+    for (prev, failures) |p, f| {
+        if (!std.mem.eql(u8, p, f.rule_id)) return true;
+    }
+    return false;
+}
 
 /// P3 cron task: runtime monitor checks on the main thread. The api-rate
 /// signal is the LLM-call delta since the previous check (~1/min at the
@@ -1712,110 +2079,89 @@ pub const HealthCtx = struct {
 pub fn healthCheckTask(opaque_ctx: ?*anyopaque) anyerror!void {
     const hc: *HealthCtx = @ptrCast(@alignCast(opaque_ctx orelse return));
     const calls = hc.llm_calls.swap(0, .monotonic);
+    // 真数据（2026-12-11，监控此前在这几项上喂的是常量、规则永远"通过"）：
+    //   · 子代理扇出的成败——事件环里的累计，取**自上一次检查以来**的增量
+    //     （agent_dispatch 每次扇出发 task_completed / task_failed；用户取消
+    //     不算失败；/clear 清环后累计回落，增量按 0 算）；
+    //   · 记忆条数、库完整性——记忆系统（两层库；完整性 10 分钟一次，查不
+    //     成——库忙——就沿用上一次的结论，不把"忙"报成"坏了"）。
+    var sig: task_mod.EventBus.Signals = .{};
+    hc.bus.summarize(&sig);
+    const sub_ok_total = sig.subagent_ok;
+    const sub_failed_total = sig.subagent_failed;
+    const sub_failed = sub_failed_total -| hc.last_sub_failed;
+    const sub_total = (sub_ok_total + sub_failed_total) -| (hc.last_sub_ok + hc.last_sub_failed);
+    hc.last_sub_ok = sub_ok_total;
+    hc.last_sub_failed = sub_failed_total;
+    var entry_count: usize = 0;
+    if (hc.mem) |ms| {
+        entry_count = ms.episodic_mem.count();
+        if (ms.user_mem) |*um| entry_count += um.count();
+        const now = util_time.nowMillis();
+        if (now - hc.last_integrity_at >= INTEGRITY_INTERVAL_MS) {
+            hc.last_integrity_at = now;
+            // 两层库各查各的，结论按最坏的定：有一层损坏 → 损坏；都没损坏、
+            // 至少一层查成了 → 完好；全都没查成（库忙）→ 沿用上一次的结论。
+            // （第二轮审查：原先一个布尔把"这层没查成"盖掉了——用户层报了损坏，
+            // 10 分钟后它只是忙，就被项目层的 ok 覆盖成"完好"。）
+            var corrupt = false;
+            var checked: usize = 0;
+            for ([_]?*database_mod.Database{ ms.db, if (ms.user_mem) |*um| um.db else null }) |maybe_db| {
+                const db = maybe_db orelse continue;
+                switch (db.integrityStatus() catch database_mod.Database.Integrity.unknown) {
+                    .ok => checked += 1,
+                    .corrupt => {
+                        checked += 1;
+                        corrupt = true;
+                    },
+                    .unknown => {}, // 这次没查成：不动结论
+                }
+            }
+            if (checked > 0) hc.last_integrity_ok = !corrupt;
+        }
+    }
     hc.monitor.updateContext(.{
         .memory_used_bytes = 0, // RSS not cheaply readable; rule idles
         .memory_limit_bytes = 100 * 1024 * 1024,
-        .memory_entry_count = 0,
+        .memory_entry_count = entry_count,
         .api_calls_last_minute = calls,
         .api_rate_limit = 60,
         .api_rate_limited_count = hc.llm_429s.swap(0, .monotonic),
-        .db_integrity_ok = true,
+        .db_integrity_ok = hc.last_integrity_ok,
         .current_tokens = hc.est_tokens.load(.monotonic),
         // The real context WINDOW for the live model (e.g. glm-5.3 →
         // 131072), not the response cap.
         .max_tokens = llm.provider.contextEstimate(hc.switcher.modelName(), hc.switcher.backend),
-        .task_failed_count = 0,
-        .task_total_count = 0,
-        .network_timeout_count = 0,
-        .active_tasks = 0,
+        .task_failed_count = sub_failed,
+        .task_total_count = sub_total,
+        .network_timeout_count = if (hc.llm_neterrs) |n| n.swap(0, .monotonic) else 0,
+        .active_tasks = 0, // 在飞任务数没有便宜的读法；规则未启用
         .max_concurrent_tasks = 4,
     });
+    hc.monitor.noteCheck();
     var failures: std.ArrayList(runtime_rules.FailedCheck) = .empty;
     defer failures.deinit(allocator);
     try hc.monitor.runChecks(&failures);
-    if (failures.items.len > 0) {
-        const changed = failures.items.len != hc.last_warn_count or
-            !std.mem.eql(u8, failures.items[0].rule_id, hc.last_warn_first);
-        if (changed) {
-            hc.last_warn_count = failures.items.len;
-            hc.last_warn_first = failures.items[0].rule_id;
-            // Through the RegionWriter: lands ABOVE the live region when
-            // the check drains mid-turn (line-atomic), verbatim at the
-            // prompt — a bare write here smeared the persistent input
-            // row whenever the drain raced an active turn.
-            std.Io.Writer.print(hc.ow, "\x1b[2m  [monitor] {d} runtime warning(s) — {s}\x1b[0m\n", .{ failures.items.len, failures.items[0].message }) catch {};
-            std.Io.File.Writer.flush(hc.file_writer) catch {};
-        }
-        // Events flow regardless (π ring feeds reflection) — only the
-        // print is deduped.
-        hc.bus.emit(.{ .resource_warning = .{ .failed_checks = @intCast(failures.items.len) } });
-    } else {
-        hc.last_warn_count = 0;
-        hc.last_warn_first = "";
+    if (failures.items.len == 0) {
+        hc.warn_seen = false;
+        hc.last_warn_n = 0;
+        return;
     }
-}
-
-/// Reflection-store near-duplicate gate (mirrors the extraction T2.3
-/// gate): jaccard > 0.8 against any recent stored memory rejects the
-/// store. The extraction path always had this gate; the reflection paths
-/// didn't, so repeated LLM insights about similar patterns piled up
-/// unbounded. Side benefit: an identical canned text no longer refreshes
-/// its own updated_at, so the e-decay actually gets to age it.
-fn reflectionIsDuplicate(mem: *memory_mod.MemorySystem, insight: []const u8) bool {
-    const entries = mem.episodic_mem.retrieveRecent(20) catch return false;
-    defer mem.episodic_mem.freeEntries(entries);
-    for (entries) |e| {
-        if (jaccardTokens(e.content, insight) > 0.8) return true;
-    }
-    // ② 语义查重（sqlite-vec）：字符串 Jaccard 只能抓同词重复——同一
-    // 件事的两种说法要向量 KNN 才认得。近 20 条之外的旧记忆也在射程。
-    return vec_dedup.isSemanticDup(mem.db, insight);
-}
-
-/// T3.2 (as-designed): background reflection result, handed from the
-/// worker to the main thread via a bounded MPSC — the main thread owns
-/// all SQLite writes (THREADSAFE=0) and all printing.
-/// P5 洞察质量门：启发式洞察（罐头文案）入库前的最后一道校验——
-/// provider 可达时问一次 LLM「真经验还是误诊」，只认 yes/no。
-/// 返回 null = 无法判定（网关错误/答非所问）→ fail-open 照常入库；
-/// 关闭路径与 flash 档不付这个往返（调用方门控）。
-fn parseInsightVerdict(reply: []const u8) ?bool {
-    var lower_buf: [64]u8 = undefined;
-    const n = @min(reply.len, lower_buf.len);
-    const lower = std.ascii.lowerString(lower_buf[0..n], reply[0..n]);
-    const yes = std.mem.indexOf(u8, lower, "yes");
-    const no = std.mem.indexOf(u8, lower, "no");
-    if (yes == null and no == null) return null;
-    if (yes != null and no != null) return yes.? < no.?;
-    return yes != null;
-}
-
-pub fn insightPassesGate(alloc: std.mem.Allocator, prov: llm.Provider, insight: []const u8, effort: ?llm.provider.ReasoningEffort) ?bool {
-    var prompt: std.ArrayList(u8) = .empty;
-    defer prompt.deinit(alloc);
-    prompt.appendSlice(alloc,
-        \\Judge this session insight: is it a genuine, durable lesson — or a misdiagnosis of normal/deliberate activity (e.g. planned timeouts, user-driven retries)? Answer ONLY "yes" (keep) or "no" (reject).
-        \\Insight:
-    ) catch return null;
-    prompt.appendSlice(alloc, insight) catch return null;
-
-    const sys_blocks = alloc.alloc(llm.ContentBlock, 1) catch return null;
-    defer alloc.free(sys_blocks);
-    sys_blocks[0] = .{ .text = "You are a strict memory curator. One word answers only." };
-    const user_blocks = alloc.alloc(llm.ContentBlock, 1) catch return null;
-    defer alloc.free(user_blocks);
-    user_blocks[0] = .{ .text = prompt.items };
-    const msgs = [_]llm.Message{
-        .{ .role = .system, .content = sys_blocks, .timestamp = util_time.nowMillis() },
-        .{ .role = .user, .content = user_blocks, .timestamp = util_time.nowMillis() },
-    };
-    var resp = prov.complete(&msgs, .{ .max_tokens = 8, .temperature = 0.0, .reasoning_effort = effort }) catch return null;
-    defer resp.free(alloc);
-    for (resp.content) |b| {
-        if (b != .text) continue;
-        return parseInsightVerdict(b.text);
-    }
-    return null;
+    if (hc.warn_seen and !warnSetChanged(hc.last_warn_ids[0..hc.last_warn_n], failures.items)) return; // 同一件事故的后续 tick：不重复提示、不重复计数、不重复发事件
+    hc.warn_seen = true;
+    hc.last_warn_n = @min(failures.items.len, runtime_monitor.MAX_RULES);
+    for (hc.last_warn_ids[0..hc.last_warn_n], failures.items[0..hc.last_warn_n]) |*dst, f| dst.* = f.rule_id;
+    const needs_user = hc.monitor.noteFailures(&failures);
+    // Through the RegionWriter: lands ABOVE the live region when
+    // the check drains mid-turn (line-atomic), verbatim at the
+    // prompt — a bare write here smeared the persistent input
+    // row whenever the drain raced an active turn.
+    std.Io.Writer.print(hc.ow, "\x1b[2m  [monitor] {d} runtime warning(s) — {s}\x1b[0m\n", .{ failures.items.len, failures.items[0].message }) catch {};
+    std.Io.File.Writer.flush(hc.file_writer) catch {};
+    // 环的读者是退出存档的会话信号（sessionSignalsText）：按**事故**计——告警
+    // 几次（每次带没过的规则）、其中几次是要人介入的（critical / error 级）。
+    hc.bus.emit(.{ .resource_warning = .{ .failed_checks = @intCast(@min(failures.items.len, 255)) } });
+    if (needs_user) hc.bus.emit(.user_intervention_needed);
 }
 
 /// 退出期提取（2026-11-10 定纲重设计）：默认 **0 = 延迟档**——退出只做
@@ -1841,6 +2187,39 @@ pub fn llmExtractionPossible(cfg: ?BackgroundLlmConfig) bool {
     return c.api_key != null or c.backend == .ollama;
 }
 
+/// 会话信号段的段头（见 sessionSignalsText）。
+pub const SIGNALS_HEAD = "[session signals — automatic counts of what went wrong in this session; use them only as hints for lesson_learned]\n";
+
+/// 事件环的读者（2026-12-11）：退出存档时把这一会儿**出过的问题**写进转录
+/// 尾部——教训提取只看对话，看不到"工具报错了 40 次""思考三次吃光预算"
+/// "用户打断了两次"这些计数。只收异常：什么都没出过错就不写这一段（"提取
+/// 有用的，不是什么都提取"）。例行事件（提问开始 / 结束、记忆更新…）不进。
+pub fn sessionSignalsText(alloc: std.mem.Allocator, bus: ?*task_mod.EventBus, monitor: ?*runtime_monitor.RuntimeMonitor) ?[]u8 {
+    const b = bus orelse return null;
+    var sig: task_mod.EventBus.Signals = .{};
+    b.summarize(&sig);
+    if (!sig.any()) return null;
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    w.writeAll(SIGNALS_HEAD) catch return null;
+    if (sig.tool_errors > 0) w.print("- tool errors: {d}\n", .{sig.tool_errors}) catch return null;
+    if (sig.subagent_failed > 0) w.print("- subagent jobs: {d} of {d} failed\n", .{ sig.subagent_failed, sig.subagent_ok + sig.subagent_failed }) catch return null;
+    if (sig.budget_burned > 0) w.print("- reasoning exhausted the output budget and the request had to be resent: {d} time(s)\n", .{sig.budget_burned}) catch return null;
+    if (sig.user_concerns > 0) w.print("- the user interrupted the assistant mid-generation (Esc): {d} time(s)\n", .{sig.user_concerns}) catch return null;
+    if (sig.health_warnings > 0) {
+        w.print("- runtime warnings from the periodic health checks: {d} (", .{sig.health_warnings}) catch return null;
+        if (monitor) |m| {
+            if ((m.warnSummary(w, 4) catch 0) == 0) w.writeAll("rule names unavailable") catch return null;
+        } else w.writeAll("rule names unavailable") catch return null;
+        w.writeAll(")") catch return null;
+        if (sig.intervention_needed > 0) w.print("; in {d} of them a critical/error-level rule failed and the user's attention was needed", .{sig.intervention_needed}) catch return null;
+        w.writeAll("\n") catch return null;
+    }
+    var list = aw.toArrayList();
+    return list.toOwnedSlice(alloc) catch null;
+}
+
 /// 会话结束的记忆收尾——/quit、Ctrl-D、/clear、/resume 的调用点共用一份决策
 /// （2026-11-27 记忆修复批次 #1；此前各处各抄一份）。
 ///
@@ -1863,12 +2242,15 @@ pub fn sessionEndExtraction(
     io: std.Io,
     cfg: ?BackgroundLlmConfig,
     aux_cap: u32,
+    monitor: ?*runtime_monitor.RuntimeMonitor,
 ) void {
     const t0 = util_time.nowMillis();
     const deadline = exitExtractDeadlineMs();
+    // 会话信号（事件环的读者）两档都带：同步档接在提取用的转录末尾。
+    const signals = sessionSignalsText(alloc, bus, monitor);
+    defer if (signals) |sg| alloc.free(sg);
     if (deadline > 0) {
-        extractSessionMemoriesBounded(mem, kg, history, bus, w, file_writer, alloc, cfg, aux_cap, deadline);
-        logger.info("session extraction: {d}ms", .{util_time.nowMillis() - t0});
+        extractSessionMemoriesBounded(mem, kg, history, bus, w, file_writer, alloc, cfg, aux_cap, deadline, signals orelse "");
         return;
     }
     const possible = llmExtractionPossible(cfg);
@@ -1885,8 +2267,9 @@ pub fn sessionEndExtraction(
             ArchiveNote.keyword_failed;
     }
     // 先存档、**成功之后**才给新存档腾位置（第三轮复审 N7：此前先挤后写，
-    // 落盘失败时等于白挤一份）。
-    const result = deferSessionExtraction(alloc, io, history.items, w, note);
+    // 落盘失败时等于白挤一份）。存档尾部带会话信号（事件环的读者，2026-12-11）：
+    // 这一段对话里出过的问题的计数——只收异常，没出过错就没有这一段。
+    const result = deferSessionExtraction(alloc, io, history.items, w, note, signals orelse "");
     if (result == .archived) {
         displacePendingArchives(mem, kg, bus, w, alloc, io);
     } else if (result == .failed and possible) {
@@ -1938,6 +2321,10 @@ pub fn retrieveRelated(
     query: []const u8,
     exclude: []const [16]u8,
 ) ?[]u8 {
+    // 太短的提问不检索（2026-12-10）：「好的」「继续」「看一下」这类一句话应答
+    // 的向量只由几个通用二元组构成，跟库里不相干的条目也能过 0.20 的线——
+    // 召回的是噪声，命中的还会计入续期。4 个汉字 / 约两个英文词以下不查。
+    if (std.mem.trim(u8, query, " \t\r\n").len < injection_mod.RELATED_MIN_QUERY_BYTES) return null;
     // 两层一起查（续批 #21）：跨项目的偏好和本项目的记忆同一个口径召回。
     const entries = ms.retrieveTiersArena(arena, 1000) catch return null;
     if (entries.len == 0) return null;
@@ -1951,8 +2338,8 @@ pub fn retrieveRelated(
 
 // ─── 延迟提取（2026-11-10 定纲：退出零 LLM 等待） ─────────────────────
 // 旧同步路径的两个实证问题：①glm 推理模型对 JSON 提取任务常想 >8s，
-//   超时烧满死线后拿到的还是启发式（纯浪费）；②退出时网关慢 → 反思
-//   洞察的质量门（需要 LLM）也被跳过 → 罐头洞察未过门入库（污染）。
+//   超时烧满死线后拿到的还是启发式（纯浪费）；②退出时网关慢 → 当时那套
+//   反思的质量门（需要 LLM）也被跳过 → 罐头洞察未过门入库（污染）。
 // 新架构：退出只做毫秒级动作（启发式 + 转录落盘）；LLM 提取移交下次
 //   启动的分离线程；结果经文件交接（*.reply），主线程在提示符循环收
 //   回并落库（sqlite THREADSAFE=0，DB 写永不出主线程）。
@@ -2053,7 +2440,9 @@ pub const ArchiveResult = enum {
 /// 关键词兜底（没有模型时）——存档上留个 .kw 标记。
 /// 修复批 C7：转录够格但落盘失败不再静默——这条会话的 LLM 记忆会丢，
 /// 用户得知道。
-pub fn deferSessionExtraction(alloc: std.mem.Allocator, io: std.Io, history: []const llm.Message, w: ?*std.Io.Writer, note: ArchiveNote) ArchiveResult {
+/// `signals`：附在存档末尾的会话信号段（sessionSignalsText；没有就传 ""）。
+/// 放在最后——提取按窗口从最新一头往前取，末尾一定在第一个窗口里。
+pub fn deferSessionExtraction(alloc: std.mem.Allocator, io: std.Io, history: []const llm.Message, w: ?*std.Io.Writer, note: ArchiveNote, signals: []const u8) ArchiveResult {
     const transcript = renderExtractionTranscript(alloc, history) catch return .failed;
     defer alloc.free(transcript);
     if (transcript.len < 200) return .skipped; // 空会话不值得排队
@@ -2068,7 +2457,7 @@ pub fn deferSessionExtraction(alloc: std.mem.Allocator, io: std.Io, history: []c
     };
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = std.mem.print(&name_buf, "{s}/{d}.txt", .{ pendingDir(&pd_buf), nextArchiveStem(io, pendingDir(&pd_buf), util_time.nowMillis()) }) catch return .failed;
-    const body = alloc.print("{s}", .{tr}) catch return .failed;
+    const body = alloc.print("{s}{s}", .{ tr, signals }) catch return .failed;
     defer alloc.free(body);
     // 原子落盘(2026-11-22 RCA 场景 6 收尾):退出瞬间崩溃在 truncate+写
     // 中间会留下半截转录,补提解析失败白占 fails 重试配额。
@@ -2090,6 +2479,14 @@ pub fn deferSessionExtraction(alloc: std.mem.Allocator, io: std.Io, history: []c
             .keyword_failed => "  [会话转录已存档——以后配置了模型，可在下次启动时后台补提]\n",
         };
         std.Io.Writer.print(ww, "{s}", .{msg}) catch {};
+        // 健康信号（2026-12-10）：存档在攒、提取却一直在失败时，上面那句
+        // "转入下次启动后台执行"是空话——把积压里的失败情况一并说出来。
+        if (note == .for_model) {
+            const bl = pendingBacklog(alloc, io);
+            if (bl.retrying > 0 or bl.gave_up > 0) {
+                std.Io.Writer.print(ww, "  \x1b[2m[注意：待提取的存档里 {d} 份在网关失败后重试、{d} 份已放弃——记忆提取没有在正常工作，/memory 看积压详情]\x1b[0m\n", .{ bl.retrying, bl.gave_up }) catch {};
+            }
+        }
     }
     return .archived;
 }
@@ -2180,7 +2577,7 @@ fn displacePendingArchives(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.
             if (sidecarName(&b, stem, ".txt")) |tn| {
                 if (dir.readFileAlloc(io, tn, alloc, .limited(PENDING_FILE_LIMIT))) |body| {
                     defer alloc.free(body);
-                    fallback = keywordFallbackFromTranscript(mem, kg, bus, w, body);
+                    fallback = keywordFallbackFromTranscript(mem, kg, bus, w, body, std.fmt.parseInt(i64, stem, 10) catch null);
                 } else |_| {}
             }
         }
@@ -2701,7 +3098,7 @@ fn giveUpPending(
         if (sidecarName(&b, stem, ".txt")) |tn| {
             if (dir.readFileAlloc(io, tn, alloc, .limited(PENDING_FILE_LIMIT))) |body| {
                 defer alloc.free(body);
-                fallback = keywordFallbackFromTranscript(mem, kg, bus, w, body);
+                fallback = keywordFallbackFromTranscript(mem, kg, bus, w, body, std.fmt.parseInt(i64, stem, 10) catch null);
             } else |_| {}
         }
     }
@@ -2743,6 +3140,89 @@ fn giveUpPending(
         "转录读不出或兜底没能完成，存档已放弃";
     const line = std.mem.print(&msg, "  \x1b[2m[上次会话的记忆提取{s}——{s}]\x1b[0m\n", .{ why, outcome }) catch return;
     if (w) |ww| std.Io.Writer.writeAll(ww, line) catch {};
+}
+
+// ─── 记忆健康信号（2026-12-10 第 3 批）─────────────────────────────────
+// 此前完全没有：后台提取在网关 / 传输失败后只写 .retry，积压多少份、卡了
+// 多久、重试了几次都不可见，退出时却照常提示"转入下次启动后台执行"——
+// 2026-11-13 到 12-10 那 27 天零写入就是这样没人发现的。
+
+/// 待提取积压的体检（/memory、启动提示、退出提示共用）。
+pub const PendingBacklog = struct {
+    /// 存档份数（.txt）。
+    archives: usize = 0,
+    /// 最旧一份的存档时间（stem，毫秒时间戳）；没有 → null。
+    oldest_ms: ?i64 = null,
+    /// 在网关 / 传输失败后退避的份数，与其中最大的已重试次数。
+    retrying: usize = 0,
+    max_retries: u64 = 0,
+    /// 入库写失败后退避中的份数。
+    write_held: usize = 0,
+    /// worker 已放弃、等主线程收尾的份数。
+    gave_up: usize = 0,
+};
+
+pub fn pendingBacklog(alloc: std.mem.Allocator, io: std.Io) PendingBacklog {
+    var b = PendingBacklog{};
+    var pdir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var dir = std.Io.Dir.cwd().openDir(io, pendingDir(&pdir_buf), PENDING_OPEN) catch return b;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        if (e.kind != .file) continue;
+        if (std.mem.endsWith(u8, e.name, ".txt")) {
+            b.archives += 1;
+            if (std.fmt.parseInt(i64, e.name[0 .. e.name.len - ".txt".len], 10) catch null) |ms| {
+                if (b.oldest_ms == null or ms < b.oldest_ms.?) b.oldest_ms = ms;
+            }
+        } else if (std.mem.endsWith(u8, e.name, ".retry")) {
+            const st = readPendingRetry(dir, io, alloc, e.name);
+            b.retrying += 1;
+            b.max_retries = @max(b.max_retries, st.count);
+        } else if (std.mem.endsWith(u8, e.name, ".wfails")) {
+            b.write_held += 1;
+        } else if (std.mem.endsWith(u8, e.name, ".gaveup")) {
+            b.gave_up += 1;
+        }
+    }
+    return b;
+}
+
+/// 积压情况的一行说明（英文，与 /memory 其余行一致）；没有积压 → null。
+pub fn backlogLine(buf: []u8, b: PendingBacklog, now: i64) ?[]const u8 {
+    if (b.archives == 0 and b.gave_up == 0) return null;
+    var age_buf: [24]u8 = undefined;
+    const oldest: []const u8 = if (b.oldest_ms) |ms| ageLabel(&age_buf, now - ms) else "?";
+    var rbuf: [96]u8 = undefined;
+    const retry: []const u8 = if (b.retrying > 0)
+        std.mem.print(&rbuf, " · {d} stuck retrying after gateway failures (up to {d} retries)", .{ b.retrying, b.max_retries }) catch ""
+    else
+        "";
+    var wbuf: [48]u8 = undefined;
+    const held: []const u8 = if (b.write_held > 0)
+        std.mem.print(&wbuf, " · {d} held after write failures", .{b.write_held}) catch ""
+    else
+        "";
+    var gbuf: [48]u8 = undefined;
+    const gave: []const u8 = if (b.gave_up > 0)
+        std.mem.print(&gbuf, " · {d} given up", .{b.gave_up}) catch ""
+    else
+        "";
+    return std.mem.print(buf, "extraction backlog: {d} archive(s) waiting for the LLM, oldest {s} ago{s}{s}{s}", .{ b.archives, oldest, retry, held, gave }) catch null;
+}
+
+/// 库里最近一次学到新事实的时间（模型提取的事实行按 created_at 取最大；
+/// 关键词兜底的行 description 也是事实类型，一并算）。空库 → null。
+pub fn lastLearnedAt(ms: *memory_mod.MemorySystem, alloc: std.mem.Allocator) ?i64 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const entries = ms.retrieveTiersArena(arena.allocator(), 1000) catch return null;
+    var latest: ?i64 = null;
+    for (entries) |e| {
+        if (std.meta.stringToEnum(extraction_mod.FactType, e.description) == null) continue;
+        if (latest == null or e.created_at > latest.?) latest = e.created_at;
+    }
+    return latest;
 }
 
 /// 这份存档的入库 / 收尾是否还在写失败的退避期里。
@@ -3021,7 +3501,7 @@ const ExitExtractSlot = struct {
 };
 
 /// LLM 提取跑在分离线程：自建 io + 自建 provider（被放弃的线程绝不碰
-/// 活对象——同 reflectWorker 的生命周期契约），结果字符串由 slot.alloc
+/// 活对象），结果字符串由 slot.alloc
 /// 单独持有，与 provider/io 生命周期无关，主线程可安全接手。
 fn exitExtractWorker(slot: *ExitExtractSlot) void {
     // 先把活干完、把自己的 provider / io 收尾，**最后**才置位：主线程看到
@@ -3092,6 +3572,8 @@ pub fn reapAbandonedExtractions(alloc: std.mem.Allocator) void {
 /// THREADSAFE=0，DB 写永不出主线程）；超时/失败 → 关键词启发式兜底。
 /// cfg 所有权移入 slot：成功/失败由主线程 deinit，超时的登记后被弃表、
 /// 线程收尾后由提示符循环回收。
+/// `signals`：会话信号段（sessionSignalsText；没有就传 ""），接在转录末尾——
+/// 提取从最新一头往前取窗，末尾一定在第一窗里（与延迟档的存档同一位置）。
 pub fn extractSessionMemoriesBounded(
     mem: *memory_mod.MemorySystem,
     kg: ?*knowledge_graph.KnowledgeGraph,
@@ -3103,6 +3585,7 @@ pub fn extractSessionMemoriesBounded(
     cfg: ?BackgroundLlmConfig,
     aux_cap: u32,
     deadline_ms: i64,
+    signals: []const u8,
 ) void {
     const c = cfg orelse {
         extractSessionMemories(mem, kg, history, bus, w) catch {};
@@ -3122,7 +3605,7 @@ pub fn extractSessionMemoriesBounded(
     if (file_writer) |fw| std.Io.File.Writer.flush(fw) catch {};
 
     // 转录在主线程上渲染：之后 worker 只读这份拷贝，不再引用 history。
-    const transcript = renderExtractionTranscript(alloc, history.items) catch {
+    var transcript = renderExtractionTranscript(alloc, history.items) catch {
         var cc = c;
         cc.deinit(alloc);
         extractSessionMemories(mem, kg, history, bus, w) catch {};
@@ -3134,6 +3617,13 @@ pub fn extractSessionMemoriesBounded(
         cc.deinit(alloc);
         extractSessionMemories(mem, kg, history, bus, w) catch {};
         return;
+    }
+    // 会话信号接在转录末尾（拼不出来就不带——信号只是线索，不拦提取）。
+    if (signals.len > 0) {
+        if (alloc.print("{s}{s}", .{ transcript, signals })) |joined| {
+            alloc.free(transcript);
+            transcript = joined;
+        } else |_| {}
     }
     const t0 = util_time.nowMillis();
     const slot = alloc.create(ExitExtractSlot) catch {
@@ -3231,103 +3721,7 @@ fn finishBoundedExtraction(
     alloc.destroy(slot);
 }
 
-
-const ReflectOutcome = struct {
-    insights: []u8, // alloc-owned; freed by the drainer
-    trigger_name: []const u8, // enum tag string (static)
-    quality: f64,
-    elapsed_ms: i64,
-};
-
-pub var reflect_inbox: task_mod.BoundedMPSC(*ReflectOutcome, 4) = undefined;
-pub var reflect_inbox_init = false;
-var reflect_inflight = false; // single-flight: one background reflection at a time
-
-/// Background worker (B-pattern from the io probe): private Threaded io
-/// created AND destroyed on this same thread + a private provider — the
-/// only combination measured stable (shared-io concurrent use asserts in
-/// std.http.Client.deinit; multiple live instances deadlock teardown).
-fn reflectWorker(
-    alloc: std.mem.Allocator,
-    queries: [][:0]u8,
-    backend: llm.BackendType,
-    model: []const u8,
-    api_key: ?[]const u8,
-    base_url: ?[]const u8,
-    ollama_host: []const u8,
-    effort: ?llm.provider.ReasoningEffort,
-    trigger_name: []const u8,
-    quality: f64,
-    t0: i64,
-) void {
-    defer {
-        for (queries) |q| alloc.free(q);
-        alloc.free(queries);
-    }
-    // Lifetime order (probe-verified): provider dies BEFORE its io, and
-    // the io is destroyed on THIS thread (its creator). defers run LIFO:
-    // io deinit registered first → runs last.
-    var io_state = std.Io.Threaded.init(alloc, .{});
-    defer io_state.deinit();
-    const wio = io_state.io();
-    var bg_storage: BgProviderStorage = undefined;
-    const provider: ?llm.Provider = makeBackgroundProviderInto(alloc, wio, backend, model, api_key, base_url, ollama_host, &bg_storage);
-    defer if (provider) |p| p.deinit();
-
-    // Prompt wording kept identical to the retired timeout worker so
-    // insight style stays continuous across the rework.
-    var aw: std.Io.Writer.Allocating = .init(alloc);
-    defer aw.deinit();
-    const pw = &aw.writer;
-    pw.writeAll("Recent queries in this session:\n") catch {
-        reflect_inflight = false;
-        return;
-    };
-    for (queries) |q| pw.print("- {s}\n", .{q}) catch break;
-    pw.writeAll("Summarize the ONE most actionable insight for future sessions (1-3 sentences, specific).") catch {};
-    const prompt = alloc.dupe(u8, aw.written()) catch {
-        reflect_inflight = false;
-        return;
-    };
-    defer alloc.free(prompt);
-    const blocks = [_]llm.ContentBlock{.{ .text = prompt }};
-    const msgs = [_]llm.Message{.{ .role = .user, .content = &blocks, .timestamp = 0 }};
-    var resp = provider.?.complete(&msgs, .{ .max_tokens = 512, .temperature = 0.3, .reasoning_effort = effort }) catch {
-        reflect_inflight = false;
-        return;
-    };
-    defer resp.free(alloc);
-    var text: []const u8 = "";
-    for (resp.content) |b| switch (b) {
-        .text => |t| if (t.len > 0) {
-            text = t;
-            break;
-        },
-        else => {},
-    };
-    const owned = alloc.dupe(u8, text) catch {
-        reflect_inflight = false;
-        return;
-    };
-    const out = alloc.create(ReflectOutcome) catch {
-        alloc.free(owned);
-        reflect_inflight = false;
-        return;
-    };
-    out.* = .{
-        .insights = owned,
-        .trigger_name = trigger_name,
-        .quality = quality,
-        .elapsed_ms = util_time.nowMillis() - t0,
-    };
-    if (!reflect_inbox.push(out)) {
-        alloc.free(owned);
-        alloc.destroy(out);
-    }
-    reflect_inflight = false;
-}
-
-/// Provider storage for the background reflection worker (see
+/// Provider storage for the background extraction worker (see
 /// agent_dispatch.ProviderStorage — providers must outlive their maker's
 /// frame or toProvider() dangles).
 const BgProviderStorage = union(llm.BackendType) {
@@ -3360,150 +3754,6 @@ fn makeBackgroundProviderInto(alloc: std.mem.Allocator, io: std.Io, backend: llm
         }) },
     }
     return storage.provider();
-}
-
-pub fn runReflection(
-    reflector: *reflection_mod.ReflectionEngine,
-    mem: *memory_mod.MemorySystem,
-    window_queries: *std.ArrayList([]u8),
-    window_tools: *u32,
-    window_errors: *u32,
-    alloc: std.mem.Allocator,
-    w: *std.Io.Writer,
-    provider: ?llm.Provider,
-    tier: llm.provider.CapabilityTier,
-    bg_cfg: ?BackgroundLlmConfig,
-    bus: ?*task_mod.EventBus,
-) void {
-    const reflect_t0 = util_time.nowMillis();
-    // P5 经验回放：窗口 >20 条时 π-均匀采样——反思看见会话全史（早期
-    // 决策重回视野），而非只盯最近 20 条。
-    var sampled: ?[]const []const u8 = null;
-    defer if (sampled) |s| alloc.free(@constCast(s));
-    const reflect_window: []const []const u8 = blk: {
-        if (window_queries.items.len > 20) {
-            if (reflection_mod.piSample(alloc, window_queries.items, 20)) |s| {
-                sampled = s;
-                break :blk s;
-            } else |_| {}
-        }
-        break :blk window_queries.items;
-    };
-    const reflection = reflector.reflect(reflect_window, window_tools.*, window_errors.*, .on_query_complete) catch return orelse return;
-
-    // Gate: only ACTIONABLE windows pay the LLM round trip (and the print
-    // and the stored row). A clean session is routine — it used to be
-    // billed 1-3 s at exit plus a junk "良好" memory entry every session.
-    if (!reflection.actionable) {
-        resetReflectionWindow(window_queries, window_tools, window_errors, alloc);
-        return;
-    }
-
-    // T3.2 (as designed): full-quality LLM augmentation runs IN THE
-    // BACKGROUND — the turn never waits for it. The heuristic result is
-    // stored immediately (0-blocking, complete on its own); the LLM
-    // insight lands as a second .feedback memory when the drainer picks
-    // it up next prompt. Single-flight: a still-running reflection means
-    // this window's LLM pass is skipped (heuristics already stored).
-    // T2.2 gate stays: flash/local tiers never pay an LLM round trip.
-    // P3: π-sampled earlier-session events ride along as one extra line —
-    // the window only sees recent queries, the event ring covers the whole
-    // session, so the reflection gets past the recency horizon.
-    if (provider != null and tier == .full and bg_cfg != null and
-        window_queries.items.len >= 3 and !reflect_inflight)
-    {
-        var events_blurb: ?[]u8 = null;
-        defer if (events_blurb) |eb| alloc.free(eb);
-        if (bus) |b| {
-            if (b.eventCount() >= 3) {
-                var eaw: std.Io.Writer.Allocating = .init(alloc);
-                defer eaw.deinit();
-                const evs = b.getRecentEvents(8);
-                defer b.freeEvents(evs);
-                for (evs) |ev| {
-                    var dbuf: [160]u8 = undefined;
-                    eaw.writer.print("[earlier] {s}\n", .{task_mod.event_bus.EventBus.describe(ev, &dbuf)}) catch break;
-                }
-                var elist = eaw.toArrayList();
-                events_blurb = elist.toOwnedSlice(alloc) catch null;
-            }
-        }
-        var qs_extra: [16][]const u8 = undefined;
-        var n_extra: usize = 0;
-        // Fill from the TAIL: the π sample is oldest→newest, and the LLM
-        // reflection prompt must keep the NEWEST turns — taking the head
-        // of a full-history sample would hand it the early session and
-        // drop everything recent (P5② review fix).
-        {
-            var qi = reflect_window.len;
-            while (qi > 0 and n_extra < 15) {
-                qi -= 1;
-                qs_extra[n_extra] = reflect_window[qi];
-                n_extra += 1;
-            }
-        }
-        if (events_blurb) |eb| {
-            qs_extra[n_extra] = eb;
-            n_extra += 1;
-        }
-        dispatchBackgroundReflection(
-            alloc,
-            qs_extra[0..n_extra],
-            bg_cfg.?,
-            @tagName(reflection.trigger),
-            reflection.quality_score,
-        );
-    } else if (bg_cfg) |c| {
-        c.deinit(alloc); // gated out: nobody owns the snapshot anymore
-    }
-    const insights: []const u8 = reflection.insights;
-
-    var name_buf: [64]u8 = undefined;
-    const name = std.mem.print(&name_buf, "reflection q={d} tools={d}", .{ window_queries.items.len, window_tools.* }) catch "reflection";
-    if (reflectionIsDuplicate(mem, insights)) {
-        // Keep the print + the LLM dispatch (both already happened above);
-        // only the STORE is gated — repeated identical windows must not
-        // refresh the same row forever.
-        logger.info("reflection: heuristic insight near-duplicate — store skipped", .{});
-    } else if (provider != null and tier == .full) {
-        // P5 质量门：启发式罐头洞察在入库前经一次 LLM 校验（provider
-        // 可达且 full 档才付这个往返；网关错误 fail-open 照常入库）。
-        // expected_stop 治标（计数剔除）之外的治本：误诊进不了库。
-        var store_insight = true;
-        if (insightPassesGate(alloc, provider.?, insights, if (bg_cfg) |bc| bc.effort else null)) |keep| {
-            store_insight = keep;
-            if (!keep) {
-                logger.info("reflection: insight REJECTED by quality gate — misdiagnosis", .{});
-                w.print("  \x1b[2m[洞察被质量门驳回（判定为误诊，未入库）]\x1b[0m\n", .{}) catch {};
-            }
-        }
-        if (store_insight) {
-            const now = util_time.nowMillis();
-            mem.store(.{
-                .id = injection_mod.memoryId(insights, "reflection"),
-                .mem_type = .feedback,
-                .name = name,
-                .description = @tagName(reflection.trigger),
-                .content = insights,
-                .access_count = 0,
-                .created_at = now,
-                .updated_at = now,
-            }) catch {};
-        }
-    } else {
-        // 没有质量门可用的档位（flash / 本地 / 无 provider，含退出路径）不入库
-        // （2026-11-27 记忆修复批次 #5）。原 store_heuristic=false 只管退出
-        // 路径；flash/本地档在回合尾是直接入库的——那是按分支套的固定句
-        // （"交互质量一般。建议关注上下文管理和信息检索策略。"），跨会话
-        // 没有信息量，还要靠注入端 25% 的反思上限防它挤占预算。
-        logger.info("reflection: no quality gate for this tier — heuristic insight not stored", .{});
-    }
-    logger.info("reflection: quality={d:.2} heuristic insight evaluated (store gated; llm dispatched in background)", .{reflection.quality_score});
-    if (bus) |b| b.emit(.{ .reflection_produced = .{ .quality = @floatCast(reflection.quality_score), .background = false } });
-    var r_tb: [24]u8 = undefined;
-    w.print("  [Reflection {s}] {s}\n", .{ util_time.writeElapsed(&r_tb, util_time.nowMillis() - reflect_t0, .precise), insights }) catch {};
-
-    resetReflectionWindow(window_queries, window_tools, window_errors, alloc);
 }
 
 /// M4: /memory —— 不带参数：本会话注入了多少、库里有什么。2026-11-27 续批
@@ -3552,7 +3802,8 @@ fn pickMemoryId(a: std.mem.Allocator, picker: MemoryPicker, w: *std.Io.Writer, e
     return shown.items[idx];
 }
 
-pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySystem, injected_count: usize, args: []const u8, w: *std.Io.Writer, picker: ?MemoryPicker) !void {
+/// `io` 用于看一眼存档目录（积压情况）；传 null 就不看那一行。
+pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySystem, injected_count: usize, block_ids: []const [16]u8, args: []const u8, w: *std.Io.Writer, picker: ?MemoryPicker, io: ?std.Io) !void {
     const ms = mem_sys orelse {
         try std.Io.Writer.writeAll(w, "  Memory disabled (database unavailable).\n\n");
         return;
@@ -3589,10 +3840,47 @@ pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySy
         } else {
             try std.Io.Writer.writeAll(w, "          user store (shared by all projects): not available\n");
         }
+        // 哪一层在哪里读（2026-12-11）：工作记忆 = 本会话用户立的规矩（派子
+        // 代理时带上、压缩后留在保留块里）；块外的记忆靠 MemorySearch /
+        // /memory search 按需去查。
+        try std.Io.Writer.print(w, "          session rules (working memory): {d} — quoted to subagents, kept through compaction\n", .{ms.working_mem.count()});
+        if (injected_count > 0) {
+            var eligible: usize = 0;
+            for (entries) |e| {
+                if (!e.superseded()) eligible += 1;
+            }
+            // 块里**现在**还剩几条：块建成之后被 /memory forget、模型删除、清理
+            // 任务删掉或被推翻的不算（拿建块时的条数减，会多报）。
+            var live: usize = 0;
+            for (block_ids) |id| {
+                if (findById(entries, id)) |e| {
+                    if (!e.superseded()) live += 1;
+                }
+            }
+            if (eligible > live) {
+                try std.Io.Writer.print(w, "          outside the memory block: {d} of {d} memories — reach them with /memory search <keywords> (the model: MemorySearch)\n", .{ eligible - live, eligible });
+            }
+        }
+        // 健康信号（2026-12-10）：最近学到新记忆是什么时候、有没有积压。
+        try std.Io.Writer.print(w, "          last new memory learned: {s}\n", .{blk: {
+            const at = lastLearnedAt(ms, a) orelse break :blk "never";
+            const dt = util_time.localDateTime(at);
+            var lb: [80]u8 = undefined;
+            var ab: [24]u8 = undefined;
+            break :blk std.mem.print(&lb, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} ({s} ago)", .{ dt.year, dt.month, dt.day, dt.hour, dt.minute, ageLabel(&ab, util_time.nowMillis() - at) }) catch "never";
+        }});
+        if (io) |the_io| {
+            var buf: [320]u8 = undefined;
+            if (backlogLine(&buf, pendingBacklog(a, the_io), util_time.nowMillis())) |line| {
+                try std.Io.Writer.print(w, "          {s}\n", .{line});
+            } else {
+                try std.Io.Writer.writeAll(w, "          extraction backlog: none\n");
+            }
+        }
         if (entries.len == 0) {
             try std.Io.Writer.writeAll(w, "  Store is empty — memories are extracted when you /quit or /clear.\n");
         } else {
-            try writeMemoryList(w, entries, @min(entries.len, 5), entries.len, "Most recent");
+            try writeMemoryList(w, entries, @min(entries.len, 5), entries.len, "Most recent — newest first");
         }
         try std.Io.Writer.writeAll(w, "  Subcommands: list [N] · search <text> · show <id> · pin|unpin <id> · forget <id> · user|project <id>   (id = first hex digits)\n\n");
         return;
@@ -3600,7 +3888,7 @@ pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySy
 
     if (std.ascii.eqlIgnoreCase(sub, "list")) {
         const n = if (it.next()) |n_s| (std.fmt.parseInt(usize, n_s, 10) catch 20) else 20;
-        try writeMemoryList(w, entries, @min(n, entries.len), entries.len, "Memories");
+        try writeMemoryList(w, entries, @min(n, entries.len), entries.len, "Memories — newest first");
         try std.Io.Writer.writeAll(w, "\n");
         return;
     }
@@ -3610,16 +3898,77 @@ pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySy
             try std.Io.Writer.writeAll(w, "  Usage: /memory search <text>\n\n");
             return;
         }
-        var hits: std.ArrayList(memory_mod.MemoryEntry) = .empty;
-        for (entries) |e| {
-            if (ciContains(e.content, needle) or ciContains(e.name, needle) or ciContains(e.description, needle)) try hits.append(a, e);
+        // 按关键词搜（2026-12-11）：空格分开的每个词都是一个关键字，含任一个
+        // 就算命中，命中多的排前面（此前把整串当一个子串，"search WAL 模式"
+        // 这种两词的写法反而搜不到）。
+        var toks: [16][]const u8 = undefined;
+        var ntok: usize = 0;
+        var tit = std.mem.tokenizeAny(u8, needle, " \t");
+        while (tit.next()) |t| {
+            if (ntok == toks.len) break;
+            toks[ntok] = t;
+            ntok += 1;
         }
-        if (hits.items.len == 0) {
-            try std.Io.Writer.print(w, "  No memory contains \"{s}\".\n\n", .{needle});
+        var hits: std.ArrayList(memory_mod.MemoryEntry) = .empty;
+        {
+            const Scored = struct { e: memory_mod.MemoryEntry, s: usize };
+            var scored: std.ArrayList(Scored) = .empty;
+            for (entries) |e| {
+                var sc: usize = 0;
+                for (toks[0..ntok]) |t| {
+                    if (ciContains(e.content, t) or ciContains(e.name, t) or ciContains(e.description, t)) sc += 1;
+                }
+                if (sc > 0) scored.append(a, .{ .e = e, .s = sc }) catch break;
+            }
+            // 按命中数降序（稳定：同分保持库序——新的在前）。
+            var i: usize = 1;
+            while (i < scored.items.len) : (i += 1) {
+                var j = i;
+                while (j > 0 and scored.items[j - 1].s < scored.items[j].s) : (j -= 1) {
+                    const tmp = scored.items[j - 1];
+                    scored.items[j - 1] = scored.items[j];
+                    scored.items[j] = tmp;
+                }
+            }
+            for (scored.items) |sc| hits.append(a, sc.e) catch break;
+        }
+        // 相近（向量索引的读路径，2026-12-11——此前只写不读）：不含关键字、
+        // 但词面相近的几条（「打招呼」带出「只打招呼时等指令」）。提问太短的
+        // 不查（向量只由几个通用二元组构成，召回的是噪声——与按问题检索同
+        // 一道门槛）。
+        var near: std.ArrayList(memory_mod.MemoryEntry) = .empty;
+        if (cjkChars(needle) >= 3 or needle.len >= injection_mod.RELATED_MIN_QUERY_BYTES) {
+            var kbuf: [6]vec_dedup.Hit = undefined;
+            var si: usize = 0;
+            while (ms.nthStore(si)) |st| : (si += 1) {
+                const n = vec_dedup.knn(st.db, needle, &kbuf);
+                for (kbuf[0..n]) |h| {
+                    // 门槛与模型侧 MemorySearch 同一条（0.25）：无关的英文词与
+                    // 含 delete 的那行也能到 0.22。
+                    if (h.cosine < memory_search.MIN_COS) continue;
+                    const e = findById(entries, h.id) orelse continue;
+                    if (e.superseded()) continue;
+                    if (alreadyListed(hits.items, e.id) or alreadyListed(near.items, e.id)) continue;
+                    try near.append(a, e);
+                    if (near.items.len == 4) break;
+                }
+                if (near.items.len == 4) break;
+            }
+        }
+        if (hits.items.len == 0 and near.items.len == 0) {
+            try std.Io.Writer.print(w, "  No memory contains \"{s}\" or is close to it in wording.\n\n", .{needle});
             return;
         }
-        try writeMemoryList(w, hits.items, hits.items.len, hits.items.len, "Matching memories");
-        try std.Io.Writer.writeAll(w, "\n");
+        if (hits.items.len > 0) {
+            const shown = @min(hits.items.len, MEMORY_SEARCH_MAX);
+            try writeMemoryList(w, hits.items, shown, hits.items.len, "Matching memories — most keyword hits first");
+            if (hits.items.len > shown) try std.Io.Writer.print(w, "    … 还有 {d} 条没列出，多给几个关键词可以缩小范围\n", .{hits.items.len - shown});
+            try std.Io.Writer.writeAll(w, "\n");
+        }
+        if (near.items.len > 0) {
+            try writeMemoryList(w, near.items, near.items.len, near.items.len, if (hits.items.len > 0) "Close in wording (vector index, no keyword)" else "No keyword match; close in wording (vector index)");
+            try std.Io.Writer.writeAll(w, "\n");
+        }
         return;
     }
 
@@ -3687,6 +4036,9 @@ pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySy
             try std.Io.Writer.print(w, "    tier:    {s}\n    type:    {s}\n", .{ tierLabel(e.tier), @tagName(e.mem_type) });
             // 事实类型（user_preference / technical_fact / …）或写入方留的标记。
             if (e.description.len > 0) try std.Io.Writer.print(w, "    kind:    {s}\n", .{singleLine(e.description, 80)});
+            if (e.superseded()) {
+                try std.Io.Writer.print(w, "    status:  superseded — a later statement replaced it; not injected. /memory pin {s} restores it.\n", .{hexId(e.id, &hex)[0..8]});
+            }
             try std.Io.Writer.print(w, "    origin:  {s}\n    pinned:  {s}\n", .{ originLabel(e), if (e.pinned) "yes" else "no" });
             try std.Io.Writer.print(w, "    created: {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} (local) · updated: {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}\n    access:  {d} times (injected or retrieved)\n    content: {s}\n\n", .{
                 created.year, created.month, created.day, created.hour, created.minute,
@@ -3696,8 +4048,28 @@ pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySy
         },
         .pin, .unpin => {
             const pin = want == .pin;
+            // 置顶一条已被推翻的记忆 = 恢复它（事实类型还原），再置顶。
+            const restoring = pin and e.superseded();
+            if (restoring) {
+                var restored = e;
+                restored.description = if (e.description.len > memory_mod.types.SUPERSEDED_PREFIX.len)
+                    e.description[memory_mod.types.SUPERSEDED_PREFIX.len..]
+                else
+                    "project_context";
+                // 还原写不进去就停在这里：否则接着置顶，库里那行"置顶 + 仍是
+                // 被推翻的"，屏幕上却写着 Restored。
+                ms.storeOf(e.tier).updateContent(restored) catch {
+                    try std.Io.Writer.writeAll(w, "  Could not restore it (the memory store is read-only or busy right now). Nothing was changed.\n\n");
+                    return;
+                };
+                ms.changes += 1;
+            }
             if (!ms.setPinned(e.tier, e.id, pin)) {
                 try std.Io.Writer.writeAll(w, "  That memory is no longer in the store.\n\n");
+                return;
+            }
+            if (restoring) {
+                try std.Io.Writer.print(w, "  Restored (it had been superseded) and pinned: {s}\n  → injected first in every session of {s}; never auto-pruned.\n\n", .{ singleLine(e.content, 80), scopeLabel(e.tier) });
                 return;
             }
             try std.Io.Writer.print(w, "  {s}: {s}\n", .{ if (pin) "Pinned" else "Unpinned", singleLine(e.content, 80) });
@@ -3733,6 +4105,31 @@ pub fn runMemoryCommand(alloc: std.mem.Allocator, mem_sys: ?*memory_mod.MemorySy
 fn memoryRest(args: []const u8, sub: []const u8) []const u8 {
     const at = std.mem.indexOf(u8, args, sub) orelse return "";
     return std.mem.trim(u8, args[at + sub.len ..], " \t");
+}
+
+/// `/memory search` 最多列多少条命中。
+const MEMORY_SEARCH_MAX: usize = 30;
+
+fn cjkChars(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |b| {
+        if (b >= 0xE4 and b <= 0xE9) n += 1;
+    }
+    return n;
+}
+
+fn findById(entries: []const memory_mod.MemoryEntry, id: [16]u8) ?memory_mod.MemoryEntry {
+    for (entries) |e| {
+        if (std.mem.eql(u8, &e.id, &id)) return e;
+    }
+    return null;
+}
+
+fn alreadyListed(list: []const memory_mod.MemoryEntry, id: [16]u8) bool {
+    for (list) |e| {
+        if (std.mem.eql(u8, &e.id, &id)) return true;
+    }
+    return false;
 }
 
 fn ciContains(hay: []const u8, needle: []const u8) bool {
@@ -3801,7 +4198,7 @@ fn originLabel(e: memory_mod.MemoryEntry) []const u8 {
 /// 列表行：短 id、置顶标记、层、类型、访问次数、多久前更新、正文。
 /// `entries` 必须已是"最新在前"（retrieveTiersArena 的顺序）。
 fn writeMemoryList(w: *std.Io.Writer, entries: []const memory_mod.MemoryEntry, shown: usize, total: usize, title: []const u8) !void {
-    try std.Io.Writer.print(w, "  {s} — newest first ({d} of {d}); * = pinned, P = project store, U = user store:\n", .{ title, shown, total });
+    try std.Io.Writer.print(w, "  {s} ({d} of {d}); * = pinned, P = project store, U = user store:\n", .{ title, shown, total });
     const now = util_time.nowMillis();
     for (entries[0..shown]) |e| {
         var hex: [32]u8 = undefined;
@@ -3865,7 +4262,7 @@ fn resolveMemory(entries: []const memory_mod.MemoryEntry, prefix_in: []const u8,
 /// `configured_brave_key` is the /config-stored key — the env var wins,
 /// but without this fallback a key entered in the menu was write-only and
 /// /research silently stayed on DuckDuckGo.
-pub fn runResearch(topic: []const u8, alloc: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, configured_brave_key: ?[]const u8, mem: ?*memory_mod.MemorySystem, kg: ?*knowledge_graph.KnowledgeGraph) !void {
+pub fn runResearch(topic: []const u8, alloc: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, configured_brave_key: ?[]const u8) !void {
     try std.Io.Writer.writeAll(w, "  Researching (φ-optimized queries, ~30s budget)…\n");
 
     const brave_key = env.get("BRAVE_API_KEY") orelse configured_brave_key;
@@ -3891,32 +4288,10 @@ pub fn runResearch(topic: []const u8, alloc: std.mem.Allocator, io: std.Io, w: *
     }
     try std.Io.Writer.writeAll(w, "\n");
 
-    // Designed Step 6 (learning closure): the recommended solution used to
-    // vanish with the printout. Persist it as a memory + knowledge node so
-    // later sessions (and /knowledge) can retrieve what the research found.
-    if (result.top_solutions.len > 0) {
-        const sol = result.top_solutions[result.recommendation_index];
-        var buf: [700]u8 = undefined;
-        const summary = std.mem.print(&buf, "[research:{s}] {s} — {s} ({s})", .{ topic, sol.name, sol.description, sol.source }) catch null;
-        if (summary) |s| {
-            if (mem) |m| {
-                const now = util_time.nowMillis();
-                m.store(.{
-                    .id = injection_mod.memoryId(s, "research"),
-                    .mem_type = .reference,
-                    .name = "research result",
-                    .description = "web research recommendation",
-                    .content = s,
-                    .access_count = 0,
-                    .created_at = now,
-                    .updated_at = now,
-                }) catch {};
-            }
-            if (kg) |g| {
-                _ = g.addNode(s, .technology, "research") catch {};
-            }
-        }
-    }
+    // 研究结果只报告，不入库（2026-12-10 止噪批）。原先把 ★ 推荐项的网页
+    // 摘要写成一条 .reference 记忆并往图谱加一个孤立节点——摘要未经核实
+    // （推荐理由是按 intent 写死的文案、兼容度打分来自 URL 类别），却从此
+    // 每个会话都注入。要留存请自行 /memory … 或写进 ziv.md。
 }
 
 /// M8: /diagnose — build a lightweight decision trace from real session
@@ -3942,7 +4317,6 @@ pub fn runDiagnose(
     injected_count: usize,
     window_tools: u32,
     window_errors: u32,
-    mem: ?*memory_mod.MemorySystem,
     alloc: std.mem.Allocator,
     w: *std.Io.Writer,
     metrics: ?LiveMetrics,
@@ -4063,37 +4437,12 @@ pub fn runDiagnose(
     }
     try std.Io.Writer.writeAll(w, "\n");
 
-    // Designed learning closure (§九 step 5): persist the diagnosis as a
-    // .feedback memory so the next session's injection can surface it —
-    // reports used to be printed and dropped. Working/episodic store both
-    // copy, so a stack buffer is safe to hand over.
-    if (mem) |m| {
-        if (report.root_cause) |rc| {
-            // 2026-11-27 记忆修复批次 #6：「没注入记忆」不是可沉淀的经验。
-            // 库空或 /clear 之后 injected_count == 0，memory_retrieval 这一步
-            // 的置信度被埋点写死成 0.3（见 repl 的 traceAddStep），根因恒指向
-            // 它——入库的只是一条"诊断说记忆检索弱"的噪声 feedback。这类
-            // 根因照常报告，只是不入库。
-            if (injected_count == 0 and rc.phase == .memory_retrieval) return;
-            var buf: [512]u8 = undefined;
-            const summary = std.mem.print(&buf, "诊断「{s}」根因: {s}", .{ concern, rc.description }) catch null;
-            if (summary) |s| {
-                const now = util_time.nowMillis();
-                m.store(.{
-                    .id = injection_mod.memoryId(s, "diagnosis"),
-                    .mem_type = .feedback,
-                    .name = "diagnosis learning",
-                    .description = "self-diagnosis",
-                    .content = s,
-                    .access_count = 0,
-                    .created_at = now,
-                    .updated_at = now,
-                }) catch {};
-            }
-        }
-    }
+    // 诊断结果只报告，不入库（2026-12-10 止噪批）。原先把根因写成一条
+    // .feedback 记忆（§九 step 5 的"学习闭环"），而根因是一句模板串
+    // 「Phase X (step N) confidence 0.000 below φ」——步骤置信度是埋点写死的
+    // 常量、质疑内容不参与判断，这行对后续会话没有指导意义，却每次注入。
+    // 这里不再写记忆；库里已有的旧行可用 /memory forget 删除。
 }
-
 
 /// Map an extracted fact type to a knowledge-graph entity type.
 fn entityTypeForFact(f: extraction_mod.FactType) knowledge_graph.EntityType {
@@ -4101,6 +4450,7 @@ fn entityTypeForFact(f: extraction_mod.FactType) knowledge_graph.EntityType {
         .user_preference => .concept,
         .technical_fact => .technology,
         .pattern_observed => .code_pattern,
+        .lesson_learned => .concept,
         .error_solution => .custom,
         .project_context => .organization,
     };
@@ -4129,7 +4479,6 @@ test "writeMarginLines keeps the margin across chunk splits" {
     try writeMarginLines(w, "x\n", "  ", &ls3);
     try std.testing.expectEqualStrings("x\n", aw.written());
 }
-
 
 test "parseExtractionReply recovers fenced JSON from a prosy reply" {
     const alloc = std.testing.allocator;
@@ -4162,7 +4511,6 @@ test "parseExtractionReply recovers fenced JSON from a prosy reply" {
     try std.testing.expectEqual(knowledge_graph.EntityType.technology, out.entities.items[0].etype);
 }
 
-
 test "isLowSignal and near-duplicate gates (T2.3)" {
     try std.testing.expect(isLowSignal("。。。！！！？？"));
     try std.testing.expect(isLowSignal(""));
@@ -4176,74 +4524,6 @@ test "isLowSignal and near-duplicate gates (T2.3)" {
     // A changed MEANINGFUL word (0.71 overlap) stays a distinct fact.
     try std.testing.expect(!isNearDuplicate(&accepted, "deploy the service with docker compose down"));
     try std.testing.expect(!isNearDuplicate(&accepted, "user prefers zig language for builds"));
-}
-
-
-test "reflection inbox drains, prints, and empties (T3.2 wiring)" {
-    // v0.6.0 shipped the inbox uninit and drain uncalled — every
-    // background insight was generated then silently discarded. This pins
-    // the full last mile: push → drain stores a .feedback row, prints the
-    // arrival, and a second drain is a no-op.
-    var tmp: [256]u8 = undefined;
-    const path = std.mem.print(&tmp, "{s}/ziv_reflect_drain_{d}.db", .{ util_time.tmpRoot(), util_time.nowMillis() }) catch return;
-    defer _ = fs_ops.deleteFile(path);
-    var db = try database_mod.Database.init(allocator, path);
-    defer db.deinit();
-    try db.runMigrations();
-    var mem = memory_mod.MemorySystem.init(allocator, &db);
-    defer mem.deinit();
-
-    reflect_inbox = .init();
-    reflect_inbox_init = true;
-    defer reflect_inbox_init = false;
-    const owned = try allocator.dupe(u8, "insight text from the background llm");
-    const out = try allocator.create(ReflectOutcome);
-    out.* = .{ .insights = owned, .trigger_name = "on_query_complete", .quality = 0.5, .elapsed_ms = 42 };
-    try std.testing.expect(reflect_inbox.push(out));
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-    drainReflectionInbox(allocator, &mem, null, &aw.writer);
-    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "insight text from the background llm") != null);
-    const len_after_first = aw.written().len;
-    drainReflectionInbox(allocator, &mem, null, &aw.writer);
-    try std.testing.expectEqual(len_after_first, aw.written().len); // drained dry
-
-    // P6 near-duplicate gate: the SAME insight again must NOT add a row
-    // (and still prints — the print is not gated).
-    const dup = try allocator.dupe(u8, "insight text from the background llm");
-    const out2 = try allocator.create(ReflectOutcome);
-    out2.* = .{ .insights = dup, .trigger_name = "on_query_complete", .quality = 0.5, .elapsed_ms = 10 };
-    try std.testing.expect(reflect_inbox.push(out2));
-    drainReflectionInbox(allocator, &mem, null, &aw.writer);
-    {
-        const ents = try mem.episodic_mem.retrieveRecent(10);
-        defer mem.episodic_mem.freeEntries(ents);
-        try std.testing.expectEqual(@as(usize, 1), ents.len);
-    }
-    // A genuinely different insight still stores.
-    const other = try allocator.dupe(u8, "completely different insight about caching strategy tradeoffs");
-    const out3 = try allocator.create(ReflectOutcome);
-    out3.* = .{ .insights = other, .trigger_name = "on_query_complete", .quality = 0.5, .elapsed_ms = 10 };
-    try std.testing.expect(reflect_inbox.push(out3));
-    drainReflectionInbox(allocator, &mem, null, &aw.writer);
-    {
-        const ents = try mem.episodic_mem.retrieveRecent(10);
-        defer mem.episodic_mem.freeEntries(ents);
-        try std.testing.expectEqual(@as(usize, 2), ents.len);
-    }
-}
-
-test "insight verdict parser: yes/no/garbage matrix" {
-    try std.testing.expect(parseInsightVerdict("yes") == true);
-    try std.testing.expect(parseInsightVerdict("Yes.") == true);
-    try std.testing.expect(parseInsightVerdict("  no") == false);
-    try std.testing.expect(parseInsightVerdict("NO") == false);
-    // Both present → the FIRST one wins (strict curator answers one word).
-    try std.testing.expect(parseInsightVerdict("yes, but no") == true);
-    try std.testing.expect(parseInsightVerdict("no — not yes") == false);
-    // Neither → null (fail-open at the caller).
-    try std.testing.expect(parseInsightVerdict("perhaps") == null);
-    try std.testing.expect(parseInsightVerdict("") == null);
 }
 
 // ─── 2026-11-27 记忆修复批次：回归锚点 ────────────────────────────────
@@ -4323,7 +4603,7 @@ test "extraction transcript drops system/harness frames and truncates tool bodie
     const empty = try renderExtractionTranscript(alloc, only_system.items);
     defer alloc.free(empty);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
-    try std.testing.expectEqual(ArchiveResult.skipped, deferSessionExtraction(alloc, undefined, only_system.items, null, .for_model));
+    try std.testing.expectEqual(ArchiveResult.skipped, deferSessionExtraction(alloc, undefined, only_system.items, null, .for_model, ""));
 }
 
 test "decay sweep waits for injection, prunes 38.2% of stale non-user rows, touch renews (2026-11-27 #7)" {
@@ -4515,7 +4795,7 @@ test "session end: with a model only the transcript is archived; without one the
         .ollama_host = try alloc.dupe(u8, "http://localhost:11434"),
     };
     try std.testing.expect(llmExtractionPossible(cfg));
-    sessionEndExtraction(&mem, null, &history, null, &aw.writer, null, alloc, io, cfg, 2048);
+    sessionEndExtraction(&mem, null, &history, null, &aw.writer, null, alloc, io, cfg, 2048, null);
     try std.testing.expectEqual(@as(usize, 0), countMemories(&mem));
     try std.testing.expectEqual(@as(usize, 1), countArchives(io));
     // 存档的是对话，不是系统提示。
@@ -4539,7 +4819,7 @@ test "session end: with a model only the transcript is archived; without one the
     // 时间戳——两次调用隔开，免得同名覆盖。
     util_time.sleepMs(5);
     try std.testing.expect(!llmExtractionPossible(null));
-    sessionEndExtraction(&mem, null, &history, null, &aw.writer, null, alloc, io, null, 2048);
+    sessionEndExtraction(&mem, null, &history, null, &aw.writer, null, alloc, io, null, 2048, null);
     try std.testing.expectEqual(@as(usize, 1), countMemories(&mem));
     {
         const ents = try mem.episodic_mem.retrieveRecent(10);
@@ -4556,11 +4836,11 @@ test "session end: with a model only the transcript is archived; without one the
 
 // ─── 2026-11-27 续批：回归锚点（#18 #19 #20 #21）────────────────────────
 
-const TestDb = struct {
+pub const TestDb = struct {
     db: database_mod.Database,
     path: []u8,
 
-    fn open(alloc: std.mem.Allocator, tag: []const u8) !@This() {
+    pub fn open(alloc: std.mem.Allocator, tag: []const u8) !@This() {
         const path = try alloc.print("{s}/ziv_memops_{s}_{d}.db", .{ util_time.tmpRoot(), tag, util_time.nowMillis() });
         errdefer alloc.free(path);
         var db = try database_mod.Database.init(alloc, path);
@@ -4569,7 +4849,7 @@ const TestDb = struct {
         return .{ .db = db, .path = path };
     }
 
-    fn close(self: *@This(), alloc: std.mem.Allocator) void {
+    pub fn close(self: *@This(), alloc: std.mem.Allocator) void {
         self.db.deinit();
         _ = fs_ops.deleteFile(self.path);
         alloc.free(self.path);
@@ -4704,6 +4984,19 @@ test "storeFact merges near-verbatim repeats in place and keeps distinct facts a
     row = mem.findArena(a, id).?;
     try std.testing.expectEqualStrings("提交前先不要跑单元测试和静态检查", row.content);
     try std.testing.expectEqual(@as(usize, 1), mem.episodic_mem.count());
+    // 翻转之后"学到的日期"是新说法的时间（第二轮审查：此前只改了内存里的
+    // 结构体，SQL 不写这一列——行里还是旧日期，"日期晚的为准"就选回旧规矩）。
+    try std.testing.expectEqual(t1 + 2, row.created_at);
+    {
+        // 注入出来的那一行也带新日期。
+        const entries = try mem.retrieveTiersArena(a, 1000);
+        const block = (try injection_mod.buildMemoryBlock(alloc, entries, 4000)).?;
+        defer alloc.free(block.text);
+        const dt = util_time.localDateTime(t1 + 2);
+        var want: [40]u8 = undefined;
+        const tag = try std.mem.print(&want, "[learned {d:0>4}-{d:0>2}-{d:0>2}]", .{ dt.year, dt.month, dt.day });
+        try std.testing.expect(std.mem.indexOf(u8, block.text, tag) != null);
+    }
 
     // 改了一个值：不再自动合并（A3 宁漏勿错）——两条都在。
     try std.testing.expectEqual(FactOutcome.inserted, try storeFact(&mem, .project, fact("提交前先跑完整的单元测试和静态检查", .project_context, t1 + 3), &idx));
@@ -4803,7 +5096,7 @@ test "/memory subcommands: list, search, show, pin, unpin, forget, move between 
     const run = struct {
         fn f(al: std.mem.Allocator, m: *memory_mod.MemorySystem, w: *std.Io.Writer.Allocating, args: []const u8) ![]const u8 {
             w.writer.end = 0;
-            try runMemoryCommand(al, m, 3, args, &w.writer, null);
+            try runMemoryCommand(al, m, 3, &.{}, args, &w.writer, null, null);
             return w.written();
         }
     }.f;
@@ -5743,13 +6036,14 @@ test "transcript blocks: speech only — tool lines and a half-cut leading line 
     const want = [_]TranscriptBlock{
         .{ .role = "user", .text = "first line of a question\nsecond line of the same message" },
         .{ .role = "assistant", .text = "let me check" },
-        .{ .role = "assistant", .text = "decided to use WAL mode" },
+        .{ .role = "assistant", .text = "decided to use WAL mode", .notes = true },
     };
     var pos: usize = 0;
     for (want) |wb| {
         const blk = nextTranscriptBlock(text, &pos) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings(wb.role, blk.role);
         try std.testing.expectEqualStrings(wb.text, blk.text);
+        try std.testing.expectEqual(wb.notes, blk.notes);
     }
     try std.testing.expect(nextTranscriptBlock(text, &pos) == null);
     // 没有换行结尾的最后一块 / 空文本 / 只有工具行。
@@ -5788,7 +6082,7 @@ test "keyword fallback keeps chronological order within the chosen candidates (�
         .{ .text = "决定采用戊方案并写进文档", .imp = 0.8 },
     };
     for (items) |it| try cands.append(alloc, .{ .content = try alloc.dupe(u8, it.text), .fact_type = .project_context, .importance = it.imp });
-    const c = try storeCandidates(&mem, null, null, &aw.writer, cands.items);
+    const c = try storeCandidates(&mem, null, &aw.writer, cands.items, null);
     try std.testing.expectEqual(@as(usize, 2), c.stored); // 旧说法、戊
     try std.testing.expectEqual(@as(usize, 1), c.merged); // 新说法命中旧说法、翻转
     {
@@ -6381,7 +6675,7 @@ test "an archived session that already had the keyword fallback is marked .kw (�
     var history: std.ArrayList(llm.Message) = .empty;
     defer freeTextHistory(alloc, &history);
     try mkText(alloc, &history, .user, PENDING_TRANSCRIPT);
-    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, null, .keyword_done));
+    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, null, .keyword_done, ""));
     {
         const files = try pendingListing(alloc, io);
         defer alloc.free(files);
@@ -6391,7 +6685,7 @@ test "an archived session that already had the keyword fallback is marked .kw (�
     // 有模型的退出不留标记：日后被挤出 / 放弃时要跑兜底。存档名是毫秒时间戳，
     // 两次落盘隔开 2ms，免得同名覆盖。
     util_time.sleepMs(2);
-    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, null, .for_model));
+    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, null, .for_model, ""));
     {
         const files = try pendingListing(alloc, io);
         defer alloc.free(files);
@@ -6715,7 +7009,7 @@ test "when the transcript cannot be archived the keyword fallback runs at once (
     // 兜底收下（此前只提示，整个会话丢掉）。
     try pendingChmod(io, 0o555);
     defer pendingChmod(io, 0o755) catch {};
-    sessionEndExtraction(&fx.mem, null, &history, null, &fx.aw.writer, null, alloc, io, cfg, 2048);
+    sessionEndExtraction(&fx.mem, null, &history, null, &fx.aw.writer, null, alloc, io, cfg, 2048, null);
     pendingChmod(io, 0o755) catch {};
     try std.testing.expectEqual(@as(usize, 1), countMemories(&fx.mem));
     {
@@ -6759,7 +7053,7 @@ test ".kw means the keyword fallback really stored everything (第三轮 I-2 / �
     defer freeTextHistory(alloc, &history);
     try mkText(alloc, &history, .user, PENDING_TRANSCRIPT);
     try fx.tdb.db.exec("PRAGMA query_only = ON");
-    sessionEndExtraction(&fx.mem, null, &history, null, &fx.aw.writer, null, alloc, io, null, 2048);
+    sessionEndExtraction(&fx.mem, null, &history, null, &fx.aw.writer, null, alloc, io, null, 2048, null);
     try fx.tdb.db.exec("PRAGMA query_only = OFF");
     {
         const files = try pendingListing(alloc, io);
@@ -6859,11 +7153,11 @@ test "without a model the exit notice never promises an LLM extraction next laun
     try mkText(alloc, &history, .user, PENDING_TRANSCRIPT);
     var w: std.Io.Writer.Allocating = .init(alloc);
     defer w.deinit();
-    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, &w.writer, .keyword_failed));
-    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, &w.writer, .keyword_done));
+    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, &w.writer, .keyword_failed, ""));
+    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, &w.writer, .keyword_done, ""));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, w.written(), "以后配置了模型"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, w.written(), "LLM 提取转入下次启动"));
-    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, &w.writer, .for_model));
+    try std.testing.expectEqual(ArchiveResult.archived, deferSessionExtraction(alloc, io, history.items, &w.writer, .for_model, ""));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, w.written(), "LLM 提取转入下次启动后台执行"));
 }
 
@@ -7157,4 +7451,844 @@ test "a stale flip from an older archive never overrides a newer statement; a re
         try std.testing.expectEqual(@as(usize, 1), c.merged);
     }
     try std.testing.expectEqual(@as(usize, 2), countMemories(&mem));
+}
+
+// ─── 2026-12-10 记忆读取批：回归锚点 ────────────────────────────────────
+
+test "supersedes: a newer statement soft-deletes the row it replaces; pinned / earlier / invented targets stay (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "supersede");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t0 = util_time.nowMillis() - 100_000;
+    const old = fact("提交前先跑单元测试，全过再提交", .project_context, t0);
+    try mem.store(old);
+    const pinned = fact("构建统一用 zig build -Doptimize=ReleaseFast", .technical_fact, t0);
+    try mem.store(pinned);
+    try std.testing.expect(mem.setPinned(.project, pinned.id, true));
+    const seq0 = landedFactSeq();
+
+    // 回复里的新说法带 supersedes：一条指向旧说法，一条指向置顶行，一条是
+    // 库里没有的——只有第一条生效。
+    var out = LlmExtraction{};
+    const olds = try alloc.alloc([]const u8, 3);
+    olds[0] = try alloc.dupe(u8, "提交前先跑单元测试，全过再提交");
+    olds[1] = try alloc.dupe(u8, "构建统一用 zig build -Doptimize=ReleaseFast");
+    olds[2] = try alloc.dupe(u8, "库里没有这一行，是模型编出来的目标");
+    try out.facts.append(alloc, .{
+        .content = try alloc.dupe(u8, "以后提交前不用跑单元测试了，交给 CI 把关"),
+        .fact_type = .project_context,
+        .importance = 0.85,
+        .supersedes = olds,
+    });
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    const counts = try applyLlmExtraction(&mem, null, null, &aw.writer, out);
+    try std.testing.expectEqual(@as(usize, 1), counts.stored);
+    try std.testing.expectEqual(@as(usize, 1), counts.superseded);
+    try std.testing.expectEqual(seq0 + 1, landedFactSeq());
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "1 条旧说法被新说法推翻") != null);
+
+    const row = mem.findArena(a, old.id).?;
+    try std.testing.expect(row.superseded());
+    try std.testing.expectEqualStrings("superseded:project_context", row.description);
+    try std.testing.expectEqualStrings("提交前先跑单元测试，全过再提交", row.content); // 行还在，正文没动
+    try std.testing.expectEqual(t0, row.created_at);
+    try std.testing.expect(!mem.findArena(a, pinned.id).?.superseded());
+    try std.testing.expectEqual(@as(usize, 3), countMemories(&mem));
+
+    // 注入：旧说法不在块里；新说法、置顶行在。
+    {
+        const entries = try mem.retrieveTiersArena(a, 1000);
+        const block = (try injection_mod.buildMemoryBlock(alloc, entries, 4000)).?;
+        defer alloc.free(block.text);
+        try std.testing.expect(std.mem.indexOf(u8, block.text, "全过再提交") == null);
+        try std.testing.expect(std.mem.indexOf(u8, block.text, "交给 CI 把关") != null);
+        try std.testing.expect(std.mem.indexOf(u8, block.text, "ReleaseFast") != null);
+        try std.testing.expectEqual(@as(usize, 2), block.included);
+    }
+
+    // 恢复：置顶一条已被推翻的记忆 = 事实类型还原 + 置顶。
+    var hex: [32]u8 = undefined;
+    var aw2: std.Io.Writer.Allocating = .init(alloc);
+    defer aw2.deinit();
+    const pin_args = try alloc.print("pin {s}", .{hexId(old.id, &hex)[0..8]});
+    defer alloc.free(pin_args);
+    try runMemoryCommand(alloc, &mem, 0, &.{}, pin_args, &aw2.writer, null, null);
+    const restored = mem.findArena(a, old.id).?;
+    try std.testing.expect(!restored.superseded());
+    try std.testing.expectEqualStrings("project_context", restored.description);
+    try std.testing.expect(restored.pinned);
+    try std.testing.expect(std.mem.indexOf(u8, aw2.written(), "Restored") != null);
+    try std.testing.expect(try tdb.db.checkIntegrity());
+}
+
+test "supersedes from an OLDER archive never touches a newer statement (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var io_state = std.Io.Threaded.init(arena.allocator(), .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var fx: PendingFixture = undefined;
+    try fx.open(alloc, io, "oldsup");
+    defer fx.close();
+    // 新会话的说法（时间 = 现在）。
+    {
+        var out = LlmExtraction{};
+        try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, "以后提交前不用跑单元测试了"), .fact_type = .project_context, .importance = 0.85 });
+        _ = try applyLlmExtraction(&fx.mem, null, null, &fx.aw.writer, out);
+    }
+    // 更早的存档（stem = 2023 年）说自己推翻它：来得比它早，不算改口。
+    try pendingPut(io, PENDING_OLD_STEM ++ ".txt", PENDING_TRANSCRIPT);
+    try pendingPut(io, PENDING_OLD_STEM ++ ".reply", "{\"facts\":[{\"type\":\"project_context\",\"content\":\"提交前先跑单元测试\",\"supersedes\":[\"以后提交前不用跑单元测试了\"]}],\"entities\":[],\"relations\":[]}" ++ WINDOW_END_MARK);
+    fx.aw.writer.end = 0;
+    collectPendingExtraction(&fx.mem, null, null, &fx.aw.writer, alloc, io);
+    try std.testing.expectEqual(@as(usize, 2), countMemories(&fx.mem));
+    const ents = try fx.mem.episodic_mem.retrieveRecent(10);
+    defer fx.mem.episodic_mem.freeEntries(ents);
+    for (ents) |e| try std.testing.expect(!e.superseded());
+    const out = try fx.seen(alloc);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "推翻") == null);
+}
+
+test "supersedes: an overturned statement is not revived by something older than the overturn, and a fact never soft-deletes itself (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "supersede-revive");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t0 = util_time.nowMillis() - 100_000;
+    const old = fact("提交前先跑单元测试，全过再提交", .project_context, t0);
+    try mem.store(old);
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+
+    // 新说法推翻旧说法。
+    {
+        var out = LlmExtraction{};
+        const olds = try alloc.alloc([]const u8, 1);
+        olds[0] = try alloc.dupe(u8, "提交前先跑单元测试，全过再提交");
+        try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, "以后提交前不用跑单元测试了，交给 CI 把关"), .fact_type = .project_context, .importance = 0.85, .supersedes = olds });
+        const counts = try applyLlmExtraction(&mem, null, null, &aw.writer, out);
+        try std.testing.expectEqual(@as(usize, 1), counts.superseded);
+    }
+    const overturned_at = mem.findArena(a, old.id).?.updated_at;
+    try std.testing.expect(mem.findArena(a, old.id).?.superseded());
+
+    // 一份比推翻还早的存档把旧说法原样又提了一遍（同一句话 = 同一个 id）：
+    // 不能把 "superseded:" 冲掉。
+    {
+        var out = LlmExtraction{};
+        out.origin_ms = overturned_at - 50_000;
+        try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, "提交前先跑单元测试，全过再提交"), .fact_type = .project_context, .importance = 0.8 });
+        const counts = try applyLlmExtraction(&mem, null, null, &aw.writer, out);
+        try std.testing.expectEqual(@as(usize, 1), counts.stale_statements);
+        try std.testing.expectEqual(@as(usize, 0), counts.stored + counts.merged);
+        const row = mem.findArena(a, old.id).?;
+        try std.testing.expect(row.superseded());
+        try std.testing.expectEqualStrings("superseded:project_context", row.description);
+        try std.testing.expectEqual(@as(usize, 2), countMemories(&mem));
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "[未恢复]") != null);
+    }
+    // 比推翻晚（用户在推翻之后又亲口说的）：照常写回 = 恢复。
+    {
+        var out = LlmExtraction{};
+        out.origin_ms = overturned_at + 50_000;
+        try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, "提交前先跑单元测试，全过再提交"), .fact_type = .project_context, .importance = 0.8 });
+        const counts = try applyLlmExtraction(&mem, null, null, &aw.writer, out);
+        try std.testing.expectEqual(@as(usize, 1), counts.stored);
+        try std.testing.expectEqual(@as(usize, 0), counts.stale_statements);
+        const row = mem.findArena(a, old.id).?;
+        try std.testing.expect(!row.superseded());
+        try std.testing.expectEqualStrings("project_context", row.description);
+    }
+
+    // 新说法的 supersedes 指向它自己（模型把新旧写成同一句）：不能把自己软删。
+    {
+        var out = LlmExtraction{};
+        const olds = try alloc.alloc([]const u8, 1);
+        olds[0] = try alloc.dupe(u8, "构建产物统一放到 dist 目录下");
+        try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, "构建产物统一放到 dist 目录下"), .fact_type = .technical_fact, .importance = 0.8, .supersedes = olds });
+        const counts = try applyLlmExtraction(&mem, null, null, &aw.writer, out);
+        try std.testing.expectEqual(@as(usize, 1), counts.stored);
+        try std.testing.expectEqual(@as(usize, 0), counts.superseded);
+        const ents = try mem.episodic_mem.retrieveRecent(10);
+        defer mem.episodic_mem.freeEntries(ents);
+        var found = false;
+        for (ents) |e| {
+            if (std.mem.indexOf(u8, e.content, "dist") == null) continue;
+            found = true;
+            try std.testing.expect(!e.superseded());
+        }
+        try std.testing.expect(found);
+    }
+    try std.testing.expect(try tdb.db.checkIntegrity());
+}
+
+test "keyword fallback for an OLD archive cannot revive an overturned statement either (2026-12-12)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "supersede-kw");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const t0 = util_time.nowMillis() - 200_000;
+    const text = "用户总是偏好使用中文回复，代码注释保持中文。";
+    const old = fact(text, .user_preference, t0);
+    try mem.store(old);
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    {
+        var out = LlmExtraction{};
+        const olds = try alloc.alloc([]const u8, 1);
+        olds[0] = try alloc.dupe(u8, text);
+        try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, "回复和注释一律用英文，方便贴进工单"), .fact_type = .user_preference, .importance = 0.85, .supersedes = olds });
+        const counts = try applyLlmExtraction(&mem, null, null, &aw.writer, out);
+        try std.testing.expectEqual(@as(usize, 1), counts.superseded);
+    }
+    const overturned_at = mem.findArena(a, old.id).?.updated_at;
+    const transcript = "[user] " ++ text ++ "\n";
+
+    // 存档被放弃 / 挤出时的关键词兜底：带着存档的时间进去，旧说法救不活。
+    {
+        var sink: [512]u8 = undefined;
+        var sink_writer = std.Io.Writer.fixed(&sink);
+        const counts = keywordFallbackFromTranscript(&mem, null, null, &sink_writer, transcript, overturned_at - 50_000) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), counts.stale_statements);
+        try std.testing.expectEqual(@as(usize, 0), counts.stored + counts.merged);
+        const row = mem.findArena(a, old.id).?;
+        try std.testing.expect(row.superseded());
+        try std.testing.expectEqual(overturned_at, row.updated_at);
+        try std.testing.expectEqual(@as(usize, 2), countMemories(&mem));
+    }
+    // 比推翻晚的（之后又亲口说了——当前会话退出时的兜底，或更晚的存档）：
+    // 照常恢复。时间显式给：与推翻同一毫秒内的"现在"按不晚于推翻处理。
+    {
+        var sink: [512]u8 = undefined;
+        var sink_writer = std.Io.Writer.fixed(&sink);
+        const counts = keywordFallbackFromTranscript(&mem, null, null, &sink_writer, transcript, overturned_at + 50_000) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), counts.stored);
+        try std.testing.expect(!mem.findArena(a, old.id).?.superseded());
+    }
+}
+
+test "health check: a changed failing set is a new incident even when the count and the first rule are unchanged (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    var monitor = runtime_monitor.RuntimeMonitor.init(alloc);
+    var failures: std.ArrayList(runtime_rules.FailedCheck) = .empty;
+    defer failures.deinit(alloc);
+
+    // 429 + 上下文过线。
+    monitor.context.api_rate_limited_count = 2;
+    monitor.context.current_tokens = 90_000;
+    monitor.context.max_tokens = 100_000;
+    try monitor.runChecks(&failures);
+    try std.testing.expectEqual(@as(usize, 2), failures.items.len);
+    var prev: [2][]const u8 = undefined;
+    for (failures.items, 0..) |f, i| prev[i] = f.rule_id;
+    try std.testing.expect(!warnSetChanged(&prev, failures.items));
+
+    // 还是两条、第一条（429）没变，第二条从上下文换成库损坏。
+    monitor.context.current_tokens = 0;
+    monitor.context.db_integrity_ok = false;
+    var again: std.ArrayList(runtime_rules.FailedCheck) = .empty;
+    defer again.deinit(alloc);
+    try monitor.runChecks(&again);
+    try std.testing.expectEqual(@as(usize, 2), again.items.len);
+    try std.testing.expectEqualStrings(prev[0], again.items[0].rule_id);
+    try std.testing.expect(warnSetChanged(&prev, again.items));
+    // 条数变了、同一组换了顺序，都算变了；一模一样不算。
+    try std.testing.expect(warnSetChanged(prev[0..1], again.items));
+    var swapped = [2][]const u8{ prev[1], prev[0] };
+    try std.testing.expect(warnSetChanged(&swapped, failures.items));
+}
+
+test "supersedes parsing ignores malformed shapes, short strings and repeats (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    const reply = "{\"facts\":[{\"type\":\"project_context\",\"content\":\"提交前不用跑测试了，交给 CI\",\"supersedes\":\"not an array\"}," ++
+        "{\"type\":\"project_context\",\"content\":\"构建统一走 release fast 档\",\"supersedes\":[42,\"ab\",{\"a\":1},\"提交前先跑单元测试，全过再提交\",\"提交前先跑单元测试，全过再提交\"]}]," ++
+        "\"entities\":[],\"relations\":[]}" ++ WINDOW_END_MARK;
+    var out = try parseExtractionReply(alloc, reply);
+    defer out.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), out.facts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), out.facts.items[0].supersedes.len);
+    try std.testing.expectEqual(@as(usize, 1), out.facts.items[1].supersedes.len);
+    try std.testing.expectEqualStrings("提交前先跑单元测试，全过再提交", out.facts.items[1].supersedes[0]);
+}
+
+test "existing-facts prompt lists fact rows only and refreshes after new facts land (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    resetExistingPromptForTest();
+    defer resetExistingPromptForTest();
+    var tdb = try TestDb.open(alloc, "existing");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    try mem.store(fact("提交前先跑单元测试\n换行要抹掉", .project_context, util_time.nowMillis()));
+    // 不是"说法"的行：反思（名字 reflection*）、已被推翻的行。
+    try mem.store(.{
+        .id = injection_mod.memoryId("工具调用频繁。", "feedback"),
+        .mem_type = .feedback,
+        .name = "reflection q=1 tools=7",
+        .description = "on_query_complete",
+        .content = "工具调用频繁。",
+        .access_count = 0,
+        .created_at = util_time.nowMillis(),
+        .updated_at = util_time.nowMillis(),
+    });
+    var gone = fact("旧的说法已经被推翻了", .technical_fact, util_time.nowMillis());
+    gone.description = "superseded:technical_fact";
+    try mem.store(gone);
+
+    // 进程刚启动的形状：seq == landed_batches（都是 0）。2026-12-11 真模型核对
+    // 发现这个形状下清单根本不建——第一次补提拿不到"已有事实"，supersedes 在
+    // 主路径上从不生效。
+    existing_prompt_seq = landed_batches;
+    refreshExistingPromptIfNeeded(alloc, &mem);
+    try std.testing.expectEqualStrings("1. 提交前先跑单元测试 换行要抹掉\n", existing_prompt_buf);
+    // 没有新事实落库：不重建。
+    const before = existing_prompt_buf.ptr;
+    refreshExistingPromptIfNeeded(alloc, &mem);
+    try std.testing.expect(existing_prompt_buf.ptr == before);
+
+    var out = LlmExtraction{};
+    try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, "部署脚本统一用 deploy.sh"), .fact_type = .technical_fact, .importance = 0.85 });
+    var sink: [512]u8 = undefined;
+    var sink_writer = std.Io.Writer.fixed(&sink);
+    _ = try applyLlmExtraction(&mem, null, null, &sink_writer, out);
+    refreshExistingPromptIfNeeded(alloc, &mem);
+    // 清单顺序 = 候选池顺序（最新更新在前）：刚落库的排第一。
+    try std.testing.expectEqualStrings("1. 部署脚本统一用 deploy.sh\n2. 提交前先跑单元测试 换行要抹掉\n", existing_prompt_buf);
+}
+
+test "per-question retrieval skips one-word prompts and never returns superseded rows (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "shortq");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    const now = util_time.nowMillis();
+    const target = "继续之前先把 lint 跑一遍再提交代码";
+    var ids: [2][16]u8 = @splat(@splat(0));
+    ids[0][15] = 1;
+    ids[1][15] = 2;
+    try mem.store(.{ .id = ids[0], .mem_type = .project, .name = target[0..24], .description = "project_context", .content = target, .access_count = 0, .created_at = now, .updated_at = now });
+    const beaten = "继续之前先把单元测试跑一遍再提交代码";
+    try mem.store(.{ .id = ids[1], .mem_type = .project, .name = beaten[0..24], .description = "superseded:project_context", .content = beaten, .access_count = 0, .created_at = now, .updated_at = now });
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    // 「继续」这类一句话应答：不查（查出来的是靠通用二元组过线的噪声）。
+    try std.testing.expect(retrieveRelated(&mem, alloc, arena.allocator(), "继续", &.{}) == null);
+    try std.testing.expect(retrieveRelated(&mem, alloc, arena.allocator(), "  好的  ", &.{}) == null);
+    const text = retrieveRelated(&mem, alloc, arena.allocator(), "继续之前先把 lint 跑一遍", &.{}) orelse return error.TestUnexpectedResult;
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "lint") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "单元测试跑一遍") == null);
+}
+
+test "extraction transcript starts with the user messages compaction took away (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (history.items) |m| {
+            for (m.content) |b| {
+                if (b == .text) alloc.free(@constCast(b.text));
+            }
+            alloc.free(@constCast(m.content));
+        }
+        history.deinit(alloc);
+    }
+    const kept = "What the user wrote earlier in this session (verbatim, oldest first; a later message supersedes an earlier one):\n" ++
+        "<ziv:user-said>\n实现订单导入，验收是 1000 行 1 秒内导完\n</ziv:user-said>\n" ++
+        "<ziv:user-said>\n测试文件别碰\n</ziv:user-said>\n\nKey facts kept through compaction:\n- 决定用 WAL 模式\n";
+    try mkText(alloc, &history, .system, kept);
+    try mkText(alloc, &history, .assistant, "[assistant] calls tool Bash");
+    const tr = try renderExtractionTranscript(alloc, history.items);
+    defer alloc.free(tr);
+    // 用户原话在最前，各自成一条 [user] 行；保留块本身（system）不进转录。
+    try std.testing.expect(std.mem.startsWith(u8, tr, KEPT_USER_HEADER ++ "[user] 实现订单导入，验收是 1000 行 1 秒内导完\n[user] 测试文件别碰\n"));
+    try std.testing.expect(std.mem.indexOf(u8, tr, "Key facts kept") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tr, "<ziv:user-said>") == null);
+}
+
+test "MemoryForget requests are applied on the main thread: unique prefix deletes, ambiguous / pinned / missing do not (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "forgetq");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    const now = util_time.nowMillis();
+    const a1 = fact("构建统一用 zig build，不要用 make", .technical_fact, now);
+    const a2 = fact("构建统一用 zig build，开 ReleaseFast", .technical_fact, now);
+    const pinned = fact("提交前先跑单元测试，全过再提交", .project_context, now);
+    try mem.store(a1);
+    try mem.store(a2);
+    try mem.store(pinned);
+    try std.testing.expect(mem.setPinned(.project, pinned.id, true));
+
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    // 队列里没有东西：什么都不做。
+    applyForgetRequests(&mem, &aw.writer);
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
+
+    try std.testing.expect(memory_forget.request("构建统一用 zig build")); // 两条同名开头：分不清
+    try std.testing.expect(memory_forget.request("构建统一用 zig build，开 ReleaseFast")); // 恰好一条
+    try std.testing.expect(memory_forget.request("提交前先跑单元测试，全过再提交")); // 置顶：不删
+    try std.testing.expect(memory_forget.request("库里没有这一行，模型记错了"));
+    applyForgetRequests(&mem, &aw.writer);
+    try std.testing.expectEqual(@as(usize, 2), countMemories(&mem));
+    const out = try alloc.dupe(u8, aw.written());
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "记忆删除（模型请求）") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "分不清是哪一条") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "置顶的，不删") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "没有以这段文字开头的记忆") != null);
+    // 取走了：再跑一次没有新输出。
+    const n = aw.written().len;
+    applyForgetRequests(&mem, &aw.writer);
+    try std.testing.expectEqual(n, aw.written().len);
+}
+
+test "memory health: backlog probe counts archives, retries and give-ups; /memory shows both signals (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var io_state = std.Io.Threaded.init(arena.allocator(), .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var fx: PendingFixture = undefined;
+    try fx.open(alloc, io, "backlog");
+    defer fx.close();
+
+    // 空目录：没有积压，backlogLine 为 null。
+    const none = pendingBacklog(alloc, io);
+    try std.testing.expectEqual(@as(usize, 0), none.archives);
+    var buf: [320]u8 = undefined;
+    try std.testing.expect(backlogLine(&buf, none, util_time.nowMillis()) == null);
+
+    try pendingPut(io, PENDING_OLD_STEM ++ ".txt", PENDING_TRANSCRIPT);
+    try pendingPut(io, PENDING_NEW_STEM ++ ".txt", PENDING_TRANSCRIPT);
+    try pendingPut(io, PENDING_OLD_STEM ++ ".retry", "3 1799999999999");
+    try pendingPut(io, PENDING_NEW_STEM ++ ".gaveup", "transport");
+    const bl = pendingBacklog(alloc, io);
+    try std.testing.expectEqual(@as(usize, 2), bl.archives);
+    try std.testing.expectEqual(@as(?i64, try std.fmt.parseInt(i64, PENDING_OLD_STEM, 10)), bl.oldest_ms);
+    try std.testing.expectEqual(@as(usize, 1), bl.retrying);
+    try std.testing.expectEqual(@as(u64, 3), bl.max_retries);
+    try std.testing.expectEqual(@as(usize, 1), bl.gave_up);
+    const line = backlogLine(&buf, bl, try std.fmt.parseInt(i64, PENDING_OLD_STEM, 10) + 3 * 24 * 3600 * 1000) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, line, "2 archive(s) waiting for the LLM, oldest 3d ago") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "1 stuck retrying after gateway failures (up to 3 retries)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "1 given up") != null);
+
+    // /memory：最近学到新记忆的时间 + 积压行。
+    _ = try applyLlmExtraction(&fx.mem, null, null, &fx.aw.writer, blk: {
+        var out = LlmExtraction{};
+        try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, "构建统一用 zig build -Doptimize=ReleaseFast"), .fact_type = .technical_fact, .importance = 0.85 });
+        break :blk out;
+    });
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    try runMemoryCommand(alloc, &fx.mem, 0, &.{}, "", &aw.writer, null, io);
+    const out = try alloc.dupe(u8, aw.written());
+    defer alloc.free(out);
+    const now = util_time.localDateTime(util_time.nowMillis());
+    var today: [64]u8 = undefined;
+    const date = try std.mem.print(&today, "last new memory learned: {d:0>4}-{d:0>2}-{d:0>2}", .{ now.year, now.month, now.day });
+    try std.testing.expect(std.mem.indexOf(u8, out, date) != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "extraction backlog: 2 archive(s)") != null);
+    // 传 null 的 io：不看积压那一行。
+    aw.writer.end = 0;
+    try runMemoryCommand(alloc, &fx.mem, 0, &.{}, "", &aw.writer, null, null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "extraction backlog") == null);
+    // 空库：never。
+    var empty = TestDb.open(alloc, "backlog-empty") catch return error.TestUnexpectedResult;
+    var emem = memory_mod.MemorySystem.init(alloc, &empty.db);
+    try std.testing.expect(lastLearnedAt(&emem, alloc) == null);
+    emem.deinit();
+    empty.close(alloc);
+}
+
+test "lesson_learned rides the normal extraction path: project layer, typed, injected; keyword fallback never yields it (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "lesson");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    const out = try parseExtractionReply(
+        alloc,
+        "{\"facts\":[{\"type\":\"lesson_learned\",\"content\":\"Bash 输出很长时要先接 tail 再跑，否则整个输出预算都花在刷屏上\"}," ++
+            "{\"type\":\"lesson_learned\",\"content\":\"用户只打招呼时不要接着上一批继续写，先问要做什么\"}]," ++
+            "\"entities\":[],\"relations\":[]}" ++ WINDOW_END_MARK,
+    );
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    const counts = try applyLlmExtraction(&mem, null, null, &aw.writer, out);
+    try std.testing.expectEqual(@as(usize, 2), counts.stored);
+    {
+        const ents = try mem.episodic_mem.retrieveRecent(10);
+        defer mem.episodic_mem.freeEntries(ents);
+        try std.testing.expectEqual(@as(usize, 2), ents.len);
+        for (ents) |e| {
+            try std.testing.expectEqualStrings("lesson_learned", e.description);
+            try std.testing.expect(e.mem_type == .project); // 教训是项目层的，不是跨项目的用户偏好
+        }
+    }
+    // 提取提示词确实在问这一类。
+    try std.testing.expect(std.mem.indexOf(u8, EXTRACT_INSTRUCTION, "lesson_learned is for what went wrong in THIS session") != null);
+    // 注入照常。
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const entries = try mem.retrieveTiersArena(arena.allocator(), 1000);
+    const block = (try injection_mod.buildMemoryBlock(alloc, entries, 4000)).?;
+    defer alloc.free(block.text);
+    try std.testing.expect(std.mem.indexOf(u8, block.text, "先接 tail 再跑") != null);
+    // 关键词兜底：任何触发词都不产出这一类。
+    var engine = extraction_mod.ExtractionEngine.init(alloc);
+    defer engine.deinit();
+    const facts = try engine.extractFromMessage("user", "以后总是先看日志再决定怎么修复");
+    defer {
+        for (facts) |f| alloc.free(f.content);
+        if (facts.len > 0) alloc.free(@constCast(facts));
+    }
+    for (facts) |f| try std.testing.expect(f.fact_type != .lesson_learned);
+}
+
+test "worth gate: greetings, progress reports and cut-off sentences never reach the store (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "worthgate");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    const keep = "用户只是打招呼时先问要做什么，不要凭历史记忆接着写项目";
+    const junk = [_][]const u8{
+        "你好！要不要我先看看 PROGRESS.md，确认进度然后继续写？",
+        "12/12 全绿。批次 19（持久化板块收尾）：memtable、fractal_tree 全部完成。",
+        "确认根因：回代必须按主元列降序。修复正式文件：",
+        "助手名为 Ziv，是在用户终端工作的 AI 编程代理。",
+    };
+
+    // 模型提取：一条值得留 + 四条噪声 → 只有那条进库，其余计数。
+    {
+        var out = LlmExtraction{};
+        try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, keep), .fact_type = .user_preference, .importance = 0.85 });
+        for (junk) |j| try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, j), .fact_type = .project_context, .importance = 0.85 });
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        const counts = try applyLlmExtraction(&mem, null, null, &aw.writer, out); // 接管 out 的释放
+        try std.testing.expectEqual(@as(usize, 1), counts.stored);
+        try std.testing.expectEqual(@as(usize, 4), counts.filtered);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "[过滤]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "助手名为") == null); // 被拒的原文不进提示
+    }
+    try std.testing.expectEqual(@as(usize, 1), countMemories(&mem));
+
+    // 关键词兜底走同一个门：全是旁白就一条不入库，也没有"已保存"。
+    // （storeCandidates 先按 φ 选前 target 条再入库，所以被拒的条数是 target。）
+    {
+        var candidates: std.ArrayList(extraction_mod.ExtractedFact) = .empty;
+        defer freeCandidates(alloc, &candidates);
+        for (0..2) |_| {
+            for (junk[0..4]) |j| try candidates.append(alloc, .{ .content = try alloc.dupe(u8, j), .fact_type = .technical_fact, .importance = 0.7 });
+        }
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        const counts = try storeCandidates(&mem, null, &aw.writer, candidates.items, null);
+        try std.testing.expectEqual(@as(usize, 0), counts.stored);
+        // 过滤在 φ 之前：8 条全被判掉，一条都没轮到 φ 的名额（审查修正前是
+        // 先取 φ 的 4 条再过滤，另外 4 条噪声白白占着名额）。
+        try std.testing.expectEqual(candidates.items.len, counts.filtered);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Saved") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), countMemories(&mem));
+    // 提取提示词也交代了这一类不要提。
+    try std.testing.expect(std.mem.indexOf(u8, EXTRACT_INSTRUCTION, "progress reports or self-description") != null);
+}
+
+test "extraction transcript: the previous summary (user role, model-written) is not rendered as user speech (2026-12-11 审查)" {
+    const alloc = std.testing.allocator;
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer freeTextHistory(alloc, &history);
+    try mkText(alloc, &history, .system, "You are Ziv");
+    try mkText(alloc, &history, .user, compaction.SUMMARY_PREFIX ++ "\n\n1. Primary Request: build the parser\n2. Key Technical Concepts: recursive descent");
+    try mkText(alloc, &history, .assistant, "收到");
+    try mkText(alloc, &history, .user, "以后注释一律写中文");
+    const transcript = try renderExtractionTranscript(alloc, history.items);
+    defer alloc.free(transcript);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, compaction.SUMMARY_PREFIX) == null);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "Primary Request") == null);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "[user] 以后注释一律写中文") != null);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "[assistant] 收到") != null);
+}
+
+test "session signals: only what went wrong is written, as counts, after the transcript; keyword fallback ignores the section (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    var bus = task_mod.EventBus.init(alloc);
+    defer bus.deinit();
+
+    // 没出过错：没有这一段（例行事件不算）。
+    try std.testing.expect(sessionSignalsText(alloc, &bus, null) == null);
+    bus.emit(.{ .user_query_start = {} });
+    bus.emit(.{ .memory_updated = .{ .stored = 2 } });
+    bus.emit(.{ .knowledge_updated = .{ .added = 1 } });
+    bus.emit(.{ .lessons_produced = .{ .count = 1, .background = false } });
+    try std.testing.expect(sessionSignalsText(alloc, &bus, null) == null);
+    try std.testing.expect(sessionSignalsText(alloc, null, null) == null);
+
+    bus.emit(.{ .error_detected = .{ .errors = 1 } });
+    bus.emit(.{ .error_detected = .{ .errors = 1 } });
+    bus.emit(.{ .task_completed = .{ .jobs = 6 } });
+    bus.emit(.{ .task_failed = .{ .ok = 0, .failed = 3 } });
+    bus.emit(.{ .budget_burned = {} });
+    bus.emit(.{ .user_concern_raised = {} });
+    // 健康检查告警：规则名来自监控自己的计数（环里只有个数）。
+    var monitor = runtime_monitor.RuntimeMonitor.init(alloc);
+    monitor.context.current_tokens = 90_000;
+    monitor.context.max_tokens = 100_000;
+    var failures: std.ArrayList(runtime_rules.FailedCheck) = .empty;
+    defer failures.deinit(alloc);
+    _ = try monitor.runChecksCounted(&failures);
+    bus.emit(.{ .resource_warning = .{ .failed_checks = 1 } });
+
+    const text = sessionSignalsText(alloc, &bus, &monitor) orelse return error.TestUnexpectedResult;
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, SIGNALS_HEAD));
+    try std.testing.expect(std.mem.indexOf(u8, text, "- tool errors: 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "- subagent jobs: 3 of 9 failed\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "- reasoning exhausted the output budget and the request had to be resent: 1 time(s)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "- the user interrupted the assistant mid-generation (Esc): 1 time(s)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "- runtime warnings from the periodic health checks: 1 (context_overflow x1)\n") != null);
+    // 例行事件不出现。
+    try std.testing.expect(std.mem.indexOf(u8, text, "user query") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "memories stored") == null);
+    // 没有监控可问：如实说规则名拿不到。
+    const no_mon = sessionSignalsText(alloc, &bus, null).?;
+    defer alloc.free(no_mon);
+    try std.testing.expect(std.mem.indexOf(u8, no_mon, "rule names unavailable") != null);
+
+    // 进存档：在转录之后；关键词兜底不把这一段当成发言来扫。
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var io_state = std.Io.Threaded.init(arena.allocator(), .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var fx: PendingFixture = undefined;
+    try fx.open(alloc, io, "signals");
+    defer fx.close();
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer freeTextHistory(alloc, &history);
+    try mkText(alloc, &history, .user, PENDING_TRANSCRIPT);
+    // 没有模型：先跑关键词兜底（转录里的那一条偏好入库），再存档。
+    sessionEndExtraction(&fx.mem, null, &history, &bus, &fx.aw.writer, null, alloc, io, null, 2048, &monitor);
+    {
+        const files = try pendingListing(alloc, io);
+        defer alloc.free(files);
+        const txt_at = std.mem.indexOf(u8, files, ".txt") orelse return error.TestUnexpectedResult;
+        var name_start = txt_at;
+        while (name_start > 0 and files[name_start - 1] != ' ') name_start -= 1;
+        const body = try pendingRead(alloc, io, files[name_start .. txt_at + 4]);
+        defer alloc.free(body);
+        const tr_at = std.mem.indexOf(u8, body, PENDING_TRANSCRIPT).?;
+        const sig_at = std.mem.indexOf(u8, body, SIGNALS_HEAD).?;
+        try std.testing.expect(tr_at < sig_at);
+        try std.testing.expect(std.mem.indexOf(u8, body, "- tool errors: 2\n") != null);
+        // 拿这份带信号的存档跑兜底：信号段不出事实（还是转录里那一条）。
+        var sink: [512]u8 = undefined;
+        var sink_writer = std.Io.Writer.fixed(&sink);
+        const counts = keywordFallbackFromTranscript(&fx.mem, null, null, &sink_writer, body, null) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 1), counts.stored + counts.merged);
+        try std.testing.expectEqual(@as(usize, 1), countMemories(&fx.mem));
+        const ents = fx.mem.episodic_mem.retrieveRecent(10) catch return error.TestUnexpectedResult;
+        defer fx.mem.episodic_mem.freeEntries(ents);
+        for (ents) |e| {
+            try std.testing.expect(std.mem.indexOf(u8, e.content, "tool errors") == null);
+        }
+    }
+}
+
+test "second-round review: user speech keeps its shape on the keyword path; the old summary is not scanned; supersede matches flattened rows (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "round2");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+
+    // (a) 关键词兜底：用户原话里带"让我先"「我是一名 AI 训练师」——内容类的规则
+    // 不适用，只查形状。没有模型时这条路是唯一来源，此前这两句会被挡掉。
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer freeTextHistory(alloc, &history);
+    // 上一版摘要（user 角色、模型写的）夹在中间：不当用户发言扫。
+    try mkText(alloc, &history, .system, "You are Ziv");
+    try mkText(alloc, &history, .user, compaction.SUMMARY_PREFIX ++ "\n\n1. Primary Request: always use tabs\n2. never commit to main");
+    try mkText(alloc, &history, .assistant, "好的");
+    try mkText(alloc, &history, .user, "以后提交前让我先看一遍 diff，不要直接推。");
+    {
+        var candidates: std.ArrayList(extraction_mod.ExtractedFact) = .empty;
+        defer freeCandidates(alloc, &candidates);
+        try collectHistoryCandidates(alloc, &history, &candidates);
+        // 摘要里的 always / never 不产候选；用户那句产一条，带 from_user。
+        try std.testing.expectEqual(@as(usize, 1), candidates.items.len);
+        try std.testing.expect(candidates.items[0].from_user);
+        try std.testing.expect(std.mem.indexOf(u8, candidates.items[0].content, "让我先看一遍") != null);
+        var aw: std.Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        const counts = try storeCandidates(&mem, null, &aw.writer, candidates.items, null);
+        try std.testing.expectEqual(@as(usize, 1), counts.stored);
+        try std.testing.expectEqual(@as(usize, 0), counts.filtered);
+    }
+
+    // (b) 库里那一行带换行：清单里抹成空格，模型照清单回抄，照样对得上。
+    const now = util_time.nowMillis();
+    try mem.store(.{ .id = @splat(5), .mem_type = .project, .name = "r", .description = "project_context", .content = "部署步骤：\n先跑迁移，再重启服务", .access_count = 0, .created_at = now, .updated_at = now });
+    resetExistingPromptForTest();
+    defer resetExistingPromptForTest();
+    refreshExistingPromptIfNeeded(alloc, &mem);
+    try std.testing.expect(std.mem.indexOf(u8, existing_prompt_buf_for_test(), "部署步骤： 先跑迁移，再重启服务") != null);
+    try std.testing.expect(std.mem.indexOf(u8, existing_prompt_buf_for_test(), "\n先跑迁移") == null); // 换行不在清单里
+    var out = LlmExtraction{};
+    try out.facts.append(alloc, .{ .content = try alloc.dupe(u8, "部署改为蓝绿发布，不再重启服务"), .fact_type = .project_context, .importance = 0.85 });
+    const olds = try alloc.alloc([]const u8, 1);
+    olds[0] = try alloc.dupe(u8, "部署步骤： 先跑迁移，再重启服务");
+    out.facts.items[0].supersedes = olds;
+    var aw2: std.Io.Writer.Allocating = .init(alloc);
+    defer aw2.deinit();
+    const c2 = try applyLlmExtraction(&mem, null, null, &aw2.writer, out); // 接管 out 的释放
+    try std.testing.expectEqual(@as(usize, 1), c2.superseded);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const row = mem.findArena(arena.allocator(), @splat(5)).?;
+    try std.testing.expect(row.superseded());
+}
+
+/// 测试用：当前的"已有事实"清单（给上面的断言看）。
+fn existing_prompt_buf_for_test() []const u8 {
+    return existing_prompt_buf;
+}
+
+test "vector index is rebuilt when the rows were embedded by an older algorithm (2026-12-11 审查)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "vecreindex");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    try std.testing.expect(tdb.db.vec_ready);
+    const now = util_time.nowMillis();
+    try mem.store(.{ .id = @splat(4), .mem_type = .project, .name = "w", .description = "project_context", .content = "数据库统一用 WAL 模式，不要改成 delete 模式", .access_count = 0, .created_at = now, .updated_at = now });
+    // 入库时按现在的算法建了索引、打了版本标记：不用重建。
+    try std.testing.expect(vec_dedup.indexIsCurrent(&tdb.db));
+    try std.testing.expectEqual(@as(usize, 0), reindexVectorsIfNeeded(&mem));
+    var hits: [2]vec_dedup.Hit = undefined;
+    try std.testing.expectEqual(@as(usize, 1), vec_dedup.knn(&tdb.db, "sqlite 用什么 journal 模式", &hits));
+
+    // 老库的形状：有向量、版本标记是旧算法。
+    try tdb.db.exec("UPDATE vec_meta SET value = 'old-algo'");
+    try std.testing.expect(!vec_dedup.indexIsCurrent(&tdb.db));
+    try std.testing.expectEqual(@as(usize, 1), reindexVectorsIfNeeded(&mem));
+    try std.testing.expect(vec_dedup.indexIsCurrent(&tdb.db));
+    // 重建之后索引里还是那一行（没有丢、没有多）。
+    try std.testing.expectEqual(@as(usize, 1), vec_dedup.knn(&tdb.db, "sqlite 用什么 journal 模式", &hits));
+    const want_id: [16]u8 = @splat(4);
+    try std.testing.expectEqual(want_id, hits[0].id);
+    try std.testing.expectEqual(@as(usize, 0), reindexVectorsIfNeeded(&mem)); // 再跑一次：无事可做
+}
+
+test "/memory search: keyword hits first, then close-in-wording rows read back from the vector index (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    var tdb = try TestDb.open(alloc, "memsearch_cmd");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+    const now = util_time.nowMillis();
+    try mem.store(.{ .id = @splat(1), .mem_type = .project, .name = "w", .description = "project_context", .content = "数据库统一用 WAL 模式，不要改成 delete 模式", .access_count = 0, .created_at = now, .updated_at = now });
+    // 第二条更新得更晚：库序（新的在前）里它排在第一条前面。
+    try mem.store(.{ .id = @splat(2), .mem_type = .project, .name = "g", .description = "user_preference", .content = "用户只是打招呼时不要接着写项目，必须等待明确的任务指令", .access_count = 0, .created_at = now, .updated_at = now + 1000 });
+    try std.testing.expect(tdb.db.vec_ready);
+
+    const run = struct {
+        fn cmd(al: std.mem.Allocator, m: *memory_mod.MemorySystem, injected: usize, ids: []const [16]u8, args: []const u8) ![]u8 {
+            var aw: std.Io.Writer.Allocating = .init(al);
+            defer aw.deinit();
+            try runMemoryCommand(al, m, injected, ids, args, &aw.writer, null, null);
+            return al.dupe(u8, aw.written());
+        }
+    }.cmd;
+
+    // 关键词命中；太短的词不查相近（向量只由几个通用二元组构成）。
+    {
+        const out = try run(alloc, &mem, 2, &.{ @splat(1), @splat(2) }, "search WAL");
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Matching memories") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "WAL 模式") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "close in wording") == null);
+    }
+    // 空格分开的多个关键词：含任一个就命中，命中多的排前面。
+    {
+        const out = try run(alloc, &mem, 2, &.{ @splat(1), @splat(2) }, "search 模式 打招呼");
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Matching memories — most keyword hits first (2 of 2)") != null);
+        // 两条各命中一个关键词：保持库序（新的在前）。
+        try std.testing.expect(std.mem.indexOf(u8, out, "打招呼时不要接着写项目").? < std.mem.indexOf(u8, out, "WAL 模式").?);
+    }
+    {
+        const out = try run(alloc, &mem, 2, &.{ @splat(1), @splat(2) }, "search delete 模式");
+        defer alloc.free(out);
+        // 只有第一条含这两个词；11 字节不到相近的门槛，不补相近。
+        try std.testing.expect(std.mem.indexOf(u8, out, "Matching memories — most keyword hits first (1 of 1)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "WAL 模式") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "打招呼时不要接着写项目") == null);
+    }
+    // 没有关键词命中，但词面相近——读的是向量索引。
+    {
+        const out = try run(alloc, &mem, 2, &.{ @splat(1), @splat(2) }, "search 用户打招呼的时候希望怎么做");
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Matching memories") == null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "close in wording (vector index)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "打招呼时不要接着写项目") != null);
+    }
+    // 关键词命中之外再补相近的（不重复）。
+    {
+        const out = try run(alloc, &mem, 2, &.{ @splat(1), @splat(2) }, "search delete 用户打招呼的时候希望怎么做");
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Matching memories") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Close in wording (vector index, no keyword)") != null);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "WAL 模式"));
+    }
+    // 都没有：如实说。
+    {
+        const out = try run(alloc, &mem, 2, &.{ @splat(1), @splat(2) }, "search kubernetes ingress controller");
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "No memory contains") != null);
+    }
+    // 状态行：哪一层在哪里读。
+    {
+        // 块建成时有两条（id 1、2）；之后 id 1 被删、又落了一条新的（id 3，在块外）：
+        // 块外 = 2 − 1 = 1。拿建块时的条数（injected = 2）去减会算成 0、把这一行吞掉。
+        try std.testing.expect(mem.forget(.project, @splat(1)));
+        try mem.store(.{ .id = @splat(3), .mem_type = .project, .name = "n", .description = "technical_fact", .content = "新建的索引文件要加进 .gitignore", .access_count = 0, .created_at = now + 2000, .updated_at = now + 2000 });
+        const out = try run(alloc, &mem, 2, &.{ @splat(1), @splat(2) }, "");
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "session rules (working memory): 0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "outside the memory block: 1 of 2 memories") != null);
+    }
+    _ = mem.captureSessionRule("以后注释一律写中文。", now);
+    {
+        const out = try run(alloc, &mem, 2, &.{ @splat(2), @splat(3) }, "");
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "session rules (working memory): 1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "outside the memory block") == null); // 两条都在块里
+    }
+    mem.clearSessionRules();
+    memory_mod.working.clearPublished();
 }

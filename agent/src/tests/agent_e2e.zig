@@ -28,7 +28,7 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 // ── mock gateway ─────────────────────────────────────────────────────
 
-const MockMode = enum { happy, stall, gate_yes, gate_no, fail, happy_ka, truncate_once, truncate_always, slow_ok, gzip_json, not_json, gzip_models, gzip_sse };
+const MockMode = enum { happy, stall, fail, happy_ka, truncate_once, truncate_always, slow_ok, gzip_json, not_json, gzip_models, gzip_sse };
 
 const MockServer = struct {
     mode: MockMode,
@@ -41,6 +41,10 @@ const MockServer = struct {
     /// 允许两个 listener 绑同一个端口，后来的连接会落到**先绑**的那个上——
     /// 不想被前一个测试的残留截胡，就换一个窗口。
     port_base: u16 = 18810,
+    /// 最近一次收到的请求（头 + 体）。给"请求里带没带某段内容"的断言用——
+    /// 只在**只有一发在飞**的场景里读（同步档提取一发一个连接）。
+    last_request: [64 * 1024]u8 = undefined,
+    last_request_len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 };
 
 /// Fixed port window with probing — std.Io.net has no getsockname helper
@@ -91,7 +95,7 @@ fn mockServe(server: *MockServer) void {
     server.port = listener.port; // published before the accept loop starts
     while (server.running.load(.acquire)) {
         const stream = listener.server.accept(io) catch break; // listener closed → exit
-        if (!readRequest(stream, io)) {
+        if (!readRequest(stream, io, server)) {
             stream.close(io);
             continue;
         }
@@ -118,7 +122,7 @@ fn mockServe(server: *MockServer) void {
                 writeAll(stream, io, body);
                 stream.close(io);
             },
-            .happy, .gate_yes, .gate_no, .truncate_once, .truncate_always => {
+            .happy, .truncate_once, .truncate_always => {
                 writeResponse(stream, io, server.mode, server.served.load(.monotonic));
                 stream.close(io);
             },
@@ -188,7 +192,7 @@ fn stallParker(server: *MockServer, stream: std.Io.net.Stream) void {
 
 /// Consume headers + Content-Length body (std.http always sends CL for a
 /// complete body; chunked would hang this loop — not our client's shape).
-fn readRequest(stream: std.Io.net.Stream, io: std.Io) bool {
+fn readRequest(stream: std.Io.net.Stream, io: std.Io, server: ?*MockServer) bool {
     var rbuf: [8192]u8 = undefined;
     var fr = stream.reader(io, &rbuf);
     const r = &fr.interface;
@@ -209,7 +213,14 @@ fn readRequest(stream: std.Io.net.Stream, io: std.Io) bool {
         }
         // 没有正文的请求（GET / 无体 POST）不带 Content-Length：按 0 算。
         const cl = parseContentLength(buf[0..header_end]) orelse 0;
-        if (len >= header_end + cl) return true;
+        if (len >= header_end + cl) {
+            if (server) |s| {
+                const kept = @min(len, s.last_request.len);
+                @memcpy(s.last_request[0..kept], buf[0..kept]);
+                s.last_request_len.store(kept, .release);
+            }
+            return true;
+        }
     }
     return false;
 }
@@ -234,8 +245,6 @@ fn writeResponse(stream: std.Io.net.Stream, io: std.Io, mode: MockMode, served: 
         .truncate_once => if (served <= 1) truncated_body else summary_body,
         .slow_ok => extraction_body,
         .truncate_always => truncated_body,
-        .gate_yes => "{\"id\":\"mock\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"yes\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}",
-        .gate_no => "{\"id\":\"mock\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"no\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}",
         else => happy_body,
     };
     var rsp: [256]u8 = undefined;
@@ -509,8 +518,10 @@ test "hybrid compact E2E: mock gateway summarizes, layout is three-tier" {
         if (b == .text and std.mem.indexOf(u8, b.text, "Here is a summary") != null) has_summary = true;
     };
     try std.testing.expect(has_summary);
+    // 只数 history[1..]：system 消息上的保留块里有被压段用户原话的逐字拷贝
+    // （2026-12-10 起），它们同样含 "user question round"。
     var kept_rounds: usize = 0;
-    for (history.items) |m| for (m.content) |b| {
+    for (history.items[1..]) |m| for (m.content) |b| {
         if (b == .text and std.mem.indexOf(u8, b.text, "user question round") != null) kept_rounds += 1;
     };
     try std.testing.expectEqual(@as(usize, 5), kept_rounds);
@@ -524,85 +535,6 @@ test "hybrid compact E2E: mock gateway summarizes, layout is three-tier" {
     try std.testing.expect(after_tokens * 10 < before_tokens * 4);
     try std.testing.expect(total_in + total_out > 0); // usage accounted
     alloc.free(settings.api_keys.openai_base_url.?);
-}
-
-// ── P5 insight quality gate E2E ──────────────────────────────────────
-
-fn runReflectionWithMockGate(
-    comptime mode: MockMode,
-    comptime expect_stored: bool,
-) !void {
-    const alloc = std.heap.smp_allocator;
-    const server = try spawnMock(mode);
-    const port = server.port;
-    defer server.running.store(false, .release);
-
-    var io_state = std.Io.Threaded.init(alloc, .{});
-    defer io_state.deinit();
-    const io = io_state.io();
-
-    const memory_ops = @import("../session/memory_ops.zig");
-    const reflection_mod = @import("../memory/reflection.zig");
-    const memory_mod = @import("../memory/mod.zig");
-    const model_switcher = @import("../session/model_switcher.zig");
-    const config_mod = @import("../config.zig");
-    const fs_ops = @import("../util/fs_ops.zig");
-    const database_mod = @import("../storage/database.zig");
-    const time_mod2 = @import("../util/time.zig");
-
-    var pbuf: [128]u8 = undefined;
-    const db_path = try std.mem.print(&pbuf, "/tmp/ziv_gate_{d}.db", .{time_mod2.nowMillis()});
-    defer _ = fs_ops.deleteFile(db_path);
-    var db = try database_mod.Database.init(alloc, db_path);
-    defer db.deinit();
-    try db.runMigrations();
-    var mem = memory_mod.MemorySystem.init(alloc, &db);
-    defer mem.deinit();
-
-    var settings = config_mod.Settings{};
-    settings.default_model = "gpt-mock-e2e";
-    settings.api_keys.openai = "test-key";
-    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{port});
-    var switcher = model_switcher.ModelSwitcher.init(settings, io);
-    defer switcher.deinit();
-    const prov = try switcher.getProvider();
-    defer alloc.free(settings.api_keys.openai_base_url.?);
-
-    var reflector = reflection_mod.ReflectionEngine.init(alloc);
-    defer reflector.deinit();
-    // Actionable window: error rate 1/2 > 38.2% → heuristic insight fires.
-    var window: std.ArrayList([]u8) = .empty;
-    defer {
-        for (window.items) |q| alloc.free(q);
-        window.deinit(alloc);
-    }
-    try window.append(alloc, try alloc.dupe(u8, "query one"));
-    try window.append(alloc, try alloc.dupe(u8, "query two"));
-    var tools: u32 = 0;
-    var errors: u32 = 1;
-    var aw: std.Io.Writer.Allocating = .init(alloc);
-    defer aw.deinit();
-
-    memory_ops.runReflection(&reflector, &mem, &window, &tools, &errors, alloc, &aw.writer, prov, .full, null, null);
-
-    // Exactly one gate round trip.
-    try std.testing.expectEqual(@as(u32, 1), server.served.load(.monotonic));
-    const ents = try mem.episodic_mem.retrieveRecent(10);
-    defer mem.episodic_mem.freeEntries(ents);
-    if (expect_stored) {
-        try std.testing.expectEqual(@as(usize, 1), ents.len);
-        try std.testing.expect(std.mem.indexOf(u8, ents[0].content, "失败率") != null);
-    } else {
-        try std.testing.expectEqual(@as(usize, 0), ents.len);
-    }
-}
-
-test "P5 quality gate: mock curator says no → misdiagnosis never stored" {
-    try runReflectionWithMockGate(.gate_no, false);
-}
-
-test "P5 quality gate: mock curator says yes → insight stored" {
-    try runReflectionWithMockGate(.gate_yes, true);
 }
 
 // ── P2.6 bounded exit extraction E2E ─────────────────────────────────
@@ -667,7 +599,7 @@ test "bounded exit extraction: stalled gateway falls back within deadline" {
     defer aw.deinit();
     const cfg = memory_ops.backgroundLlmConfig(alloc, &switcher);
     const t0 = time_mod2.nowMillis();
-    memory_ops.extractSessionMemoriesBounded(&mem, null, &history, null, &aw.writer, null, alloc, cfg, 16384, 1500);
+    memory_ops.extractSessionMemoriesBounded(&mem, null, &history, null, &aw.writer, null, alloc, cfg, 16384, 1500, "");
     const elapsed = time_mod2.nowMillis() - t0;
 
     // The whole call must land just past the 1.5s deadline (+heuristic run),
@@ -682,6 +614,80 @@ test "bounded exit extraction: stalled gateway falls back within deadline" {
     // The user-visible notice landed.
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "正在提取本会话记忆") != null);
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "降级") != null);
+    alloc.free(settings.api_keys.openai_base_url.?);
+}
+
+// 同步档（ZIV_EXIT_EXTRACT_MS>0）的提取请求也带会话信号，位置在转录之后——
+// 与延迟档的存档同一位置（2026-12-11 审查：此前只有延迟档带）。
+test "bounded exit extraction: the sync tier carries the session signals after the transcript" {
+    const alloc = std.heap.smp_allocator;
+    const server = try spawnMockAt(.slow_ok, 18880); // 死线过了才回 → 这次给足死线
+    defer server.running.store(false, .release);
+
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+
+    const memory_ops = @import("../session/memory_ops.zig");
+    const memory_mod = @import("../memory/mod.zig");
+    const model_switcher = @import("../session/model_switcher.zig");
+    const config_mod = @import("../config.zig");
+    const fs_ops = @import("../util/fs_ops.zig");
+    const database_mod = @import("../storage/database.zig");
+    const llm = @import("../llm/mod.zig");
+
+    var pbuf: [128]u8 = undefined;
+    const db_path = try std.mem.print(&pbuf, "/tmp/ziv_bexsig_{d}.db", .{time_mod.nowMillis()});
+    defer _ = fs_ops.deleteFile(db_path);
+    var db = try database_mod.Database.init(alloc, db_path);
+    defer db.deinit();
+    try db.runMigrations();
+    var mem = memory_mod.MemorySystem.init(alloc, &db);
+    defer mem.deinit();
+
+    var settings = config_mod.Settings{};
+    settings.default_model = "gpt-mock-e2e";
+    settings.api_keys.openai = "test-key";
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
+    var switcher = model_switcher.ModelSwitcher.init(settings, io);
+    defer switcher.deinit();
+
+    var history: std.ArrayList(llm.Message) = .empty;
+    {
+        const b = try alloc.alloc(llm.ContentBlock, 1);
+        b[0] = .{ .text = try alloc.dupe(u8, "SYSTEM") };
+        try history.append(alloc, .{ .role = .system, .content = b, .timestamp = 0 });
+        const b2 = try alloc.alloc(llm.ContentBlock, 1);
+        b2[0] = .{ .text = try alloc.dupe(u8, "we decided to use sqlite WAL mode for the app database") };
+        try history.append(alloc, .{ .role = .user, .content = b2, .timestamp = 1 });
+    }
+    defer {
+        for (history.items) |m| {
+            for (m.content) |blk| switch (blk) {
+                .text => |t| alloc.free(t),
+                else => {},
+            };
+            alloc.free(@constCast(m.content));
+        }
+        history.deinit(alloc);
+    }
+
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    const cfg = memory_ops.backgroundLlmConfig(alloc, &switcher);
+    const signals = memory_ops.SIGNALS_HEAD ++ "- tool errors: 3\n";
+    memory_ops.extractSessionMemoriesBounded(&mem, null, &history, null, &aw.writer, null, alloc, cfg, 16384, 8_000, signals);
+
+    // 模型结果落库（不是超时退兜底）。
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "LLM extraction") != null);
+    // 请求里：转录在前，会话信号紧随其后。
+    const n = server.last_request_len.load(.acquire);
+    try std.testing.expect(n > 0);
+    const req = server.last_request[0..n];
+    const tr_at = std.mem.indexOf(u8, req, "[user] we decided") orelse return error.TestUnexpectedResult;
+    const sig_at = std.mem.indexOf(u8, req, "automatic counts of what went wrong") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(sig_at > tr_at);
+    try std.testing.expect(std.mem.indexOf(u8, req, "tool errors: 3") != null);
     alloc.free(settings.api_keys.openai_base_url.?);
 }
 
@@ -851,7 +857,7 @@ test "bounded exit extraction: a worker that finishes after the deadline is reap
     try std.testing.expectEqual(@as(usize, 0), memory_ops.abandonedExtractionCount());
 
     // 死线 300ms，网关 1.5s 后才回 → 超时、退关键词兜底、登记为被弃。
-    memory_ops.extractSessionMemoriesBounded(&mem, null, &history, null, &aw.writer, null, alloc, cfg, 16384, 300);
+    memory_ops.extractSessionMemoriesBounded(&mem, null, &history, null, &aw.writer, null, alloc, cfg, 16384, 300, "");
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "提取超时") != null);
     try std.testing.expectEqual(@as(usize, 1), memory_ops.abandonedExtractionCount());
 

@@ -145,8 +145,23 @@ pub fn buildMemoryBlockTracked(allocator: std.mem.Allocator, entries: []const ty
     defer aw.deinit();
     const writer = &aw.writer;
 
+    // 行尾带"学到的日期"：改口只有否定翻转一种写法会覆盖旧事实，其余新旧
+    // 并存——不给日期，模型分不清哪条是后来的说法（2026-12-10）。说明行
+    // 放在块的**末尾**：表头后面紧跟的必须是置顶的第一条（pty S30 在 wire
+    // 上锁定）。
     var line_buf: [max_name + MAX_CONTENT_BYTES + 64]u8 = undefined;
-    var used: u32 = 8; // header cost
+    var used: u32 = 8 + tokens.estimateTokens(DATE_NOTE); // header + trailing note
+    // 没被推翻的条数：装不进块的（= eligible - included）要在尾注里点名，让
+    // 模型知道还有、并且用 MemorySearch 查得到（2026-12-11）。多于一条时先
+    // 把尾注的 token 留出来——否则留到最后一条时没有余量写它。
+    var eligible: usize = 0;
+    for (entries) |e| {
+        if (!e.superseded()) eligible += 1;
+    }
+    if (eligible > 1) {
+        var note_buf: [192]u8 = undefined;
+        used += tokens.estimateTokens(searchNoteInto(999, &note_buf));
+    }
     var included: usize = 0;
     // Reflection-type commentary (rows named "reflection*") is capped at
     // 25% of the budget: repeated self-commentary ranked high on freshness
@@ -159,6 +174,8 @@ pub fn buildMemoryBlockTracked(allocator: std.mem.Allocator, entries: []const ty
     try writer.writeAll("Relevant memories from previous sessions:\n");
     for (ordered) |r| {
         const e = entries[r.idx];
+        // 已被后来的说法推翻的行不注入（行还在库里，见 types.SUPERSEDED_PREFIX）。
+        if (e.superseded()) continue;
         const line = renderLine(&line_buf, e, MAX_CONTENT_BYTES) orelse continue;
 
         const cost = tokens.estimateTokens(line);
@@ -172,6 +189,12 @@ pub fn buildMemoryBlockTracked(allocator: std.mem.Allocator, entries: []const ty
         if (is_reflection) reflection_used += cost;
     }
 
+    // 块外还有记忆：说一声，并指路（MemorySearch 是按需的读路径）。
+    if (eligible > included) {
+        var note_buf: [192]u8 = undefined;
+        try writer.writeAll(searchNoteInto(eligible - included, &note_buf));
+    }
+    try writer.writeAll(DATE_NOTE);
     if (included == 0) return null;
     // toOwnedSlice hands over the backing buffer — no full-block copy.
     var list = aw.toArrayList();
@@ -179,17 +202,30 @@ pub fn buildMemoryBlockTracked(allocator: std.mem.Allocator, entries: []const ty
     return .{ .text = try list.toOwnedSlice(allocator), .included = included };
 }
 
-/// One injected line: "- [type] name: content". A name that is merely the
-/// content's own prefix is not repeated — every extracted fact names itself
-/// by its first 48 bytes, so the old format printed those bytes twice per
-/// line ("- [project] 用户偏好使用中文…: 用户偏好使用中文…").
+/// 记忆块表头下面的一行说明：行尾日期的用法。
+pub const DATE_NOTE = "(each line above ends with the date it was learned; when two lines conflict, the later date wins)\n";
+
+/// 块尾的"块外还有"说明（日期说明之前）：记忆块只装得下前 N 条，其余的
+/// 模型此前不知道存在。`searchNote` 给的是写进 `buf` 的那一条。
+fn searchNoteInto(n: usize, buf: []u8) []const u8 {
+    return std.mem.print(buf, "({d} more memories from earlier sessions are not listed above — call MemorySearch with a few keywords when a task touches something you may have been told before)\n", .{n}) catch "";
+}
+
+
+/// One injected line: "- [type] name: content [learned YYYY-MM-DD]". A name
+/// that is merely the content's own prefix is not repeated — every extracted
+/// fact names itself by its first 48 bytes, so the old format printed those
+/// bytes twice per line ("- [project] 用户偏好使用中文…: 用户偏好使用中文…").
+/// 行尾是学到的日期（created_at：模型事实取存档时间——会话结束的那一刻，
+/// 不是补提落库的时刻）。
 fn renderLine(buf: []u8, e: types.MemoryEntry, content_limit: usize) ?[]const u8 {
     const name = e.name[0..utf8Boundary(e.name, max_name)];
     const content = e.content[0..utf8Boundary(e.content, content_limit)];
+    const dt = time_mod.localDateTime(e.created_at);
     if (std.mem.startsWith(u8, content, name)) {
-        return std.mem.print(buf, "- [{s}] {s}\n", .{ @tagName(e.mem_type), content }) catch null;
+        return std.mem.print(buf, "- [{s}] {s} [learned {d:0>4}-{d:0>2}-{d:0>2}]\n", .{ @tagName(e.mem_type), content, dt.year, dt.month, dt.day }) catch null;
     }
-    return std.mem.print(buf, "- [{s}] {s}: {s}\n", .{ @tagName(e.mem_type), name, content }) catch null;
+    return std.mem.print(buf, "- [{s}] {s}: {s} [learned {d:0>4}-{d:0>2}-{d:0>2}]\n", .{ @tagName(e.mem_type), name, content, dt.year, dt.month, dt.day }) catch null;
 }
 
 // ── 按问题检索（2026-11-27 记忆修复批次 #10）──────────────────────────
@@ -205,6 +241,8 @@ pub const RELATED_HEADER = "Related memories for this message (reference notes f
 /// 问题→陈述的相关性低于改写对，取 0.20 留足与无关对的间隔。
 pub const RELATED_MIN_COS: f32 = 0.20;
 pub const RELATED_MAX: usize = 4;
+/// 提问短于这个字节数就不做按问题检索（见 memory_ops.retrieveRelated）。
+pub const RELATED_MIN_QUERY_BYTES: usize = 12;
 const related_line_bytes = 300;
 
 pub const RelatedHit = struct { idx: usize, score: f32 };
@@ -222,7 +260,7 @@ pub fn rankRelated(allocator: std.mem.Allocator, entries: []const types.MemoryEn
                 break;
             }
         }
-        if (skip) continue;
+        if (skip or e.superseded()) continue;
         embedding.embedInto(&ev_buf, e.content);
         const score = embedding.cosine(query, &ev_buf);
         if (score < RELATED_MIN_COS) continue;
@@ -492,10 +530,17 @@ test "a name that is the content's own prefix is not printed twice" {
     const block = (try buildMemoryBlock(std.testing.allocator, &entries, 4000)).?;
     defer std.testing.allocator.free(block.text);
     // 事实行只出一遍正文。
-    try std.testing.expect(std.mem.indexOf(u8, block.text, "- [project] " ++ content ++ "\n") != null);
+    // 事实行只出一遍正文；行尾是学到的日期（2026-12-10）。
+    try std.testing.expect(std.mem.indexOf(u8, block.text, "- [project] " ++ content ++ " [learned ") != null);
     try std.testing.expect(std.mem.indexOf(u8, block.text, ": " ++ content) == null);
     // 有独立名字的行（研究结论/反思）保持 "名字: 正文"。
     try std.testing.expect(std.mem.indexOf(u8, block.text, "- [reference] research result: 推荐方案") != null);
+    try std.testing.expect(std.mem.indexOf(u8, block.text, DATE_NOTE) != null);
+    // 日期取 created_at：两条说法相反的事实靠它分新旧。
+    const old_dt = time_mod.localDateTime(entries[0].created_at);
+    var date_buf: [32]u8 = undefined;
+    const date = try std.mem.print(&date_buf, "[learned {d:0>4}-{d:0>2}-{d:0>2}]", .{ old_dt.year, old_dt.month, old_dt.day });
+    try std.testing.expect(std.mem.indexOf(u8, block.text, date) != null);
 }
 
 test "tracked build reports exactly the entries that made the block" {
@@ -545,7 +590,9 @@ test "pinned entries lead the block; the rest keep their ranked order (2026-11-2
     defer touched.deinit(std.testing.allocator);
     const block = (try buildMemoryBlockTracked(std.testing.allocator, &entries, 4000, null, &touched)).?;
     defer std.testing.allocator.free(block.text);
+    // 表头后面紧跟置顶的第一条；日期说明行在块的最后。
     try std.testing.expect(std.mem.startsWith(u8, block.text, "Relevant memories from previous sessions:\n- [project] old pinned fact"));
+    try std.testing.expect(std.mem.endsWith(u8, block.text, DATE_NOTE));
     const p1 = std.mem.indexOf(u8, block.text, "number one").?;
     const p2 = std.mem.indexOf(u8, block.text, "number two").?;
     const p3 = std.mem.indexOf(u8, block.text, "number three").?;
@@ -600,4 +647,26 @@ test "rankRelated returns topical memories best-first and honours exclusion" {
     try std.testing.expect(std.mem.startsWith(u8, text, RELATED_HEADER));
     try std.testing.expectEqual(hits.items.len, std.mem.count(u8, text, "\n- [project] "));
     try std.testing.expect((try formatRelated(alloc, &entries, &.{})) == null);
+}
+
+test "superseded rows are neither injected in the block nor retrieved per question (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    var entries = [_]types.MemoryEntry{
+        mkEntry(1, .project, "提交前跑测试", "提交前跑单元测试，全过再提交"),
+        mkEntry(2, .project, "不用跑测试", "以后提交前不用跑测试了，交给 CI"),
+    };
+    entries[0].description = "superseded:project_context";
+    const block = (try buildMemoryBlock(alloc, &entries, 4000)).?;
+    defer alloc.free(block.text);
+    try std.testing.expect(std.mem.indexOf(u8, block.text, "全过再提交") == null);
+    try std.testing.expect(std.mem.indexOf(u8, block.text, "交给 CI") != null);
+    try std.testing.expectEqual(@as(usize, 1), block.included);
+
+    const q = try embedding.embed(alloc, "提交前跑单元测试要不要跑");
+    defer alloc.free(q);
+    var hits: std.ArrayList(RelatedHit) = .empty;
+    defer hits.deinit(alloc);
+    try rankRelated(alloc, &entries, q, &.{}, &hits);
+    try std.testing.expectEqual(@as(usize, 1), hits.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hits.items[0].idx); // 只召回没被推翻的那条
 }

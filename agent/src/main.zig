@@ -28,6 +28,9 @@ test {
     _ = @import("util/at_ref.zig");
     _ = @import("util/ssrf.zig");
     _ = @import("tools/schedule_wakeup.zig");
+    _ = @import("tools/memory_forget.zig"); // 2026-12-10：MemoryForget 队列
+    _ = @import("tools/knowledge_graph.zig"); // 2026-12-11：图谱快照与工具
+    _ = @import("tools/memory_search.zig"); // 2026-12-11：记忆行快照 + MemorySearch
     _ = @import("tools/web_fetch.zig");
     _ = @import("llm/claude.zig");
     _ = @import("llm/compaction.zig");
@@ -61,8 +64,8 @@ test {
     _ = @import("memory/fact_dedup.zig");
     _ = @import("memory/injection.zig");
     _ = @import("memory/memory.zig");
-    _ = @import("memory/reflection.zig");
     _ = @import("memory/working.zig");
+    _ = @import("memory/worth.zig");
     _ = @import("research/optimization_researcher.zig");
     _ = @import("repl.zig");
     _ = @import("runtime/builtin_rules.zig");
@@ -262,7 +265,7 @@ pub fn main(init: std.process.Init) !void {
     //     DESIGN.md Context).
     //   · version — from util/version.zig, the single source release.sh
     //     also reads.
-    //   · "(Self-learning)" — the memory→reflection→injection flywheel
+    //   · "(Self-learning)" — the extract→store→inject flywheel
     //     (DESIGN §一/§六: extract → φ-condense → store → e-decay inject).
     //   · π/e/φ — the three math constants driving every threshold.
     // Alignment: lines are padded PROGRAMMATICALLY to the box width (38)

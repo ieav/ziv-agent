@@ -274,7 +274,295 @@ pub const KnowledgeGraph = struct {
         for (rows) |r| self.freeNodeRow(r);
         self.allocator.free(rows);
     }
+
+    // ── 读路径（2026-12-11）：常用操作 ──────────────────────────────────
+    // 图谱自落地起只写不读（除 /knowledge 的计数）。这里补齐一组常用查询：
+    // 按名找、按片段搜、看一个实体连着什么、列边、列孤立节点、删节点。
+    // 全部在主线程调用（SQLite 以 THREADSAFE=0 编译）；给模型用的工具读的是
+    // 提示符时冻结的内存快照（tools/knowledge_graph.zig），不直接碰库。
+
+    /// 一个实体的邻居：对面实体 + 关系 + 方向。
+    pub const NeighborRow = struct {
+        entity: []u8,
+        entity_type: []u8,
+        relation: []u8,
+        /// true = 这个节点指向对面（出边）；false = 对面指向这个节点。
+        outgoing: bool,
+    };
+
+    pub fn freeNeighborRows(self: *Self, rows: []NeighborRow) void {
+        for (rows) |r| {
+            self.allocator.free(r.entity);
+            self.allocator.free(r.entity_type);
+            self.allocator.free(r.relation);
+        }
+        self.allocator.free(rows);
+    }
+
+    /// 某个节点的全部关系（出边在前、入边在后，各按边 id 倒序），最多
+    /// `limit` 条。调用方用 freeNeighborRows 释放。
+    pub fn neighbors(self: *Self, id: i64, limit: usize) ![]NeighborRow {
+        var rows: std.ArrayList(NeighborRow) = .empty;
+        errdefer {
+            for (rows.items) |r| {
+                self.allocator.free(r.entity);
+                self.allocator.free(r.entity_type);
+                self.allocator.free(r.relation);
+            }
+            rows.deinit(self.allocator);
+        }
+        const sqls = [_][]const u8{
+            "SELECT n.entity, n.entity_type, e.relation, 1 FROM knowledge_edges e " ++
+                "JOIN knowledge_nodes n ON n.id = e.to_id WHERE e.from_id = ?1 ORDER BY e.id DESC LIMIT ?2",
+            "SELECT n.entity, n.entity_type, e.relation, 0 FROM knowledge_edges e " ++
+                "JOIN knowledge_nodes n ON n.id = e.from_id WHERE e.to_id = ?1 ORDER BY e.id DESC LIMIT ?2",
+        };
+        for (sqls, 0..) |sql, si| {
+            // `limit` 是两个方向合计的上限（此前各取 limit 条，最多返回 2×limit）。
+            const remaining = if (si == 0) limit else limit -| rows.items.len;
+            if (remaining == 0) break;
+            var stmt = try database.Statement.prepare(self.allocator, self.db, sql);
+            defer stmt.finalize();
+            try stmt.bindInt64(1, id);
+            try stmt.bindInt64(2, @intCast(remaining));
+            while (try stmt.step()) {
+                try rows.append(self.allocator, .{
+                    .entity = try self.allocator.dupe(u8, stmt.columnText(0)),
+                    .entity_type = try self.allocator.dupe(u8, stmt.columnText(1)),
+                    .relation = try self.allocator.dupe(u8, stmt.columnText(2)),
+                    .outgoing = stmt.columnInt64(3) != 0,
+                });
+            }
+        }
+        return rows.toOwnedSlice(self.allocator);
+    }
+
+    /// 最早创建的 `limit` 个节点（id 升序）——工具快照用：保最早的那一批，
+    /// 边两端的下标才对得上。
+    pub fn oldestNodes(self: *Self, limit: usize) ![]NodeRow {
+        var stmt = try database.Statement.prepare(
+            self.allocator,
+            self.db,
+            "SELECT id, entity, entity_type, source, created_at FROM knowledge_nodes " ++
+                "ORDER BY id ASC LIMIT ?1",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(limit));
+        return self.collectNodeRows(&stmt);
+    }
+
+    /// 实体名包含 `needle` 的节点（ASCII 大小写不敏感），最近创建的在前。
+    pub fn searchNodes(self: *Self, needle: []const u8, limit: usize) ![]NodeRow {
+        var stmt = try database.Statement.prepare(
+            self.allocator,
+            self.db,
+            "SELECT id, entity, entity_type, source, created_at FROM knowledge_nodes " ++
+                "WHERE instr(lower(entity), lower(?1)) > 0 ORDER BY id DESC LIMIT ?2",
+        );
+        defer stmt.finalize();
+        try stmt.bindText(1, needle);
+        try stmt.bindInt64(2, @intCast(limit));
+        return self.collectNodeRows(&stmt);
+    }
+
+    /// 没有任何边连着的节点，最近创建的在前。
+    pub fn orphanNodes(self: *Self, limit: usize) ![]NodeRow {
+        var stmt = try database.Statement.prepare(
+            self.allocator,
+            self.db,
+            "SELECT id, entity, entity_type, source, created_at FROM knowledge_nodes n " ++
+                "WHERE NOT EXISTS (SELECT 1 FROM knowledge_edges e WHERE e.from_id = n.id) " ++
+                "AND NOT EXISTS (SELECT 1 FROM knowledge_edges e WHERE e.to_id = n.id) " ++
+                "ORDER BY id DESC LIMIT ?1",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(limit));
+        return self.collectNodeRows(&stmt);
+    }
+
+    /// recentNodes 的 SQL 只换一条，行形状相同——共用收集循环。
+    fn collectNodeRows(self: *Self, stmt: *database.Statement) ![]NodeRow {
+        var rows: std.ArrayList(NodeRow) = .empty;
+        errdefer {
+            for (rows.items) |r| self.freeNodeRow(r);
+            rows.deinit(self.allocator);
+        }
+        while (try stmt.step()) {
+            try rows.append(self.allocator, .{
+                .id = stmt.columnInt64(0),
+                .entity = try self.allocator.dupe(u8, stmt.columnText(1)),
+                .entity_type = try self.allocator.dupe(u8, stmt.columnText(2)),
+                .source = if (stmt.columnText(3).len > 0) try self.allocator.dupe(u8, stmt.columnText(3)) else null,
+                .created_at = stmt.columnInt64(4),
+            });
+        }
+        return rows.toOwnedSlice(self.allocator);
+    }
+
+    /// 一条边（两端用实体名）。
+    pub const EdgeRow = struct { from_entity: []u8, relation: []u8, to_entity: []u8 };
+
+    pub fn freeEdgeRows(self: *Self, rows: []EdgeRow) void {
+        for (rows) |r| {
+            self.allocator.free(r.from_entity);
+            self.allocator.free(r.relation);
+            self.allocator.free(r.to_entity);
+        }
+        self.allocator.free(rows);
+    }
+
+    /// 最近 `edge_limit` 条边两端的节点（去重，节点新的在前），最多 `limit` 个。
+    /// 图大到快照装不下全部节点时先保证这些在：否则边的主角落在快照之外，
+    /// neighbors / summary 回来几乎是空的（2026-12-11 审查）。主线程调用。
+    pub fn nodesOfRecentEdges(self: *Self, edge_limit: usize, limit: usize) ![]NodeRow {
+        var stmt = try database.Statement.prepare(
+            self.allocator,
+            self.db,
+            "SELECT id, entity, entity_type, source, created_at FROM knowledge_nodes " ++
+                "WHERE id IN (SELECT from_id FROM knowledge_edges ORDER BY id DESC LIMIT ?1) " ++
+                "OR id IN (SELECT to_id FROM knowledge_edges ORDER BY id DESC LIMIT ?1) " ++
+                "ORDER BY id DESC LIMIT ?2",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(edge_limit));
+        try stmt.bindInt64(2, @intCast(limit));
+        return self.collectNodeRows(&stmt);
+    }
+
+    /// 最近创建的边，最多 `limit` 条。
+    pub fn recentEdges(self: *Self, limit: usize) ![]EdgeRow {
+        var stmt = try database.Statement.prepare(
+            self.allocator,
+            self.db,
+            "SELECT a.entity, e.relation, b.entity FROM knowledge_edges e " ++
+                "JOIN knowledge_nodes a ON a.id = e.from_id JOIN knowledge_nodes b ON b.id = e.to_id " ++
+                "ORDER BY e.id DESC LIMIT ?1",
+        );
+        defer stmt.finalize();
+        try stmt.bindInt64(1, @intCast(limit));
+        var rows: std.ArrayList(EdgeRow) = .empty;
+        errdefer {
+            for (rows.items) |r| {
+                self.allocator.free(r.from_entity);
+                self.allocator.free(r.relation);
+                self.allocator.free(r.to_entity);
+            }
+            rows.deinit(self.allocator);
+        }
+        while (try stmt.step()) {
+            try rows.append(self.allocator, .{
+                .from_entity = try self.allocator.dupe(u8, stmt.columnText(0)),
+                .relation = try self.allocator.dupe(u8, stmt.columnText(1)),
+                .to_entity = try self.allocator.dupe(u8, stmt.columnText(2)),
+            });
+        }
+        return rows.toOwnedSlice(self.allocator);
+    }
+
+    pub fn edgeCount(self: *Self) !usize {
+        var stmt = try database.Statement.prepare(self.allocator, self.db, "SELECT COUNT(*) FROM knowledge_edges");
+        defer stmt.finalize();
+        if (!try stmt.step()) return error.NoRows;
+        return @intCast(stmt.columnInt64(0));
+    }
+
+    /// 删除一个节点和它的全部边（用户显式命令 `/knowledge forget`）。
+    /// 返回删掉的边数。节点不存在 → error.NodeNotFound。
+    pub fn removeNode(self: *Self, id: i64) !usize {
+        {
+            var stmt = try database.Statement.prepare(self.allocator, self.db, "DELETE FROM knowledge_edges WHERE from_id = ?1 OR to_id = ?1");
+            defer stmt.finalize();
+            try stmt.bindInt64(1, id);
+            _ = try stmt.step();
+        }
+        const edges_removed: usize = @intCast(self.db.changes());
+        {
+            var stmt = try database.Statement.prepare(self.allocator, self.db, "DELETE FROM knowledge_nodes WHERE id = ?1");
+            defer stmt.finalize();
+            try stmt.bindInt64(1, id);
+            _ = try stmt.step();
+        }
+        if (self.db.changes() == 0) return error.NodeNotFound;
+        return edges_removed;
+    }
 };
+
+test "KnowledgeGraph read paths: neighbors both ways, search, orphans, edges, removeNode (2026-12-11)" {
+    var tmp: [256]u8 = undefined;
+    const path = try std.mem.print(&tmp, "/tmp/zage_kg_read_{d}.db", .{time_mod.nowMillis()});
+    defer _ = fs_ops.deleteFile(path);
+    var db = try database.Database.init(std.testing.allocator, path);
+    defer db.deinit();
+    try db.runMigrations();
+    var kg = KnowledgeGraph.init(std.testing.allocator, &db);
+    defer kg.deinit();
+
+    const progress = try kg.addNode("PROGRESS.md", .concept, "llm");
+    const algo = try kg.addNode("algorithms/", .concept, "llm");
+    const ziv = try kg.addNode("Ziv", .person, "llm");
+    const lonely = try kg.addNode("terminal", .concept, "llm");
+    try kg.addEdge(progress, algo, "records progress of", 1.0);
+    try kg.addEdge(ziv, algo, "maintains", 1.0);
+    try kg.addEdge(ziv, lonely, "works in", 1.0);
+    const stale = try kg.addNode("old narration node", .custom, "error_solution");
+
+    // 邻居：出边带 outgoing、入边带方向。
+    {
+        const rows = try kg.neighbors(algo, 10);
+        defer kg.freeNeighborRows(rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        var saw_in = false;
+        var saw_from_ziv = false;
+        for (rows) |r| {
+            if (std.mem.eql(u8, r.entity, "PROGRESS.md") and !r.outgoing and std.mem.eql(u8, r.relation, "records progress of")) saw_in = true;
+            if (std.mem.eql(u8, r.entity, "Ziv") and !r.outgoing and std.mem.eql(u8, r.relation, "maintains")) saw_from_ziv = true;
+        }
+        try std.testing.expect(saw_in and saw_from_ziv);
+        // 两端都是入边（algorithms/ 被指向），没有出边。
+        for (rows) |r| try std.testing.expect(!r.outgoing);
+    }
+    {
+        const rows = try kg.neighbors(ziv, 10);
+        defer kg.freeNeighborRows(rows);
+        try std.testing.expectEqual(@as(usize, 2), rows.len);
+        for (rows) |r| try std.testing.expect(r.outgoing);
+    }
+    // 搜索：ASCII 大小写不敏感的片段。
+    {
+        const rows = try kg.searchNodes("progress", 10);
+        defer kg.freeNodeRows(rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings("PROGRESS.md", rows[0].entity);
+    }
+    // 孤立节点：没有任何边的那个。
+    {
+        const rows = try kg.orphanNodes(10);
+        defer kg.freeNodeRows(rows);
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings("old narration node", rows[0].entity);
+    }
+    // 最早节点（快照用）按 id 升序；边带两端名字。
+    {
+        const rows = try kg.oldestNodes(3);
+        defer kg.freeNodeRows(rows);
+        try std.testing.expectEqual(@as(usize, 3), rows.len);
+        try std.testing.expectEqualStrings("PROGRESS.md", rows[0].entity);
+        try std.testing.expectEqualStrings("Ziv", rows[2].entity);
+        const edges = try kg.recentEdges(10);
+        defer kg.freeEdgeRows(edges);
+        try std.testing.expectEqual(@as(usize, 3), edges.len);
+        try std.testing.expectEqual(@as(usize, 3), try kg.edgeCount());
+        try std.testing.expectEqualStrings("Ziv", edges[0].from_entity);
+        try std.testing.expectEqualStrings("works in", edges[0].relation);
+    }
+    // 删节点：连带它的边；不存在的 id 报错。
+    try std.testing.expectEqual(@as(usize, 2), try kg.removeNode(ziv));
+    try std.testing.expectEqual(@as(usize, 1), try kg.edgeCount());
+    try std.testing.expectEqual(@as(?i64, null), kg.findNodeId("Ziv"));
+    try std.testing.expectError(error.NodeNotFound, kg.removeNode(ziv));
+    try std.testing.expectEqual(@as(usize, 0), try kg.removeNode(stale)); // 孤立节点：没有边可删
+    try std.testing.expectEqual(@as(usize, 3), try kg.nodeCount());
+}
 
 test "KnowledgeGraph addNode and addEdge" {
     var tmp: [256]u8 = undefined;

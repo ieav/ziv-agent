@@ -139,6 +139,61 @@ pub const CompleteResponse = struct {
     };
 };
 
+/// 输出预算是不是到头了：网关报了 max_tokens，或者输出 token 数不小于上限
+/// （有的网关在长度上限处报 end_turn——out == cap 就是证据）。原先在
+/// turn/stream.zig（那边保留同名转出口），2026-12-11 挪到这里：REPL 主循环、
+/// 子代理、`-p` 三条路径都要用它判"思考吃光预算"，判定只能有一份。
+pub fn outputBudgetExhausted(stop: CompleteResponse.StopReason, out: u32, cap: u32) bool {
+    if (stop == .max_tokens) return true;
+    return cap > 0 and out >= cap;
+}
+
+/// "正文只剩一点"的门槛：网关报了思考量时看 token，没报时看字节。
+pub const SLIVER_TOKENS: u32 = 32;
+pub const SLIVER_BYTES: usize = 12;
+
+/// 思考把输出预算吃光，没有可用的产出：到了输出上限，既没有工具调用，正文
+/// 也为空或只剩几个 token（2026-12-11）。此前只认「0 个内容块」——真实会话
+/// （glm-5.3，2026-12-09 到 12-10）里五次都是思考 16,382 + 正文 2 个 token
+/// （「状态」「IS」被截断的两个词）：照样白烧三分钟，却因为"有正文"被当成
+/// 正常回答收下。正常的"长回答被上限截断"正文是长的，不算。
+pub fn reasoningAteBudget(resp: CompleteResponse, cap: u32) bool {
+    if (!outputBudgetExhausted(resp.stop_reason, resp.usage.output_tokens, cap)) return false;
+    if (resp.content.len == 0) return true;
+    var text_bytes: usize = 0;
+    for (resp.content) |b| {
+        switch (b) {
+            .tool_use => return false, // 调用已经发出去了，不是白烧
+            .text => |t| text_bytes += t.len,
+            else => {},
+        }
+    }
+    if (resp.usage.output_tokens <= resp.usage.reasoning_tokens + SLIVER_TOKENS) return true;
+    return text_bytes <= SLIVER_BYTES;
+}
+
+test "reasoningAteBudget: empty, sliver-text and unreported-reasoning shapes; a real cut answer is not" {
+    const mk = struct {
+        fn f(text: []const u8, out: u32, reasoning: u32, stop: CompleteResponse.StopReason) CompleteResponse {
+            const blocks: []const ContentBlock = if (text.len == 0) &.{} else &.{.{ .text = text }};
+            return .{ .content = blocks, .usage = .{ .input_tokens = 0, .output_tokens = out, .reasoning_tokens = reasoning }, .stop_reason = stop };
+        }
+    }.f;
+    // 真实形状：思考 16,382 + 正文「状态」。
+    try std.testing.expect(reasoningAteBudget(mk("状态", 16384, 16382, .max_tokens), 16384));
+    // 0 个内容块（旧判定）；网关不报思考量、正文只有几个字节也算。
+    try std.testing.expect(reasoningAteBudget(mk("", 64, 0, .max_tokens), 64));
+    try std.testing.expect(reasoningAteBudget(mk("IS", 16384, 0, .max_tokens), 16384));
+    // 真被截断的长回答：正文是长的，不算（照旧收下）。
+    try std.testing.expect(!reasoningAteBudget(mk("很长的一段正文，只是被上限截断了后面还有内容没写完而已", 16384, 3000, .max_tokens), 16384));
+    // 没到上限（网关把长度上限报成 end_turn、输出却没顶到 cap 的情形不在判定内）。
+    try std.testing.expect(!reasoningAteBudget(mk("状态", 900, 898, .end_turn), 16384));
+    // outputBudgetExhausted 的两种证据。
+    try std.testing.expect(outputBudgetExhausted(.max_tokens, 10, 16384));
+    try std.testing.expect(outputBudgetExhausted(.end_turn, 16384, 16384));
+    try std.testing.expect(!outputBudgetExhausted(.end_turn, 900, 16384));
+}
+
 pub const Usage = struct {
     input_tokens: u32,
     output_tokens: u32,
@@ -270,7 +325,7 @@ pub fn noteUnparseableBody(tag: []const u8, body: []const u8) void {
 ///     同时在飞。此前这里是进程级全局 + 自旋锁——锁只保证不读到半截，
 ///     挡不住串台：后台线程的「HTTP 200 但正文不是补全」会顶掉主线程
 ///     这次请求的原因（或反过来被主线程入口的 clear 抹掉）。
-///   · 需要跨线程传原因时，把它**写进数据**随结果走（反思结果经收件箱、
+///   · 需要跨线程传原因时，把它**写进数据**随结果走（提取结果经 .reply、
 ///     提取失败写进 .retry 并由 worker 自己记日志），不走这里。
 threadlocal var detail_buf: [512]u8 = undefined;
 threadlocal var detail_len: usize = 0;
@@ -452,7 +507,7 @@ pub fn contextEstimate(model: []const u8, backend: anytype) u32 {
 /// LLM calls — weak/local models produce noise insights that poison the
 /// next session's injected memories (defect ⑧).
 pub const CapabilityTier = enum {
-    full, // strong tool-use model: reflection LLM augmentation allowed
+    full, // strong tool-use model: LLM extraction allowed
     flash, // fast/cheap tier: heuristics only, no LLM insights
     local, // ollama & friends: heuristics only, lean budgets
 };

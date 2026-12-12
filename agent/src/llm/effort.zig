@@ -84,17 +84,30 @@ pub const Signals = struct {
     /// plan 模式：每一轮都是规划轮（调研 → 呈批 → 按反馈修改计划），
     /// 产物不可校验，不降档。
     planning: bool = false,
+    /// 模型即将看到的工具结果体量很大（只有子代理会置位，见
+    /// SUBAGENT_HEAVY_BATCH_BYTES）：这一轮多半是在消化读到的材料。
+    heavy_batch: bool = false,
 };
 
 /// 本轮请求该用的强度；null = 不发参数。
 pub fn effortFor(setting: Setting, signals: Signals) ?Effort {
     return switch (setting) {
-        .auto => if (signals.first_round or signals.last_batch_had_error or signals.planning) .high else .low,
+        .auto => if (signals.first_round or signals.last_batch_had_error or signals.heavy_batch or signals.planning) .high else .low,
         else => fixedEffort(setting),
     };
 }
 
-/// 辅助调用（压缩摘要、提取、反思、裁决这类结构化输出）的强度：**一律
+/// 子代理续轮的升档线（auto 档）：即将看到的工具结果合计不少于这个数，
+/// 这一轮按 high 发。主循环的续轮产物是工具调用，有 schema / old_string
+/// 匹配 / 测试逐层拦着，low 够用（2026-12-06 基准）；子代理的续轮里还混着
+/// 它**最终的那份报告**——一段没人校验的文字，而哪一轮是最终轮事先不知道。
+/// 读了一批文件之后的那一轮（两个文件、或一次像样的搜索）按「要出结论」
+/// 对待；「Replaced 1 occurrence」、一小段测试输出这类小结果仍是 low。
+/// 6 KiB 是经验值，没有真模型基准（用户 2026-12-10 的要求：子代理的思考
+/// 深度不能都是 low，需要的时候要提上来）。
+pub const SUBAGENT_HEAVY_BATCH_BYTES: usize = 6 * 1024;
+
+/// 辅助调用（压缩摘要、提取、权限裁决这类结构化输出）的强度：**一律
 /// low**，不随 `/effort` 的档位——包括 max（主循环的 max = 不发参数、用模型
 /// 默认思考，辅助调用不能这样）。
 ///
@@ -117,6 +130,9 @@ pub fn auxEffort(setting: Setting) ?Effort {
 pub const RequestView = struct {
     msgs: []const provider.Message,
     plan_mode: bool = false,
+    /// 这次请求来自子代理（agent 工具派发的小回合）：续轮按
+    /// SUBAGENT_HEAVY_BATCH_BYTES 升档。主循环不置位，判定与此前逐字节相同。
+    subagent: bool = false,
 };
 
 /// 消息列表里的回合结构（scanTurn 的结果）。
@@ -129,6 +145,8 @@ pub const TurnScan = struct {
     first_assistant: ?usize = null,
     /// 模型即将看到的工具结果（最后一条助手消息之后）里有没有报错。
     pending_error: bool = false,
+    /// 模型即将看到的工具结果的字节合计（与 pending_error 同一个范围）。
+    pending_bytes: usize = 0,
 };
 
 fn hasToolResults(m: provider.Message) bool {
@@ -176,7 +194,12 @@ pub fn scanTurn(msgs: []const provider.Message) TurnScan {
             },
             .user => {
                 if (m.is_prompt) return finishScan(s, i + 1);
-                if (s.last_assistant == null and hasErrorResult(m)) s.pending_error = true;
+                if (s.last_assistant == null) {
+                    if (hasErrorResult(m)) s.pending_error = true;
+                    for (m.content) |b| {
+                        if (b == .tool_result) s.pending_bytes += b.tool_result.content.len;
+                    }
+                }
                 // 结构回退的候选：最新的、前一条不是 user 的非工具结果消息。
                 // 回合内追帧（排队补充、后台通知）前面紧挨着工具结果或别的
                 // 追帧；提示前面是上一回合的回答、system 或什么都没有。
@@ -213,6 +236,7 @@ pub fn effortForRequest(setting: Setting, view: RequestView) ?Effort {
         .first_round = s.last_assistant == null,
         .last_batch_had_error = s.pending_error,
         .planning = view.plan_mode,
+        .heavy_batch = view.subagent and s.pending_bytes >= SUBAGENT_HEAVY_BATCH_BYTES,
     });
 }
 
@@ -238,6 +262,11 @@ pub const NoteKind = enum {
     verify,
     /// plan 模式：只读调研，出路是 plan_approve 呈批——绝不能叫它去写。
     plan,
+    /// 本回合还没有任何助手消息（第一次请求就把输出预算想光了）：这是在
+    /// 回答一个问题 / 做规划，没有"落地改动"或"呈批计划"可催——只要求它
+    /// 直接作答（2026-12-11 审查：此前规划轮也套"现在就落地一个最小改动"，
+    /// 纯提问的回合被催着去改代码）。
+    answer,
 };
 
 pub const TailNote = struct { kind: NoteKind, round_tokens: u32, turn_tokens: u64 };
@@ -252,6 +281,8 @@ pub const NUDGE_TAIL_LANDED = "，远超这类任务的需要。改动已经落�
 /// plan_approve 出环"——提醒若在这里叫模型"落地改动"，就是 ziv 自己
 /// 给出的两条指令互相打架（2026-12-06 复查在 wire 上实测到）。
 pub const NUDGE_TAIL_PLAN = "，远超这类任务的需要。调研已经够了：不要再读更多实现细节——现在就通过 plan_approve 呈批计划（写清步骤和验收条件），等用户批准后再动手。";
+/// 本回合还没有助手消息时的尾句（输出预算被思考吃光后的重发）。
+pub const NUDGE_TAIL_ANSWER = "，把输出预算都用光了。这次直接给出回答或下一步动作，不要再展开长篇推理。";
 
 /// 提醒正文连头带尾的最大字节数（调用方的栈缓冲取这个大小）。
 pub const NUDGE_MAX_BYTES: usize = 512;
@@ -261,6 +292,7 @@ pub fn noteTail(kind: NoteKind) []const u8 {
         .land => NUDGE_TAIL,
         .verify => NUDGE_TAIL_LANDED,
         .plan => NUDGE_TAIL_PLAN,
+        .answer => NUDGE_TAIL_ANSWER,
     };
 }
 
@@ -344,7 +376,10 @@ pub fn escalationNote(setting: Setting, view: RequestView, discarded_tokens: u32
     if (setting != .auto) return null;
     const s = scanTurn(view.msgs);
     const turn = view.msgs[s.turn_start..];
-    return .{ .kind = noteKindFor(turn, view.plan_mode), .round_tokens = discarded_tokens, .turn_tokens = turn_tokens };
+    // 本回合还没有助手消息 = 规划轮（提问 / 计划）把预算想光了：没有改动可
+    // 落地、也没有调研够了的计划可呈批——只要求直接作答。
+    const kind: NoteKind = if (s.last_assistant == null) .answer else noteKindFor(turn, view.plan_mode);
+    return .{ .kind = kind, .round_tokens = discarded_tokens, .turn_tokens = turn_tokens };
 }
 
 // ── 流式截断 ─────────────────────────────────────────────────────────────
@@ -384,7 +419,7 @@ pub fn writeCutNote(buf: []u8, cut: CutNote) []const u8 {
 /// 菜单里每档的一行说明（/effort 与 /config 共用）。
 pub fn settingHint(setting: Setting) []const u8 {
     return switch (setting) {
-        .auto => "首轮规划 high，工具轮 low，工具有报错时下一轮升回 high。实测（每档 3 次）：优化类 3/3 完成、约快 2.4 倍（max 只完成 1/3）；写模块 3/3、约快 1.4 倍；修测试持平",
+        .auto => "首轮规划 high，工具轮 low，工具有报错时下一轮升回 high；子代理读到 ≥ 6 KiB 结果后的续轮也升 high。实测（每档 3 次）：优化类 3/3 完成、约快 2.4 倍（max 只完成 1/3）；写模块 3/3、约快 1.4 倍；修测试持平",
         .max => "每轮都最深推理（网关默认 = 原行为）。适合要反复权衡的大改动；慢：优化类任务 3 次里 3 次跑满 5 分钟超时。记忆提取 / 压缩摘要等辅助调用不受档位影响，恒为 low",
         .high => "每轮都较深推理。比 max 快，适合改动面大、要反复权衡的任务",
         .low => "每轮都最浅。只适合机械的小改动，疑难问题容易漏",
@@ -528,6 +563,61 @@ test "effort: request-derived effort — planning, continuation, errors, retries
     // 固定档不受任何信号影响。
     try std.testing.expect(effortForRequest(.max, .{ .msgs = fresh, .plan_mode = true }) == null);
     try std.testing.expectEqual(Effort.low, effortForRequest(.low, .{ .msgs = failed, .plan_mode = true }).?);
+}
+
+/// 一条带自定义正文长度的工具结果消息（配 tAssistant 的调用 id）。
+fn tResultsSized(a: std.mem.Allocator, id: []const u8, content: []const u8) provider.Message {
+    const blocks = a.alloc(provider.ContentBlock, 1) catch unreachable;
+    blocks[0] = .{ .tool_result = .{ .tool_use_id = id, .content = content } };
+    return .{ .role = .user, .content = blocks, .timestamp = 0 };
+}
+
+test "effort: a subagent's continuation after a heavy batch is high — the main loop's stays low (2026-12-10)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var list = std.ArrayList(provider.Message).empty;
+    list.append(a, tUser(a, "audit the parser", true)) catch unreachable;
+    list.append(a, tAssistant(a, 100, false, &.{.{ .id = "c1" }})) catch unreachable;
+    const heavy = a.alloc(u8, SUBAGENT_HEAVY_BATCH_BYTES) catch unreachable;
+    @memset(heavy, 'x');
+    list.append(a, tResultsSized(a, "c1", heavy)) catch unreachable;
+    const h = list.items;
+
+    // 字节数记在"即将看到的那一批"上。
+    try std.testing.expectEqual(SUBAGENT_HEAVY_BATCH_BYTES, scanTurn(h).pending_bytes);
+    // 同一个请求：主循环照旧 low（判定与改动前逐字节相同），子代理 high。
+    try std.testing.expectEqual(Effort.low, effortForRequest(.auto, .{ .msgs = h }).?);
+    try std.testing.expectEqual(Effort.high, effortForRequest(.auto, .{ .msgs = h, .subagent = true }).?);
+    // 用户显式选档：信号不起作用。
+    try std.testing.expectEqual(Effort.low, effortForRequest(.low, .{ .msgs = h, .subagent = true }).?);
+    try std.testing.expect(effortForRequest(.max, .{ .msgs = h, .subagent = true }) == null);
+
+    // 差一个字节不到线：仍是 low。
+    {
+        var under = std.ArrayList(provider.Message).empty;
+        under.append(a, tUser(a, "audit the parser", true)) catch unreachable;
+        under.append(a, tAssistant(a, 100, false, &.{.{ .id = "c1" }})) catch unreachable;
+        const almost = a.alloc(u8, SUBAGENT_HEAVY_BATCH_BYTES - 1) catch unreachable;
+        @memset(almost, 'x');
+        under.append(a, tResultsSized(a, "c1", almost)) catch unreachable;
+        try std.testing.expectEqual(Effort.low, effortForRequest(.auto, .{ .msgs = under.items, .subagent = true }).?);
+    }
+    // 小结果（「Replaced 1 occurrence」这类）：子代理也是 low；多批相加过线才升。
+    {
+        const small = "Replaced 1 occurrence(s) at line 19 in a/b.zig";
+        var two = std.ArrayList(provider.Message).empty;
+        two.append(a, tUser(a, "audit the parser", true)) catch unreachable;
+        two.append(a, tAssistant(a, 100, false, &.{.{ .id = "c1" }})) catch unreachable;
+        two.append(a, tResultsSized(a, "c1", small)) catch unreachable;
+        try std.testing.expectEqual(Effort.low, effortForRequest(.auto, .{ .msgs = two.items, .subagent = true }).?);
+        two.append(a, tAssistant(a, 100, false, &.{ .{ .id = "c2" }, .{ .id = "c3" } })) catch unreachable;
+        two.append(a, tResultsSized(a, "c2", heavy)) catch unreachable;
+        two.append(a, tResultsSized(a, "c3", small)) catch unreachable;
+        try std.testing.expectEqual(SUBAGENT_HEAVY_BATCH_BYTES + small.len, scanTurn(two.items).pending_bytes);
+        try std.testing.expectEqual(Effort.high, effortForRequest(.auto, .{ .msgs = two.items, .subagent = true }).?);
+    }
 }
 
 test "effort: the turn starts at the marked prompt — mid-turn frames don't reset it, a new prompt does" {
@@ -714,6 +804,12 @@ test "effort: escalation note names the discarded attempt and the full turn tota
     try std.testing.expectEqual(@as(u32, 16_384), n.round_tokens);
     try std.testing.expectEqual(@as(u64, 16_684), n.turn_tokens);
     try std.testing.expect(escalationNote(.max, .{ .msgs = h }, 16_384, 16_684) == null);
+    // 规划轮（还没有助手消息）把预算想光了：不催"落地改动"，也不催"呈批计划"。
+    const first = tHistory(a, "x", &.{});
+    const nf = escalationNote(.auto, .{ .msgs = first }, 94, 94).?;
+    try std.testing.expectEqual(NoteKind.answer, nf.kind);
+    const nf_plan = escalationNote(.auto, .{ .msgs = first, .plan_mode = true }, 94, 94).?;
+    try std.testing.expectEqual(NoteKind.answer, nf_plan.kind);
 }
 
 test "effort: note text names the tokens and the right action for each kind" {

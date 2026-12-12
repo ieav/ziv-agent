@@ -15,9 +15,75 @@
 ///
 /// 256 dims (was 64) to cut hash collisions now that each sentence adds
 /// ~2× its char count of features.
+///
+/// 2026-12-10（记忆读取批）两处修正：
+///   · 分词按**码点**认分隔符，中文标点（，。；：！？、（）【】「」“”…）
+///     也算。此前只认 ASCII 标点，全角标点不是分隔符——一整段中文是一个
+///     "词"，后面的码点截断等于只看这一段的开头。
+///   · CJK 字串按码点流式哈希、不再截断（原来有 96 / 256 码点的上限，
+///     上限之后的内容对向量不可见）。
 const std = @import("std");
 
 pub const DIMS = 256;
+
+/// 向量算法的版本（分词 / 特征变了就改它）。memory/vec_dedup.zig 拿它给库里的
+/// 向量索引对版：老库里按旧算法算的向量和新算的查询向量不是同一套特征，余弦
+/// 不可比——对不上就整张表重建。
+pub const ALGO_VERSION = "2026-12-10-cjk-punct";
+
+/// ASCII 分隔符（沿用原集合）。
+const ascii_delims = " \t\r\n,.;:!?()[]{}\"'`~^|<>=+-*/\\_#@$%&";
+
+/// 这个码点是不是分隔符：ASCII 标点/空白，或中日韩标点、全角 ASCII 标点、
+/// 弯引号与破折号、省略号。
+fn isDelimiter(cp: u21) bool {
+    if (cp < 0x80) return std.mem.indexOfScalar(u8, ascii_delims, @intCast(cp)) != null;
+    return switch (cp) {
+        0x00B7 => true, // ·
+        0x2010...0x2027, 0x2030 => true, // 破折号、弯引号、省略号、†‡•
+        0x3000...0x3003 => true, // 全角空格、。、「
+        0x3008...0x3011 => true, // 〈〉《》「」『』【】
+        0x3014...0x301F => true,
+        0x30FB => true, // ・
+        0xFF01...0xFF0F, 0xFF1A...0xFF20, 0xFF3B...0xFF40, 0xFF5B...0xFF60, 0xFF65 => true, // 全角 ASCII 标点、～
+        else => false,
+    };
+}
+
+/// `text[i..]` 处的码点与它的 UTF-8 字节数；不是合法序列 → null。
+const Decoded = struct { cp: u21, len: usize };
+
+fn decodeAt(text: []const u8, i: usize) ?Decoded {
+    const len = std.unicode.utf8ByteSequenceLength(text[i]) catch return null;
+    if (i + len > text.len) return null;
+    const cp = std.unicode.utf8Decode(text[i .. i + len]) catch return null;
+    return .{ .cp = cp, .len = len };
+}
+
+/// 取下一段非分隔符的码点序列（UTF-8 子串）；没有 → null。
+fn nextToken(text: []const u8, from: *usize) ?[]const u8 {
+    var i = from.*;
+    while (i < text.len) {
+        // 非法 UTF-8 字节当分隔符、跳过这一个字节继续：2026-12-11 审查发现
+        // 此前在这里停住，一个游离的 0x80–0xBF 字节之后的整段正文都不进向量
+        // （用户贴一段带乱码的日志，话题向量就只剩前半截）。词的内部遇到它
+        // 则这个词到此为止（下面的 break），下一次调用从这里接着跳过。
+        const d = decodeAt(text, i) orelse {
+            i += 1;
+            continue;
+        };
+        if (!isDelimiter(d.cp)) break;
+        i += d.len;
+    }
+    const start = i;
+    while (i < text.len) {
+        const d = decodeAt(text, i) orelse break;
+        if (isDelimiter(d.cp)) break;
+        i += d.len;
+    }
+    from.* = i;
+    return if (i > start) text[start..i] else null;
+}
 
 /// Zero-allocation core: writes a normalized vector into `out`. The
 /// per-prompt injection path embeds up to 1000 candidate rows; a heap
@@ -26,8 +92,8 @@ pub fn embedInto(out: *[DIMS]f32, text: []const u8) void {
     @memset(out, 0);
     const vec: []f32 = out;
 
-    var it = std.mem.tokenizeAny(u8, text, " \t\r\n,.;:!?()[]{}\"'`~^|<>=+-*/\\_#@$%&");
-    while (it.next()) |word| {
+    var pos: usize = 0;
+    while (nextToken(text, &pos)) |word| {
         if (word.len < 2) continue;
         // Whole-word hash — the only signal the original version had.
         // P5 stem-lite first: morphological variants share the bucket
@@ -36,27 +102,39 @@ pub fn embedInto(out: *[DIMS]f32, text: []const u8) void {
         const stemmed = stemWord(&sbuf, word);
         vec[std.hash.Fnv1a_64.hash(stemmed) % DIMS] += 1;
 
-        // CJK/bigram regime: any non-ASCII byte in the word means the word
-        // is (probably) an unsegmented CJK run; hash its codepoints.
-        const view = std.unicode.Utf8View.init(word) catch continue;
-        var cps: [96]u21 = undefined;
-        var n: usize = 0;
-        var has_non_ascii = false;
-        var cit = view.iterator();
-        while (cit.nextCodepoint()) |cp| {
-            if (cp > 0x7F) has_non_ascii = true;
-            if (n < cps.len) {
-                cps[n] = cp;
-                n += 1;
+        // CJK/bigram regime: any non-ASCII codepoint in the word means it is
+        // (probably) an unsegmented CJK run; hash its codepoints — streaming,
+        // no cap: a clause without punctuation can be a whole paragraph, and
+        // the old fixed buffer (96, later 256 codepoints) made everything
+        // after the cap invisible to the vector.
+        var word_has_non_ascii = false;
+        for (word) |b| {
+            if (b >= 0x80) {
+                word_has_non_ascii = true;
+                break;
             }
         }
-        if (!has_non_ascii or n < 2) continue;
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            vec[std.hash.Fnv1a_64.hash(std.mem.asBytes(&cps[i])) % DIMS] += 0.5;
-            if (i + 1 < n) {
-                const pair = [2]u21{ cps[i], cps[i + 1] };
-                vec[std.hash.Fnv1a_64.hash(std.mem.asBytes(&pair)) % DIMS] += 1.0;
+        if (word_has_non_ascii) {
+            var wi: usize = 0;
+            var n: usize = 0;
+            var first: u21 = 0;
+            var prev: u21 = 0;
+            while (wi < word.len) {
+                const d = decodeAt(word, wi) orelse break;
+                wi += d.len;
+                vec[std.hash.Fnv1a_64.hash(std.mem.asBytes(&d.cp)) % DIMS] += 0.5;
+                if (n > 0) {
+                    const pair = [2]u21{ prev, d.cp };
+                    vec[std.hash.Fnv1a_64.hash(std.mem.asBytes(&pair)) % DIMS] += 1.0;
+                } else {
+                    first = d.cp;
+                }
+                prev = d.cp;
+                n += 1;
+            }
+            if (n < 2) {
+                // 单个非 ASCII 字符不成词（与旧实现一致）：撤回它那一票。
+                vec[std.hash.Fnv1a_64.hash(std.mem.asBytes(&first)) % DIMS] -= 0.5;
             }
         }
     }
@@ -275,5 +353,35 @@ test "P5 offline comparison: stem-lite beats legacy; rope is cosine-neutral" {
             const rotated = dot(&ra, &rb);
             try std.testing.expectApproxEqAbs(plain, rotated, 1e-4);
         }
+    }
+}
+
+test "CJK punctuation splits tokens and long runs are not cut at 96 codepoints (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    // 标点不是词的一部分：全角逗号 / 句号 / 顿号换成空格，向量不变。
+    {
+        const a = try embed(alloc, "构建慢，需要拆分；测试也要分开跑。");
+        defer alloc.free(a);
+        const b = try embed(alloc, "构建慢 需要拆分 测试也要分开跑");
+        defer alloc.free(b);
+        try std.testing.expect(cosine(a, b) > 0.97);
+    }
+    // 超过 96 个码点的连续中文（不重复：重复的段落只会把同一批桶加大）：
+    // 尾部不同就不再相等——旧实现在第 96 个码点之后全部丢弃，这两段的
+    // 前 96 个码点相同，cos = 1.000。
+    {
+        const pre = "订单导入功能需要支持三种格式的文件并且在上传之后先做一次完整性校验校验不通过的行要写进错误文件而不是直接中断整个导入流程，重复的行按照订单号去重并把数量打印出来方便运营核对。导入结束后还要生成一份汇总报告。";
+        try std.testing.expect((std.unicode.utf8CountCodepoints(pre) catch 0) > 96);
+        const a = try embed(alloc, pre ++ "连接池的大小和超时时间怎么定，要不要加一个上限");
+        defer alloc.free(a);
+        const b = try embed(alloc, pre ++ "前端按钮的颜色圆角和悬停效果，暗色模式也要适配");
+        defer alloc.free(b);
+        try std.testing.expect(cosine(a, b) < 0.93);
+    }
+    // 只剩标点的文本 → 零向量（归一化不除零）。
+    {
+        const a = try embed(alloc, "，。！？");
+        defer alloc.free(a);
+        try std.testing.expectEqual(@as(f32, 0), dot(a, a));
     }
 }

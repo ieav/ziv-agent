@@ -31,6 +31,9 @@ pub const PlanApproveCtx = struct {
     current_mode: *auth.PermissionMode,
     switcher: *ModelSwitcher,
     io: std.Io,
+    /// 批准 → 发 solution_selected（2026-12-11：这个事件此前没有发送方）。
+    /// 本工具同步执行在主线程上，emit 合规。
+    bus: ?*@import("../task/event_bus.zig").EventBus = null,
 };
 
 /// T9.1 plan 出环门体：把模型递来的计划摘要呈给用户三选一。
@@ -77,6 +80,7 @@ pub fn planApproveExecute(ctx_opaque: ?*anyopaque, alloc: std.mem.Allocator, inp
         const repl_mod = @import("../repl.zig");
         repl_mod.settings_fp_baseline = config_mod.settingsFingerprint(alloc, pctx.io);
         logger.info("plan approved: mode -> default (persisted)", .{});
+        if (pctx.bus) |b| b.emit(.solution_selected);
         return registry.ToolResult{
             .output = try alloc.dupe(u8, "PLAN_APPROVED — the user approved the plan; the session left plan mode and you may execute now"),
         };

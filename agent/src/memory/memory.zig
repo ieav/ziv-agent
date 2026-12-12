@@ -5,6 +5,8 @@ const fs_ops = @import("../util/fs_ops.zig");
 const types = @import("types.zig");
 const working = @import("working.zig");
 const episodic = @import("episodic.zig");
+const extraction = @import("extraction.zig");
+const worth = @import("worth.zig");
 const database = @import("../storage/database.zig");
 const vec_dedup = @import("vec_dedup.zig");
 
@@ -13,6 +15,9 @@ const vec_dedup = @import("vec_dedup.zig");
 ///   · 用户层 `user_mem`——用户数据目录下的 memory.db，跨项目，可选。
 /// 用户层没接入时（单测、没有 HOME、库打不开）`storeOf(.user)` 回落到
 /// 项目层：所有读写都还是"只有项目层"的旧行为，调用方不必到处判空。
+///
+/// 另有工作记忆 `working_mem`（2026-12-11 起只放本会话用户立的规矩，见
+/// working.zig）——它不落库，和下面两层库互不相干。
 pub const MemorySystem = struct {
     allocator: std.mem.Allocator,
     working_mem: working.WorkingMemory,
@@ -21,6 +26,9 @@ pub const MemorySystem = struct {
     db: *database.Database,
     /// 用户层（跨项目）存储。null = 未接入。
     user_mem: ?episodic.EpisodicStore = null,
+    /// 两层库的行变过几次（新增 / 更新 / 删除 / 搬层 / 置顶 / 推翻）。只读
+    /// 快照的持有方（tools/memory_search.zig）拿它判断要不要重建。
+    changes: u64 = 0,
 
     const Self = @This();
 
@@ -53,20 +61,18 @@ pub const MemorySystem = struct {
 
     /// Store a memory entry across tiers (project tier — the historical
     /// behavior; see storeTo for the tiered form).
-    /// Working memory is stored first; if the episodic (SQLite) write fails
-    /// the error is logged AND returned so callers can skip their
-    /// success-counting (the old swallow-and-warn behavior produced
-    /// inflated "saved N" counts when the table was missing).
+    /// If the episodic (SQLite) write fails the error is logged AND returned
+    /// so callers can skip their success-counting (the old swallow-and-warn
+    /// behavior produced inflated "saved N" counts when the table was
+    /// missing). 落库的行不再回显进工作记忆（2026-12-11：那一层只放本会话
+    /// 用户立的规矩）。
     pub fn store(self: *Self, entry: types.MemoryEntry) !void {
         return self.storeTo(.project, entry);
     }
 
     /// 写入指定层。目标层不可用时回落（见 storeOf）。
     pub fn storeTo(self: *Self, tier: types.Tier, entry: types.MemoryEntry) !void {
-        // Always store in working memory (fast access)
-        try self.working_mem.store(entry);
-
-        // Also persist to episodic storage
+        // Persist to episodic storage
         const st = self.storeOf(tier);
         st.store(entry) catch |err| {
             std.debug.print("Warning: episodic store failed: {}\n", .{err});
@@ -75,6 +81,46 @@ pub const MemorySystem = struct {
         // ② 语义索引（best-effort：vec 未就绪时内部 no-op）。索引跟着行走——
         // 用户层的条目索引在用户层的库里。
         vec_dedup.indexMemory(st.db, entry.id, entry.content);
+        self.changes += 1;
+    }
+
+    /// 用户刚说的这句话里立的规矩 → 工作记忆（2026-12-11）。取句与过滤都不
+    /// 调模型（extraction.sessionRuleSentence + worth）。收进了 → true；
+    /// 这句里没有规矩、被过滤掉、或已经在里面 → false。读它的两处：派子
+    /// 代理时的系统提示、压缩后的保留块。
+    pub fn captureSessionRule(self: *Self, text: []const u8, at: i64) bool {
+        var buf: [extraction.MAX_SESSION_RULES][]const u8 = undefined;
+        const n = extraction.sessionRuleSentences(text, &buf);
+        var added = false;
+        for (buf[0..n]) |sentence| {
+            // 只查形状：这是用户自己的话，"助手口吻"那几类规则（客套开头 /
+            // 进度词 / 自我介绍）在用户嘴里是正经规矩（「不好意思，以后回复用
+            // 中文」「每完成一项就更新 TODO」）。
+            if (!worth.worthUserRule(sentence)) continue;
+            if (self.working_mem.addRule(sentence, at) catch continue) added = true;
+        }
+        if (added) self.working_mem.publish(self.allocator);
+        return added;
+    }
+
+    /// 某条用户消息被撤走了（Esc 取回 / /undo / /rewind）：从那一刻起收的规矩
+    /// 一并作废。返回作废了几条。
+    pub fn dropSessionRulesFrom(self: *Self, at: i64) usize {
+        if (at <= 0) return 0;
+        const n = self.working_mem.dropFrom(at);
+        if (n > 0) self.working_mem.publish(self.allocator);
+        return n;
+    }
+
+    /// 换一段对话（/clear、/resume）：上一段的规矩不再带下去。
+    pub fn clearSessionRules(self: *Self) void {
+        self.working_mem.clear();
+        self.working_mem.publish(self.allocator);
+    }
+
+    /// 两层库的行变过几次（见 `changes`）。
+    pub fn changesSeq(self: *const Self) u64 {
+        return self.changes;
     }
 
     /// 某一层的存储。用户层没接入时回落到项目层。
@@ -158,12 +204,15 @@ pub const MemorySystem = struct {
         const st = self.storeOf(tier);
         if (!st.deleteById(id)) return false;
         vec_dedup.forgetMemory(st.db, id);
+        self.changes += 1;
         return true;
     }
 
     /// 置顶 / 取消置顶。返回 false = 没有这个 id。
     pub fn setPinned(self: *Self, tier: types.Tier, id: [16]u8, pinned: bool) bool {
-        return self.storeOf(tier).setPinned(id, pinned);
+        const ok = self.storeOf(tier).setPinned(id, pinned);
+        if (ok) self.changes += 1;
+        return ok;
     }
 
     /// 在两层之间搬一条（`/memory user|project <id>`）。返回 false = 没有这条，
@@ -207,19 +256,11 @@ pub const MemorySystem = struct {
             return false;
         }
         vec_dedup.forgetMemory(st.db, id);
+        self.changes += 1;
         return true;
     }
 
-    /// Retrieve relevant memories for a query.
-    pub fn retrieve(self: *Self, query: []const u8, max_results: usize) []const types.MemoryEntry {
-        // Try working memory first (most recent/relevant)
-        const working_results = self.working_mem.retrieve(query, max_results);
-        if (working_results.len >= max_results) return working_results;
-
-        // Could also query episodic and semantic stores here
-        return working_results;
-    }
-
+    /// 工作记忆里有几条本会话的规矩。
     pub fn workingCount(self: *const Self) usize {
         return self.working_mem.count();
     }
@@ -234,7 +275,7 @@ fn openTestDb(alloc: std.mem.Allocator, tag: []const u8) !struct { db: database.
     return .{ .db = db, .path = path };
 }
 
-test "MemorySystem store and retrieve" {
+test "MemorySystem store: a stored row is not echoed into working memory; session rules are captured from what the user says (2026-12-11)" {
     // Note: requires a temp database
     var tmp: [256]u8 = undefined;
     const path = std.mem.print(&tmp, "/tmp/zage_mem_test_{d}.db", .{time_mod.nowMillis()}) catch return;
@@ -244,8 +285,12 @@ test "MemorySystem store and retrieve" {
     defer db.deinit();
     try db.runMigrations();
 
+    working.clearPublished();
+    defer working.clearPublished();
+
     var mem = MemorySystem.init(std.testing.allocator, &db);
     defer mem.deinit();
+    try std.testing.expectEqual(@as(u64, 0), mem.changesSeq());
 
     try mem.store(.{
         .id = std.mem.zeroes([16]u8),
@@ -257,8 +302,31 @@ test "MemorySystem store and retrieve" {
         .created_at = time_mod.nowMillis(),
         .updated_at = time_mod.nowMillis(),
     });
+    // 落库的行不进工作记忆（它有自己的读者：记忆块 / MemorySearch）。
+    try std.testing.expectEqual(@as(usize, 0), mem.workingCount());
+    try std.testing.expectEqual(@as(u64, 1), mem.changesSeq());
 
-    try std.testing.expectEqual(@as(usize, 1), mem.workingCount());
+    // 用户发话时立的规矩：即时收进工作记忆并发布，库不受影响。
+    try std.testing.expect(!mem.captureSessionRule("继续", 5));
+    try std.testing.expect(!mem.captureSessionRule("这个函数你看看对不对，返回前缀。", 6));
+    try std.testing.expect(mem.captureSessionRule("先把登录修了。以后注释一律写中文。然后看注册。", 7));
+    try std.testing.expect(!mem.captureSessionRule("先把登录修了。以后注释一律写中文。然后看注册。", 8)); // 同一句不重复
+    try std.testing.expect(mem.captureSessionRule("别动测试文件，只改实现。", 9));
+    try std.testing.expectEqual(@as(usize, 2), mem.workingCount());
+    try std.testing.expectEqual(@as(u64, 1), mem.changesSeq());
+    {
+        const snap = working.rulesSnapshot(std.testing.allocator).?;
+        defer working.freeRules(std.testing.allocator, snap);
+        try std.testing.expectEqual(@as(usize, 2), snap.len);
+        try std.testing.expectEqualStrings("以后注释一律写中文。", snap[0].text);
+        try std.testing.expectEqualStrings("别动测试文件，只改实现。", snap[1].text);
+        try std.testing.expectEqual(@as(i64, 9), snap[1].at);
+    }
+
+    // 换对话：规矩清掉，发布出去的也清掉。
+    mem.clearSessionRules();
+    try std.testing.expectEqual(@as(usize, 0), mem.workingCount());
+    try std.testing.expect(working.rulesSnapshot(std.testing.allocator) == null);
 }
 
 test "MemorySystem tiers: user store joins reads, absence falls back, move/forget/pin route by tier (2026-11-27 #21)" {

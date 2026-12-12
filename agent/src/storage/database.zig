@@ -89,19 +89,28 @@ pub const Database = struct {
     }
 
     /// Check database integrity.
-    pub fn checkIntegrity(self: *Self) !bool {
+    /// 完整性检查的三态（2026-12-11）：`unknown` = 这次没查成（库忙、语句没
+    /// 走到第一行），不等于损坏——健康检查据此保留上一次的结论，不把"忙"报成
+    /// "库坏了"（存储完整性是 critical 级规则）。
+    pub const Integrity = enum { ok, corrupt, unknown };
+
+    pub fn integrityStatus(self: *Self) !Integrity {
         const db = self.db orelse return error.DatabaseNotOpen;
         var stmt: ?*c.sqlite3_stmt = null;
         const rc = c.sqlite3_prepare_v2(db, "PRAGMA integrity_check;", -1, &stmt, null);
-        if (rc != c.SQLITE_OK) return false;
+        if (rc != c.SQLITE_OK) return .unknown;
         defer _ = c.sqlite3_finalize(stmt);
 
         const step_rc = c.sqlite3_step(stmt);
         if (step_rc == c.SQLITE_ROW) {
-            const text = c.sqlite3_column_text(stmt, 0) orelse return false;
-            return std.mem.eql(u8, std.mem.sliceTo(text, 0), "ok");
+            const text = c.sqlite3_column_text(stmt, 0) orelse return .unknown;
+            return if (std.mem.eql(u8, std.mem.sliceTo(text, 0), "ok")) .ok else .corrupt;
         }
-        return false;
+        return .unknown;
+    }
+
+    pub fn checkIntegrity(self: *Self) !bool {
+        return (try self.integrityStatus()) == .ok;
     }
 
     /// Run all pending migrations.

@@ -1718,8 +1718,11 @@ def s29_memory_on_wire():
     ins(2, "pasta carbonara recipe with pecorino cheese and cream", now - 200 * day)
     db.commit(); db.close()
 
+    # ③ 的通道 2026-12-11 起默认关（TODO P55 B：真实数据上带回的几乎全是噪声）——
+    # 本场景显式打开，继续锁定"打开时它按约定工作"；默认关见 S70。
     z = ZivSession(reuse_dir=d, settings=_json.dumps({
         "permission_mode": "bypass",
+        "related_memory_retrieval": True,
         "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
     try:
         z.wait_prompt()
@@ -2847,6 +2850,12 @@ class _ScriptedGateway:
                         usage out = 64 of which reasoning 60 (pair with max_tokens=64
                         in the session settings); afterwards final — drives ziv's
                         budget escalation
+      burn_budget_sliver first streaming request: the real-world shape of a budget burn
+                        (2026-12-09/10, glm-5.3) — reasoning 60 of out 64 plus a
+                        two-token text "状态", finish_reason "length"; afterwards final.
+                        The old binary accepted the sliver as the answer
+      burn_budget_second  tool call first, THEN the continuation round burns the
+                        budget (sliver shape) — the continuation-round escalation note
       inband_error      every streaming request: HTTP 200 + SSE whose first data line is an
                         error payload (an in-band error — provider reports it via
                         error_occurred and returns normally)
@@ -3006,6 +3015,7 @@ class _ScriptedGateway:
                 call = None  # (tool name, arguments) to emit instead of a final answer
                 heavy = False  # this round reports 5000 reasoning tokens
                 burn = False  # reasoning burns the whole output cap, no content
+                burn_sliver = False  # same, but with a two-token text left over
                 runaway_hold = False  # stream reasoning past the cut budget until cancelled
                 if mock.mode == "tool_then_final" and last_role != "tool":
                     call = probe
@@ -3026,8 +3036,14 @@ class _ScriptedGateway:
                     call = mock.script[mock.steps]
                 elif mock.mode == "unknown_tool" and streaming and mock.steps < 1:
                     call = ("NoSuchTool", {})
+                elif mock.mode == "burn_budget_second" and streaming and mock.steps == 0:
+                    call = probe  # 工具轮 → 续轮把预算吃光（S48 的后半：续轮的提醒才是"落地改动"）
+                elif mock.mode == "burn_budget_second" and streaming and mock.steps == 1:
+                    burn_sliver = True
                 elif mock.mode == "burn_budget_once" and streaming and mock.steps == 0:
                     burn = True
+                elif mock.mode == "burn_budget_sliver" and streaming and mock.steps == 0:
+                    burn_sliver = True
                 elif mock.mode == "runaway_once" and streaming and mock.steps == 0:
                     call = probe
                 elif mock.mode == "runaway_once" and streaming:
@@ -3041,6 +3057,10 @@ class _ScriptedGateway:
                                                                            "completion_tokens_details": {"reasoning_tokens": 7}})
                 if burn:
                     return self._sse([{"role": "assistant"}], "length",
+                                     {"prompt_tokens": 10, "completion_tokens": 64,
+                                      "completion_tokens_details": {"reasoning_tokens": 60}})
+                if burn_sliver:
+                    return self._sse([{"role": "assistant"}, {"content": "状态"}], "length",
                                      {"prompt_tokens": 10, "completion_tokens": 64,
                                       "completion_tokens_details": {"reasoning_tokens": 60}})
                 deltas = [{"content": "done"}]
@@ -3646,11 +3666,100 @@ def s47_note_survives_retry():
 
 
 def s48_escalation_note():
-    """预算被思考吃光后的重发带提醒（此前没有测试覆盖这条路径）：首轮思考
-    烧光 64 的输出上限、正文为空 → 以 128 的预算重发，重发的请求带提醒，
-    数字是被丢弃的那次尝试（上一轮 60、累计 60）。"""
+    """预算被思考吃光后的重发带提醒（此前没有测试覆盖这条路径）：思考烧光 64
+    的输出上限、正文为空 → 重发，重发的请求带提醒，数字是被丢弃的那次尝试
+    （上一轮 60、累计 60）。
+    2026-12-11 契约变更：auto 档的重发**降 low、预算不变**——加预算只是让
+    失控的思考多跑一倍时间，降档才是省时间的手段（固定档照旧加预算，见
+    S67）。
+    2026-12-11 审查：提醒分两种——规划轮（本回合还没有助手消息）没有改动可
+    落地，只要求直接作答；续轮（工具之后）才是"落地改动"。回答是关掉思考后
+    重试得到的，屏幕上要说一声（真模型实测 low 下会答错）。"""
+    def once(mode, burned_at, want_land):
+        mock = _ScriptedGateway(mode)
+        d, z = _effort_session(mock, {"reasoning_effort": "auto", "max_tokens": 64})
+        try:
+            try:
+                z.wait_prompt()
+                z.clear_buf()
+                z.send("hi\r")
+                z.read_until("思考耗尽输出预算", 20)
+                z.read_until("完成", 30)
+                bodies = mock.bodies
+                retry_at = burned_at + 1
+                if len(bodies) <= retry_at:
+                    raise Fail(f"{mode}: expected the burned attempt + one retry, got {len(bodies)}")
+                if _has_note(bodies[burned_at]):
+                    raise Fail(f"{mode}: the burned request itself carries no note")
+                r = bodies[retry_at]
+                if r.get("max_tokens") != 64:
+                    raise Fail(f"{mode}: the auto retry keeps the cap (64), got {r.get('max_tokens')}")
+                if r.get("reasoning_effort") != "low":
+                    raise Fail(f"{mode}: the auto retry drops to low, got {r.get('reasoning_effort')!r}")
+                note = _note_text(r)
+                if "上一轮 60 tokens，本回合累计 60" not in note:
+                    raise Fail(f"{mode}: the escalation note must name the discarded attempt: …{note[-140:]!r}")
+                if want_land:
+                    if "现在就落地一个满足验收条件的最小改动" not in note:
+                        raise Fail(f"{mode}: a continuation round must be told to land a change: …{note[-140:]!r}")
+                else:
+                    if "把输出预算都用光了" not in note or "直接给出回答" not in note or "落地" in note or "plan_approve" in note:
+                        raise Fail(f"{mode}: a planning round has nothing to land or to submit: …{note[-140:]!r}")
+                # 回答是关掉思考后重试得到的：屏幕上要说。
+                if "关闭思考（low）后重试得到的" not in z.buf.decode("utf-8", "replace"):
+                    raise Fail(f"{mode}: the low-retry caveat line is missing")
+                quit_and_wait(z)
+                return note
+            finally:
+                z.close()
+        finally:
+            mock.close()
+            shutil.rmtree(d, ignore_errors=True)
+
+    # 规划轮把预算想光：请求序列 = 烧掉的那次、重发。
+    once("burn_budget_once", 0, want_land=False)
+    # 续轮（工具之后）把预算吃光：请求序列 = 工具调用、烧掉的续轮、重发。
+    once("burn_budget_second", 1, want_land=True)
+    return "budget burn → auto retry at the same cap on low with the note (planning round: answer directly; continuation round: land a change) + low-retry caveat ✓"
+
+
+def s67_escalation_fixed():
+    """固定档（high）下预算被思考吃光：档位是用户显式选的，不动——照旧一级级
+    加预算重发（64 → 128），不带提醒（提醒只在 auto 档）。"""
     mock = _ScriptedGateway("burn_budget_once")
-    d, z = _effort_session(mock, {"reasoning_effort": "auto", "max_tokens": 64})
+    d, z = _effort_session(mock, {"reasoning_effort": "high", "max_tokens": 64})
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            z.send("hi\r")
+            z.read_until("以 128 tokens 预算重试", 15)
+            z.read_until("完成", 30)
+            bodies = mock.bodies
+            if len(bodies) != 2:
+                raise Fail(f"expected the burned attempt + one budget retry, got {len(bodies)}")
+            if bodies[1].get("max_tokens") != 128:
+                raise Fail(f"the fixed-setting retry doubles the budget (128), got {bodies[1].get('max_tokens')}")
+            if bodies[1].get("reasoning_effort") != "high":
+                raise Fail(f"a fixed setting keeps its effort on retry, got {bodies[1].get('reasoning_effort')!r}")
+            if _has_note(bodies[1]):
+                raise Fail("no note outside auto")
+            quit_and_wait(z)
+            return "fixed effort + budget burn → retry at 2× budget, same effort, no note ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s68_budget_sliver():
+    """思考吃光预算的**真实形状**（2026-12-09/10 的五次「三分钟只回一个词」）：
+    输出顶到上限，正文不是空的、只剩两个 token（「状态」）。旧判定只认
+    「0 个内容块」——这种响应当成正常回答收下。现在同样触发恢复：auto 档
+    降 low 以同一预算重发，用户拿到的是重发的完整回答。"""
+    mock = _ScriptedGateway("burn_budget_sliver")
+    d, z = _effort_session(mock, {"reasoning_effort": "auto"})
     try:
         try:
             z.wait_prompt()
@@ -3660,16 +3769,11 @@ def s48_escalation_note():
             z.read_until("完成", 30)
             bodies = mock.bodies
             if len(bodies) != 2:
-                raise Fail(f"expected the burned attempt + one escalation retry, got {len(bodies)}")
-            if _has_note(bodies[0]):
-                raise Fail("the planning round itself carries no note")
-            if bodies[1].get("max_tokens") != 128:
-                raise Fail(f"the retry must double the output budget (128), got {bodies[1].get('max_tokens')}")
-            note = _note_text(bodies[1])
-            if "上一轮 60 tokens，本回合累计 60" not in note or "现在就落地一个满足验收条件的最小改动" not in note:
-                raise Fail(f"the escalation note must name the discarded attempt and tell it to land a change: …{note[-140:]!r}")
+                raise Fail(f"expected the burned attempt + one retry, got {len(bodies)}")
+            if bodies[1].get("reasoning_effort") != "low" or bodies[1].get("max_tokens") != 16384:
+                raise Fail(f"the retry keeps the cap and drops to low, got effort={bodies[1].get('reasoning_effort')!r} cap={bodies[1].get('max_tokens')}")
             quit_and_wait(z)
-            return "reasoning burns the output cap → retry at 2× budget carries the note with the discarded attempt's tokens ✓"
+            return "reasoning eats the cap, two-token text left → retried on low at the same cap (old binary showed only 「状态」) ✓"
         finally:
             z.close()
     finally:
@@ -4975,6 +5079,151 @@ def s64_config_pickers():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s70_related_off():
+    """按问题检索默认关（2026-12-11）：库里有一条与提问字面高度相关的记忆、
+    且它不在记忆块里——旧二进制会把它作为 "Related memories for this
+    message" 带进请求尾注；现在默认不带。记忆块本身照常注入。"""
+    import threading, http.server, json as _json, sqlite3
+    reqs = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            msgs = []
+            for m in body.get("messages", []):
+                c = m.get("content")
+                msgs.append(c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False))
+            reqs.append(msgs)
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ok'}}]})}\n\n".encode())
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s70-")
+    now = int(time.time() * 1000)
+    day = 86_400_000
+    os.makedirs(os.path.join(d, ".ziv"))
+    db = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"))
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS memories (id BLOB PRIMARY KEY, type TEXT, scope TEXT DEFAULT 'private',
+     name TEXT, description TEXT DEFAULT '', content TEXT, access_count INTEGER DEFAULT 0,
+     embedding_id INTEGER, model TEXT DEFAULT '', dimensions INTEGER DEFAULT 0,
+     created_at INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0);
+    """)
+
+    def ins(num, content, updated):
+        db.execute("INSERT INTO memories (id, type, name, content, created_at, updated_at) VALUES (?, 'project', ?, ?, ?, ?)",
+                   (bytes(15) + bytes([num]), content[:16], content, updated, updated))
+
+    # 与 S29 同一套预置：25 条新鲜的填充把记忆块的预算占满，那条 200 天前的
+    # pasta 进不了记忆块——只有按问题检索的通道能把它带进请求。
+    neutral = ("about unrelated topics such as weather, traffic, coffee, mountains, rivers, "
+               "libraries and trains, written at length so that the injection budget is fully used")
+    for i in range(25):
+        ins(30 + i, f"filler fact number {i} " + (neutral + " ") * 4, now - day - i)
+    ins(2, "pasta carbonara recipe with pecorino cheese and cream", now - 200 * day)
+    db.commit(); db.close()
+    z = ZivSession(reuse_dir=d, settings=_json.dumps({
+        "permission_mode": "bypass",
+        "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        try:
+            z.wait_prompt()
+            z.send("how do we configure sqlite WAL mode\n")
+            z.read_until("完成", 60)
+            z.clear_buf()
+            z.send("tell me a pasta carbonara recipe\n")
+            z.read_until("完成", 60)
+            chat = [m for m in reqs if m and "You are Ziv" in m[0]]
+            if len(chat) != 2:
+                raise Fail(f"expected two chat requests, got {len(chat)}")
+            if "pasta carbonara" in chat[0][0]:
+                raise Fail("the stale pasta memory leaked into the first-message block (fixture broken)")
+            for r in chat:
+                for c in r:
+                    if "Related memories for this message" in c or "pasta carbonara recipe with" in c:
+                        raise Fail("per-question retrieval is ON by default (it was turned off on 2026-12-11)")
+            if not any("Relevant memories from previous sessions" in c for c in chat[1]):
+                raise Fail("the memory block itself must still be injected")
+            quit_and_wait(z)
+            return "per-question retrieval off by default; the memory block still injected ✓"
+        finally:
+            z.close()
+    finally:
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s69_knowledge_ops():
+    """知识图谱的常用操作（2026-12-11）：/knowledge find / search / edges /
+    orphans / forget，以及模型侧的 KnowledgeGraph 工具（读提示符处冻结的
+    快照）。图是预置进 memory.db 的——3 条真关系 + 1 个孤立节点。"""
+    import sqlite3
+    d = tempfile.mkdtemp(prefix="ziv-s69-")
+    os.makedirs(os.path.join(d, ".ziv"))
+    db = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"))
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS knowledge_nodes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_type TEXT NOT NULL,
+        properties TEXT, source TEXT, embedding_id INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_knodes_entity ON knowledge_nodes(entity);
+    CREATE TABLE IF NOT EXISTS knowledge_edges (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, from_id INTEGER NOT NULL, to_id INTEGER NOT NULL,
+        relation TEXT NOT NULL, weight REAL DEFAULT 1.0, properties TEXT);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_kedges_triple ON knowledge_edges(from_id, to_id, relation);
+    INSERT INTO knowledge_nodes (entity, entity_type, source, created_at, updated_at) VALUES
+        ('PROGRESS.md', 'concept', 'llm', 1, 1), ('algorithms/', 'concept', 'llm', 1, 1),
+        ('Ziv', 'person', 'llm', 1, 1), ('terminal', 'concept', 'llm', 1, 1),
+        ('old narration node', 'custom', 'error_solution', 1, 1);
+    INSERT INTO knowledge_edges (from_id, to_id, relation, weight) VALUES
+        (1, 2, 'records progress of', 1.0), (3, 2, 'maintains', 1.0), (3, 4, 'works in', 1.0);
+    """)
+    db.commit(); db.close()
+    z = ZivSession(reuse_dir=d)
+    try:
+        try:
+            z.wait_prompt()
+            z.send("/knowledge find Ziv\n")
+            z.read_until("--[maintains]--> algorithms/", 10)
+            z.read_until("--[works in]--> terminal", 5)
+            z.send("/knowledge search prog\n")
+            z.read_until("PROGRESS.md  (concept)", 10)
+            z.send("/knowledge orphans\n")
+            z.read_until("old narration node  (custom)", 10)
+            z.send("/knowledge edges\n")
+            z.read_until("--[records progress of]-->  algorithms/", 10)
+            z.send("/knowledge forget old narration node\n")
+            z.read_until("Removed \"old narration node\"", 10)
+            # 片段不唯一：列候选，不猜。
+            z.send("/knowledge find o\n")
+            z.read_until("matches", 10)
+            # 模型侧：工具读快照（提示符处冻结——forget 之后的这份不该再有那个节点）。
+            z.clear_buf()
+            z.send('/run KnowledgeGraph {"entity":"Ziv"}\n')
+            z.read_until("Ziv --[maintains]--> algorithms/", 15)
+            z.clear_buf()
+            z.send('/run KnowledgeGraph {}\n')
+            z.read_until("4 entities, 3 relations", 15)
+            tool_out = z.buf.decode("utf-8", "replace")
+            if "old narration node" in tool_out:
+                raise Fail("the snapshot was taken before the forget took effect")
+            z.clear_buf()
+            z.send('/run KnowledgeGraph {"action":"search","text":"nothing-like-this"}\n')
+            z.read_until("No entity contains", 15)
+            quit_and_wait(z)
+            return "/knowledge find · search · orphans · edges · forget + KnowledgeGraph tool on a fresh snapshot ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def s65_inband_error_detail():
     """带内错误的详情要跨过泵线程（2026-12-10 审查修正）：HTTP 200 的 SSE 流里
     第一条数据是错误载荷时，provider 走 error_occurred 正常返回——不抛错。
@@ -5035,6 +5284,268 @@ def s66_midturn_pickers():
     once("/style\r", "输出风格（", ["\x1b[B", "\r"], "bypass")
     once("/skill\r", "Skill 管理:", ["\x1b"], "bypass")
     return "queued /mode /style open their picker at the round gap, turn continues; Esc writes nothing ✓"
+
+
+def _sys_text(body):
+    """请求里 system 消息的文本（content 是字符串或块数组）。"""
+    import json as _json
+    for m in body.get("messages", []):
+        if m.get("role") == "system":
+            c = m.get("content")
+            return c if isinstance(c, str) else _json.dumps(c, ensure_ascii=False)
+    return ""
+
+
+def s71_session_rules():
+    """工作记忆 = 本会话用户立的规矩（2026-12-11）：用户话音落下就收（不调
+    模型），/memory 报数；派子代理时规矩进它的系统提示；/clear 换对话后清掉。
+    主会话自己的请求不带这一段（那是子代理系统提示与压缩保留块的事）。
+    顺带：/context 如实标出没有数据源的监控规则（不再笼统地"全部通过"）。"""
+    mock = _ScriptedGateway("final")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.send("以后注释一律写中文，别夹英文。先看一下项目结构。\r")
+            z.read_until("完成", 60)
+            z.clear_buf()
+            z.send("/memory\r")
+            z.read_until("session rules (working memory): 1", 10)
+            for b in mock.bodies:
+                if "Rules the user stated in THIS session" in _sys_text(b):
+                    raise Fail("the main session's own prompt must not carry the session-rules block")
+
+            def subagent_prompt_after(n0):
+                z.send('/run agent {"task":"look around and report"}\r')
+                z.read_until_seen("子任务 1", 30)
+                z.drain(1.5)
+                subs = [b for b in mock.bodies[n0:] if "focused subagent" in _sys_text(b)]
+                if not subs:
+                    raise Fail("no subagent request reached the gateway")
+                return _sys_text(subs[0])
+
+            sys_txt = subagent_prompt_after(len(mock.bodies))
+            if "Rules the user stated in THIS session" not in sys_txt or "以后注释一律写中文，别夹英文。" not in sys_txt:
+                raise Fail(f"the subagent's system prompt lacks the rule the user stated this session: {sys_txt[-400:]!r}")
+
+            z.send("/context\r")
+            z.read_until("未启用 [mem_usage_high]", 10)
+
+            z.send("/clear\r")
+            z.read_until("Conversation cleared", 10)
+            z.clear_buf()
+            z.send("/memory\r")
+            z.read_until("session rules (working memory): 0", 10)
+            sys_txt = subagent_prompt_after(len(mock.bodies))
+            if "Rules the user stated in THIS session" in sys_txt:
+                raise Fail("rules from the previous conversation leaked past /clear")
+            quit_and_wait(z)
+            return "user-stated rules captured at once, quoted to subagents, gone after /clear; /context names idle rules ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s72_memory_search():
+    """按需读记忆（2026-12-11）：记忆块装不下的那些，块尾注明还有多少、并指向
+    MemorySearch；模型侧 MemorySearch 工具（读提示符处冻结的快照）能把块外的
+    那条查出来；人侧 /memory search 按关键词搜。预置与 S29/S70 同一套：25 条
+    填充占满记忆块，一条 200 天前的 pasta 在块外。"""
+    import sqlite3
+    d = tempfile.mkdtemp(prefix="ziv-s72-")
+    os.makedirs(os.path.join(d, ".ziv"))
+    db = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"))
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS memories (id BLOB PRIMARY KEY, type TEXT, scope TEXT DEFAULT 'private',
+     name TEXT, description TEXT DEFAULT '', content TEXT, access_count INTEGER DEFAULT 0,
+     embedding_id INTEGER, model TEXT DEFAULT '', dimensions INTEGER DEFAULT 0,
+     created_at INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0);
+    """)
+    now = int(time.time() * 1000)
+    day = 86_400_000
+    neutral = ("about unrelated topics such as weather, traffic, coffee, mountains, rivers, "
+               "libraries and trains, written at length so that the injection budget is fully used")
+    for i in range(25):
+        db.execute("INSERT INTO memories (id, type, name, content, created_at, updated_at) VALUES (?, 'project', ?, ?, ?, ?)",
+                   (bytes(15) + bytes([30 + i]), f"filler fact number {i}"[:16], f"filler fact number {i} " + (neutral + " ") * 4, now - day - i, now - day - i))
+    db.execute("INSERT INTO memories (id, type, name, content, created_at, updated_at) VALUES (?, 'project', ?, ?, ?, ?)",
+               (bytes(15) + bytes([2]), "pasta carbonara re", "pasta carbonara recipe with pecorino cheese and cream", now - 200 * day, now - 200 * day))
+    db.commit(); db.close()
+    mock = _ScriptedGateway("final")
+    d, z = _effort_session(mock, reuse_dir=d)
+    try:
+        try:
+            z.wait_prompt()
+            z.send("hello there, what is in this project\r")
+            z.read_until("完成", 60)
+            chats = [b for b in mock.bodies if "You are Ziv" in _sys_text(b)]
+            if len(chats) != 1:
+                raise Fail(f"expected one chat request, got {len(chats)}")
+            sys_txt = _sys_text(chats[0])
+            if "Relevant memories from previous sessions" not in sys_txt:
+                raise Fail("the memory block must be injected")
+            if "more memories from earlier sessions are not listed above — call MemorySearch" not in sys_txt:
+                raise Fail("the block must say how many memories it left out and point at MemorySearch")
+            if "pasta carbonara recipe with" in sys_txt:
+                raise Fail("fixture broken: the stale pasta row got into the block")
+
+            z.clear_buf()
+            z.send("/memory\r")
+            out = z.read_until("outside the memory block:", 10)
+            if not re.search(r"outside the memory block: [1-9]\d* of 26 memories", out):
+                raise Fail("expected the status to count the rows outside the block: " + out[-300:])
+
+            # 模型侧：块外的那条查得到。
+            z.clear_buf()
+            z.send('/run MemorySearch {"query":"pasta carbonara recipe"}\r')
+            out = z.read_until("pasta carbonara recipe with pecorino cheese and cream", 15)
+            if "memories searched" not in out:
+                raise Fail("MemorySearch must say how many memories it searched: " + out[-300:])
+            z.clear_buf()
+            z.send('/run MemorySearch {"query":"kubernetes ingress controller"}\r')
+            z.read_until("No memory matches", 15)
+
+            # 人侧：按关键词搜。
+            z.clear_buf()
+            z.send("/memory search carbonara\r")
+            z.read_until("Matching memories", 10)
+            z.read_until("pasta carbonara recipe with pecorino cheese", 5)
+            quit_and_wait(z)
+            return "block names its leftover rows → MemorySearch (snapshot) finds the one outside it; /memory search by keyword ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s73_session_signals():
+    """退出存档尾部的会话信号（事件环的读者，2026-12-11）：这段对话里工具报过
+    错 → 存档末尾带 [session signals] 段与计数；什么都没出过错 → 没有这一段。"""
+    def run(with_error):
+        mock = _ScriptedGateway("script")
+        mock.script = [("Bash", {"command": "exit 3"})] if with_error else []
+        d, z = _effort_session(mock)
+        try:
+            try:
+                z.wait_prompt()
+                # 提问写长一点：转录不足 200 B 的会话不存档（空会话不值得排队）。
+                z.send("please look around this project and summarize what you see here, in a few sentences, and also tell me which files exist and what the overall layout looks like to you right now\r")
+                z.read_until("完成", 60)
+                quit_and_wait(z)
+            finally:
+                z.close()
+        finally:
+            mock.close()
+        pend = os.path.join(d, ".ziv", "pending_extract")
+        body = ""
+        if os.path.isdir(pend):
+            for f in sorted(os.listdir(pend)):
+                if f.endswith(".txt"):
+                    with open(os.path.join(pend, f), encoding="utf-8") as fh:
+                        body += fh.read()
+        shutil.rmtree(d, ignore_errors=True)
+        return body
+
+    bad = run(True)
+    if "[session signals" not in bad or "- tool errors: 1" not in bad:
+        raise Fail(f"the exit archive of a session with a tool error must carry the signals section:\n{bad[-500:]}")
+    good = run(False)
+    if not good:
+        raise Fail("the clean session's transcript was not archived (fixture broken)")
+    if "[session signals" in good:
+        raise Fail("a session where nothing went wrong must not carry a signals section")
+    return "tool error → archive ends with [session signals] + count; clean session has none ✓"
+
+
+def s74_supersede_on_wire():
+    """启动时那次补提的提示词里要带"已有事实"清单（2026-12-11 真模型核对：清单
+    在循环顶才建，而补提要早于它起跑——主路径上提示词里的清单一直是空的，
+    模型没法回抄 supersedes）。库里有旧说法、存档里用户改了口：提取请求里
+    必须列出旧说法；回复带了 supersedes → 旧说法被软删除。"""
+    import threading, http.server, json as _json, sqlite3
+    reqs = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            reqs.append(body)
+            streaming = bool(body.get("stream"))
+            last = (body.get("messages") or [{}])[-1]
+            is_extract = not streaming and "Extract durable knowledge" in (last.get("content") or "")
+            if is_extract:
+                reply = {"facts": [{"type": "project_context",
+                                    "content": "提交前只跑受影响模块的测试，不跑全量测试",
+                                    "supersedes": ["提交前都要先跑一遍完整测试。"]}],
+                         "entities": [], "relations": []}
+                msg = {"role": "assistant", "content": _json.dumps(reply, ensure_ascii=False), "tool_calls": None}
+                resp = _json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}],
+                                    "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).encode()
+                self.send_response(200); self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(resp))); self.end_headers(); self.wfile.write(resp)
+                return
+            self.send_response(200); self.send_header('Content-Type', 'text/event-stream'); self.end_headers()
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {'content': 'ok'}}]})}\n\n".encode())
+            self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': {'prompt_tokens': 5, 'completion_tokens': 1}})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s74-")
+    os.makedirs(os.path.join(d, ".ziv"))
+    db = sqlite3.connect(os.path.join(d, ".ziv", "memory.db"))
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS memories (id BLOB PRIMARY KEY, type TEXT, scope TEXT DEFAULT 'private',
+     name TEXT, description TEXT DEFAULT '', content TEXT, access_count INTEGER DEFAULT 0,
+     embedding_id INTEGER, model TEXT DEFAULT '', dimensions INTEGER DEFAULT 0,
+     created_at INTEGER DEFAULT 0, updated_at INTEGER DEFAULT 0);
+    """)
+    db.execute("INSERT INTO memories (id, type, name, description, content, created_at, updated_at) VALUES (?, 'project', ?, 'project_context', ?, 1, 1)",
+               (bytes(15) + bytes([9]), "提交前都要先跑一遍完整", "提交前都要先跑一遍完整测试。"))
+    db.commit(); db.close()
+    pend = os.path.join(d, ".ziv", "pending_extract")
+    os.makedirs(pend)
+    with open(os.path.join(pend, "1700000000000.txt"), "w", encoding="utf-8") as f:
+        f.write("[user] 之前说提交前都要跑全量测试，现在完整测试太慢了，以后提交前只跑受影响模块的测试就行，不用跑全量。\n"
+                "[assistant] 好的，记下了：提交前只跑受影响模块的测试。另外还聊了一些不构成记忆的细节，比如今天的天气、午饭吃了什么、测试跑了几遍、终端的字体颜色，这些都不需要记住。\n")
+    z = ZivSession(reuse_dir=d, settings=_json.dumps({
+        "permission_mode": "bypass",
+        "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"}}))
+    try:
+        try:
+            z.wait_prompt()
+            # 等后台补提把回复交回来，再敲一条即时命令让主线程落库。
+            import time as _time
+            _time.sleep(2.5)
+            z.clear_buf()
+            z.send("/version\n")
+            z.read_until_seen("记忆更新", 20)
+            out = z.buf.decode("utf-8", "replace")
+            if "1 条旧说法被新说法推翻" not in out:
+                raise Fail("the old statement was not soft-deleted: " + out[-400:])
+            extract = [b for b in reqs if "Extract durable knowledge" in ((b.get("messages") or [{}])[-1].get("content") or "")]
+            if len(extract) != 1:
+                raise Fail(f"expected one extraction request, got {len(extract)}")
+            prompt = extract[0]["messages"][-1]["content"]
+            if "Existing memory rows from earlier sessions" not in prompt:
+                raise Fail("the startup extraction prompt carries no existing-rows list")
+            if "提交前都要先跑一遍完整测试。" not in prompt:
+                raise Fail("the existing-rows list does not contain the stored row")
+            z.send("/memory list\n")
+            z.read_until_seen("superseded", 10)
+            quit_and_wait(z)
+            return "startup extraction prompt lists the existing rows → supersedes soft-deletes the old statement ✓"
+        finally:
+            z.close()
+    finally:
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
 
 
 SCENARIOS = [
@@ -5104,6 +5615,14 @@ SCENARIOS = [
     ("S64 config pickers", s64_config_pickers),
     ("S65 in-band error detail", s65_inband_error_detail),
     ("S66 midturn pickers", s66_midturn_pickers),
+    ("S67 escalation fixed effort", s67_escalation_fixed),
+    ("S68 budget burn sliver", s68_budget_sliver),
+    ("S69 knowledge graph ops", s69_knowledge_ops),
+    ("S70 per-question retrieval off", s70_related_off),
+    ("S71 session rules (working memory)", s71_session_rules),
+    ("S72 memory search on demand", s72_memory_search),
+    ("S73 session signals in exit archive", s73_session_signals),
+    ("S74 supersedes on the wire", s74_supersede_on_wire),
 ]
 
 

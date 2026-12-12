@@ -19,7 +19,7 @@ pub const ToolResult = struct {
     is_error: bool = false,
     /// The tool stopped BY DESIGN — timeout kill, user cancel, declined
     /// question. Still surfaced to the model (is_error semantics hold),
-    /// but excluded from the reflection window's error-rate signal: a
+    /// but excluded from the error-rate signals (/diagnose, session signals): a
     /// debugging marathon that deliberately kills hung commands must not
     /// be diagnosed as "unstable environment" (2026-11-06).
     expected_stop: bool = false,
@@ -656,6 +656,57 @@ pub const session_notes_tool: ToolDefinition = .{
     .search_hint = "notes remember scratchpad session memory remember",
 };
 
+/// 删一条长期记忆（2026-12-10 记忆读取批）：模型看到记忆块 / 相关记忆尾注里
+/// 有一行与用户在本会话说的话相矛盾、且不是"改口"（改口走提取时的推翻），
+/// 可以指认删掉它。写的是用户的记忆库，不是只读：default 模式会问一次
+/// （答 a 可合成放行规则）；标成破坏性——accept_edits 模式自动放行的只有
+/// 非破坏性的改动，删记忆不在其列（2026-12-11 审查）。队列与匹配见
+/// memory_forget.zig。
+pub const memory_forget_tool: ToolDefinition = .{
+    .name = "MemoryForget",
+    .description = "Remove one long-term memory line that you can see in the 'Relevant memories' block or the 'Related memories' note and know to be wrong (a misread of what the user wants, or something the user's own words in THIS conversation contradict). Pass the beginning of that line's text, copied exactly as shown. The removal happens when this turn ends and is reported to the user. Pinned lines are never removed. Do not use it for a rule the user merely changed — just state the new rule; extraction handles that.",
+    .input_schema =
+    \\{"type":"object","properties":{"text":{"type":"string","description":"The beginning of the memory line's text, copied exactly (at least 8 bytes)"}},"required":["text"]}
+    ,
+    .execute_fn = @import("memory_forget.zig").execute,
+    .is_read_only = false,
+    .is_destructive = true,
+    .is_concurrency_safe_fn = neverConcurrencySafe,
+    .search_hint = "memory forget remove wrong outdated delete remember",
+};
+
+/// 查知识图谱（2026-12-11）。图谱是会话提取时顺手建的：对话里出现过的实体
+/// （文件、模块、技术、命令、人）和它们之间的短关系，此前只写不读。只读：
+/// 读的是提示符处冻结的内存快照，不碰数据库，并发安全。
+pub const knowledge_graph_tool: ToolDefinition = .{
+    .name = "KnowledgeGraph",
+    .description = "Look up the knowledge graph built from earlier sessions in this project: entities extracted from conversations (files, modules, technologies, commands, people) and short relations between them. action=search (with text): entities whose name contains the text. action=neighbors (with entity): what one entity is connected to and how. action=summary: size and the most connected entities. Read-only; reflects the graph as of the start of this turn.",
+    .input_schema =
+    \\{"type":"object","properties":{"action":{"type":"string","enum":["search","neighbors","summary"],"description":"search (needs text) | neighbors (needs entity) | summary (default)"},"text":{"type":"string","description":"name fragment to search for"},"entity":{"type":"string","description":"exact entity name (a unique fragment also works)"}}}
+    ,
+    .execute_fn = @import("knowledge_graph.zig").execute,
+    .is_read_only = true,
+    .is_destructive = false,
+    .is_concurrency_safe_fn = alwaysConcurrencySafe,
+    .search_hint = "knowledge graph entity relation neighbors connected concept module",
+};
+
+/// 查长期记忆（2026-12-11）。记忆块只在会话开头建一次，装不进块的、或需要
+/// 精确回想的时候，模型此前读不到任何记忆。这是按需的读路径：关键词命中
+/// 优先、其次词面相近。只读：读的是提示符处冻结的内存快照，不碰数据库。
+pub const memory_search_tool: ToolDefinition = .{
+    .name = "MemorySearch",
+    .description = "Search the long-term memory of earlier sessions by keywords — this project's conventions, bug fixes and lessons, plus your cross-project preferences. Use it when the task touches something you may have been told in an earlier session and it is not in the 'Relevant memories' block (e.g. the user says 'like last time' / 'as I said before', or the memory block notes that more memories exist than it lists). Returns the best-matching memory lines; read-only, reflects memory as of the start of this turn.",
+    .input_schema =
+    \\{"type":"object","properties":{"query":{"type":"string","description":"A few keywords work better than a sentence (Chinese or English)"},"n":{"type":"integer","description":"How many lines to return (1-10, default 5)"}},"required":["query"]}
+    ,
+    .execute_fn = @import("memory_search.zig").execute,
+    .is_read_only = true,
+    .is_destructive = false,
+    .is_concurrency_safe_fn = alwaysConcurrencySafe,
+    .search_hint = "memory search remember recall earlier sessions preference convention lesson",
+};
+
 /// T9.1 plan 出环门（2026-11-19）。is_read_only=true 是刻意的：它不碰
 /// 文件，且若标成写操作，plan 模式的写拦截（auth_mode Step .plan =>
 /// deny）会把自己人也拦在外面——出环门必须在 plan 模式里可用。
@@ -711,6 +762,12 @@ pub const default_tools = &[_]ToolDefinition{
     // Session memory（2026-11-27：模型自写的会话笔记；原文取回 ToolRecall
     // 是带 REPL 上下文的动态工具，在 repl.zig 注册）
     session_notes_tool,
+    // 2026-12-10：模型删掉自己确认有错的长期记忆行（排进队列，主线程落库）
+    memory_forget_tool,
+    // 2026-12-11：查知识图谱（读提示符时冻结的内存快照，不碰库）
+    knowledge_graph_tool,
+    // 2026-12-11：按关键词查长期记忆（同一个线程口径：读快照）
+    memory_search_tool,
 };
 
 /// Convenience type for the default registry.
@@ -744,7 +801,7 @@ test "ToolRegistry has and getByName" {
 test "ToolRegistry count" {
     // +2 于 2026-11-09：TaskGet（任务详情）+ BgTask（后台任务自管理）。
     // +1 于 2026-11-19：plan_approve（T9.1 plan 出环门）。
-    try std.testing.expectEqual(@as(usize, 18), DefaultRegistry.count()); // 2026-11-27：+SessionNotes
+    try std.testing.expectEqual(@as(usize, 21), DefaultRegistry.count()); // 2026-11-27：+SessionNotes；2026-12-10：+MemoryForget；2026-12-11：+KnowledgeGraph、+MemorySearch
 }
 
 test "ToolDefinition matchesName" {

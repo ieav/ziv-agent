@@ -24,7 +24,7 @@ pub const ModelSwitcher = struct {
     claude_provider: ?*llm.ClaudeProvider = null,
     ollama_provider: ?*llm.OllamaProvider = null,
     /// A provider retired by a model switch but NOT deinit'd yet: a
-    /// detached reflection worker (3 s deadline abandon) may still be
+    /// detached pending-extraction worker (bounded deadline abandon) may still be
     /// running a request on it — deinit-ing in place was a use-after-free
     /// on /model switches. Parked here and freed at switcher deinit
     /// (process exit). At most one detached worker exists at a time, so
@@ -154,7 +154,7 @@ pub const ModelSwitcher = struct {
         }
 
         // Park the old provider of the same backend type in `retired`
-        // (deinit-in-place was a UAF for a detached reflection worker
+        // (deinit-in-place was a UAF for a detached extraction worker
         // still mid-request on it; see retireProvider).
         self.retireProvider(new_backend);
 

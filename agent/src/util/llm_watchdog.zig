@@ -267,8 +267,8 @@ fn killDecision(first_byte: bool, idle_ms: i64, ttft_ms: u64, timeout_ms: u64) ?
 /// Idle timeout: `ZIV_LLM_TIMEOUT_MS` env override, floor 1s so a typo
 /// cannot insta-kill healthy requests, 24h cap so the signed idle
 /// arithmetic cannot overflow. Deliberately NOT cached: providers
-/// arm watchdogs from several threads (main, subagent workers, reflection
-// worker) and a shared mutable cache would be a data race; one getenv per
+/// arm watchdogs from several threads (main, subagent workers, the pending
+// extraction worker) and a shared mutable cache would be a data race; one getenv per
 // request is noise.
 pub fn currentTimeoutMs() u64 {
     if (env.get("ZIV_LLM_TIMEOUT_MS")) |v| {

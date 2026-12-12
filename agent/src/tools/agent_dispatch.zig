@@ -46,9 +46,8 @@ pub const DispatchCtx = struct {
     /// Clamped to 1..8 at the config layer; 1 runs everything on the
     /// calling thread (the serial escape hatch).
     concurrency: *const u32,
-    /// P3: session event bus for task_completed/task_failed emits
-    /// (main-thread emit only — the dispatch itself runs on the calling
-    /// thread, which IS the main thread).
+    /// P3: session event bus for task_completed/task_failed emits. 这个工具在
+    /// **工具线程**上跑——总线的 emit 自 2026-12-11 起有锁，任意线程可调。
     bus: ?*event_bus.EventBus = null,
     /// M4 fork：父会话历史（dispatch 期间主线程阻塞在本工具里，历史
     /// 稳定，只读借用安全）。null = fork 不可用（REPL 未接线）。
@@ -328,9 +327,17 @@ pub fn executeWithCtx(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: 
         var ok_jobs: u8 = 0;
         var fail_jobs: u8 = 0;
         for (jobs[0..n]) |*j| {
+            // result 为 null = 没跑完（没轮到，或在飞时被打断）：subagent.run
+            // 把出错也折进了 summary（err = true），所以"跑了但失败"的 result
+            // 不为空。
             if (j.result != null) ok_jobs += 1 else fail_jobs += 1;
         }
-        if (fail_jobs == 0) {
+        // 用户按 Esc 取消是主动的控制流（与工具结果的 expected_stop 同一口径）：
+        // 没轮到的不算失败，否则会话信号里写"5 个子代理任务 N 个失败"、
+        // 任务健康规则跟着误报（2026-12-11 审查发现）。
+        if (canceled) {
+            if (ok_jobs > 0) b.emit(.{ .task_completed = .{ .jobs = ok_jobs } });
+        } else if (fail_jobs == 0) {
             b.emit(.{ .task_completed = .{ .jobs = ok_jobs } });
         } else {
             b.emit(.{ .task_failed = .{ .ok = ok_jobs, .failed = fail_jobs } });
@@ -440,8 +447,7 @@ fn onDispatchSigint(_: std.posix.SIG) callconv(.c) void {
 }
 
 /// One worker: private io + provider created AND destroyed on THIS thread
-/// (B-pattern, same as the background reflection worker), reused across
-/// every job it claims.
+/// (B-pattern), reused across every job it claims.
 fn workerMain(w: *WorkerCtx) void {
     var io_state = std.Io.Threaded.init(w.ctx.alloc, .{});
     defer io_state.deinit();

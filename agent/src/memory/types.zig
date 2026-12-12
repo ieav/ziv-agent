@@ -1,4 +1,11 @@
 /// Memory types — defines the memory taxonomy for the three-tier memory system.
+const std = @import("std");
+
+/// 被后来的说法推翻的行：`description` 改写成这个前缀 + 原来的事实类型。
+/// 行留在库里（/memory list 可见、/memory pin 恢复），只是不再注入、不参与
+/// 查重（2026-12-10）。不直接删——删错了真事实就永久丢了。
+pub const SUPERSEDED_PREFIX = "superseded:";
+
 pub const MemoryType = enum {
     user, // User preferences, role, knowledge
     feedback, // Corrections and guidance from user
@@ -29,6 +36,11 @@ pub const MemoryEntry = struct {
     tier: Tier = .project,
     /// 用户置顶（scope='pinned'，续批 #20）：注入排最前，不进自动清理。
     pinned: bool = false,
+
+    /// 这条是不是已被后来的说法推翻（见 SUPERSEDED_PREFIX）。
+    pub fn superseded(self: MemoryEntry) bool {
+        return std.mem.startsWith(u8, self.description, SUPERSEDED_PREFIX);
+    }
 };
 
 pub const MemoryTier = enum {

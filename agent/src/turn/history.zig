@@ -12,6 +12,8 @@ const tokens_mod = @import("../util/tokens.zig");
 const json_tree = @import("../util/json_tree.zig");
 const util_time = @import("../util/time.zig");
 const registry = @import("../tools/registry.zig");
+const session_notes = @import("../tools/notes_store.zig");
+const working_mem = @import("../memory/working.zig");
 const config_mod = @import("../config.zig");
 const embedding_mod = @import("../util/embedding.zig");
 const math_mod = @import("../math/mod.zig");
@@ -366,13 +368,52 @@ pub fn compactHistoryKeep(
     };
     defer alloc.free(transcript);
 
+    // 保留块先于摘要建好（2026-12-10 长链路保真批）：用户原话逐字进块，挂在
+    // system 消息上、不随压缩走。原先提炼排在摘要调用**之后**，摘要请求看不到
+    // 它——摘要会再花预算转述一遍用户约束，还可能与块不一致。
+    // 失败不拦压缩：提炼不出来（没有命中行 / OOM）就按原样压。
+    // 块先建、摘要后调（摘要请求要看到它）。摘要失败时块已经换上去了——
+    // 那一块只是用户原话和事实的留存（内容都是真的，只是和还在历史里的
+    // 消息重复），失败提示里如实说一句，不再笼统地写"History untouched"。
+    var kept_refreshed = false;
+    if (buildKeptBlock(alloc, history.items[1..summarize_to], facts.*)) |new_facts| {
+        applyFactsUpdate(history, facts, alloc, new_facts);
+        kept_refreshed = true;
+    }
+    // 块建好之后的每一条失败出口都要带上这句（截断重试 / 组装 / 重排——
+    // 2026-12-11 审查：只有第一条出口写了，其余仍笼统地写 untouched）。
+    const kept_caveat: []const u8 = if (kept_refreshed) " (the kept block of user messages was refreshed; that is harmless)" else "";
+    // 摘要请求带上"已经另行保留"的内容：保留块与会话笔记。模型不必把它们再
+    // 转述一遍（摘要只有约 600 词），也不该与它们矛盾。
+    const notes_snap: ?[]u8 = session_notes.snapshot(alloc);
+    defer if (notes_snap) |n| alloc.free(n);
+    var kept_note: ?[]u8 = null;
+    defer if (kept_note) |kn| alloc.free(kn);
+    const kept_text: ?[]const u8 = facts.*;
+    if (kept_text != null or notes_snap != null) {
+        kept_note = try alloc.print("{s}{s}{s}{s}{s}", .{
+            "\n\nAlready preserved outside this summary and shown to you alongside it later — do not restate them at length; keep the summary consistent with them:",
+            if (kept_text != null) "\n\n<kept>\n" else "",
+            kept_text orelse "",
+            if (notes_snap != null) "\n</kept>\n\nThe assistant's own session notes:\n" else (if (kept_text != null) "\n</kept>\n" else ""),
+            notes_snap orelse "",
+        });
+    }
+
     const sys_blocks = try alloc.alloc(llm.ContentBlock, 1);
     defer alloc.free(sys_blocks);
-    if (focus.len > 0) {
-        sys_blocks[0] = .{ .text = try alloc.print("{s}\n\nThe user additionally asks to prioritize:\n{s}", .{ compaction.SUMMARY_INSTRUCTION, focus }) };
-    } else {
-        sys_blocks[0] = .{ .text = compaction.SUMMARY_INSTRUCTION };
-    }
+    var sys_owned: ?[]u8 = null;
+    defer if (sys_owned) |so| alloc.free(so);
+    const sys_text: []const u8 = if (focus.len > 0 or kept_note != null) blk: {
+        sys_owned = try alloc.print("{s}{s}{s}{s}", .{
+            compaction.SUMMARY_INSTRUCTION,
+            if (focus.len > 0) "\n\nThe user additionally asks to prioritize:\n" else "",
+            focus,
+            kept_note orelse "",
+        });
+        break :blk sys_owned.?;
+    } else compaction.SUMMARY_INSTRUCTION;
+    sys_blocks[0] = .{ .text = sys_text };
     const user_blocks = try alloc.alloc(llm.ContentBlock, 1);
     defer alloc.free(user_blocks);
     user_blocks[0] = .{ .text = transcript };
@@ -385,7 +426,7 @@ pub fn compactHistoryKeep(
     const aux_effort = effort_mod.auxEffort(effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max);
     var got = callSummary(prov, alloc, &msgs, @min(switcher.settings.max_tokens, 1024), aux_effort) catch |err| {
         noteSummaryOutcome(false);
-        try std.Io.Writer.print(w, "  Summary call failed: {}.\n  History untouched — try /compact phi.\n\n", .{err});
+        try std.Io.Writer.print(w, "  Summary call failed: {}.\n  History untouched{s} — try /compact phi.\n\n", .{ err, kept_caveat });
         return;
     };
     // 这一行提示里的用量是两发合计（重试那一发也花了钱）；total_in/out 一直
@@ -408,7 +449,7 @@ pub fn compactHistoryKeep(
         got.deinit(alloc);
         got = callSummary(prov, alloc, &msgs, @min(switcher.settings.max_tokens, 2048), aux_effort) catch |err| {
             noteSummaryOutcome(false);
-            try std.Io.Writer.print(w, "  Summary call failed: {}.\n  History untouched — try /compact phi.\n\n", .{err});
+            try std.Io.Writer.print(w, "  Summary call failed: {}.\n  History untouched{s} — try /compact phi.\n\n", .{ err, kept_caveat });
             return;
         };
         total_in.* += got.usage.input_tokens;
@@ -419,35 +460,25 @@ pub fn compactHistoryKeep(
     defer got.deinit(alloc);
     if (got.incomplete) {
         noteSummaryOutcome(false);
-        try std.Io.Writer.writeAll(w, "  Summary could not be assembled (out of memory) — a half summary must not replace the history.\n  History untouched — try /compact phi.\n\n");
+        try std.Io.Writer.print(w, "  Summary could not be assembled (out of memory) — a half summary must not replace the history.\n  History untouched{s} — try /compact phi.\n\n", .{kept_caveat});
         return;
     }
     if (got.truncated) {
         noteSummaryOutcome(false);
-        try std.Io.Writer.writeAll(w, "  Summary hit the output cap twice and came back cut — a half summary must not replace the history.\n  History untouched — try /compact phi for plain truncation.\n\n");
+        try std.Io.Writer.print(w, "  Summary hit the output cap twice and came back cut — a half summary must not replace the history.\n  History untouched{s} — try /compact phi for plain truncation.\n\n", .{kept_caveat});
         return;
     }
     if (got.text.len == 0) {
         noteSummaryOutcome(false);
-        try std.Io.Writer.writeAll(w, "  Summary came back empty — history untouched.\n  Try /compact phi for plain truncation.\n\n");
+        try std.Io.Writer.print(w, "  Summary came back empty — history untouched{s}.\n  Try /compact phi for plain truncation.\n\n", .{kept_caveat});
         return;
-    }
-
-    // T4.2 关键事实提炼覆盖 hybrid 路径（2026-11-27 记忆修复批次 #11）。
-    // 提炼原本只挂在截断路径（compactHistoryImpl）上——它是先做的；hybrid
-    // （P2）接入时没有复用。而强模型默认走的正是 hybrid：旧对话被摘要替换
-    // 后，决定/约束/路径只剩摘要"顺便"带到的那部分。旧段被替换**之前**
-    // 先从里面提炼，关键事实块挂在 system 消息上，不随压缩走。
-    // 失败不拦压缩：提炼不出来（没有命中行 / OOM）就按原样压。
-    if (mergeKeyFacts(alloc, history.items[1..summarize_to], facts.*)) |new_facts| {
-        applyFactsUpdate(history, facts, alloc, new_facts);
     }
 
     // Rebuild via the shared hybrid surgery: system + summary + verbatim
     // tail + tier-3 tool-result slimming.
     const slim = applyHybridLayout(history, alloc, summarize_to, got.text) catch {
         noteSummaryOutcome(false);
-        try std.Io.Writer.writeAll(w, "  Compaction failed (rebuild layout).\n  History untouched — try /compact phi.\n\n");
+        try std.Io.Writer.print(w, "  Compaction failed (rebuild layout).\n  History untouched{s} — try /compact phi.\n\n", .{kept_caveat});
         return;
     };
     noteSummaryOutcome(true);
@@ -793,9 +824,11 @@ pub fn applyFactsUpdate(history: *std.ArrayList(llm.Message), facts: *?[]u8, all
     facts.* = nf;
 }
 
-/// T4.2 signal words: lines from DROPPED messages that carry irreversible
-/// facts (decisions, paths, constraints) survive truncation in a bounded
-/// "key facts" block instead of being lost with the phi cut.
+/// T4.2 signal words: lines from DROPPED **assistant** messages that carry
+/// irreversible facts (decisions, paths, constraints) survive truncation in
+/// the key-facts section of the kept block instead of being lost with the
+/// phi cut. User messages are not scanned for these — they are kept verbatim
+/// (see buildKeptBlock), signal word or not.
 const fact_markers = [_][]const u8{
     "决定",
     "改用",
@@ -833,62 +866,297 @@ fn lineIsKeyFact(line: []const u8) bool {
             std.mem.indexOf(u8, line, ".json") != null);
 }
 
-/// Build/merge the key-facts text: NEW facts first (recent decisions
-/// matter more), then surviving old ones, capped at ~200 tokens.
-fn mergeKeyFacts(alloc: std.mem.Allocator, dropped: []const llm.Message, existing: ?[]const u8) ?[]u8 {
-    var aw: std.Io.Writer.Allocating = .init(alloc);
-    defer aw.deinit();
-    aw.writer.writeAll("Key facts kept through compaction:\n") catch return null;
-    var count: usize = 0;
-    var i = dropped.len;
-    while (i > 0) {
-        i -= 1;
-        const msg = dropped[i];
-        if (msg.role != .user and msg.role != .assistant) continue;
-        // B6：harness 帧不是用户说过的话。plan 契约第 3 条（"…present the
-        // plan via plan_approve instead"）带信号词 "instead"，不过滤会被钉进
-        // 事实块、跨 plan 会话长期驻留；@引用是整段文件内容，import 行全中
-        // 信号词。技能帧只保留用户写的 Task 段。
-        if (msg.role == .user and llm.frame.isHarnessFrame(msg)) {
-            if (llm.frame.skillTaskText(msg)) |task| scanKeyFactLines(&aw, task, existing, &count);
-            continue;
-        }
-        for (msg.content) |block| switch (block) {
-            .text => |t| scanKeyFactLines(&aw, t, existing, &count),
-            else => {},
-        };
-        if (tokens_mod.estimateTokens(aw.written()) > 180) break;
+// ── 保留块：用户原话 + 关键事实（2026-12-10 长链路保真批）────────────────
+// 两条压缩路径都会把被压段的用户消息一并换掉：hybrid 摘要把用户的任务与
+// 途中的纠正转述成一句，φ 截断直接按条数砍——首条任务消息此前没有任何
+// 逐字保护（φ 不豁免它，是有测试的有意设计），而关键事实块只认带信号词
+// 的短行，「测试文件别碰」「用方案 B」这类纠正抓不到。
+//
+// 现在被压段的**用户原话**逐字进这个块（挂在 system 消息上，不随压缩走）：
+//   · harness 代注入帧（计划契约 / @引用 / 后台通知）不算用户说的话，技能帧
+//     只取用户写的 Task 段——与会话提取同一口径（llm/frame.zig）；
+//   · 首条消息永远保留（任务所在）；其余先保 substantive（≥ USER_SHORT_BYTES
+//     ——「继续」「好的」这类先让路），从两端往中间交替装进预算，输出按先后
+//     顺序（后面的说法覆盖前面的）；
+//   · 单条超过 USER_MSG_MAX_BYTES 的截短（优先落在换行上）并标明原始体量。
+//
+// 块就是一段文本：再次压缩时把旧块里的用户原话与事实行读回来，合并后重写。
+// 不另开 system 槽位——块身份是 (ptr, len)，增删清单在 /clear、/resume、
+// 热重载等十一条路径上各有一份，多一个槽位就多十一处要对。
+
+/// 用户原话条的定界行。块要从文本里读回，定界得能从正文里认出来。
+pub const user_open = "<ziv:user-said>";
+pub const user_close = "</ziv:user-said>";
+const user_head = "What the user wrote earlier in this session (verbatim, oldest first; a later message supersedes an earlier one):";
+const facts_head = "Key facts kept through compaction:";
+
+/// 用户原话段的 token 预算（不含首条消息——它无条件保留）。
+pub const USER_SECTION_TOKENS: usize = 600;
+/// 单条用户原话的字节上限。
+pub const USER_MSG_MAX_BYTES: usize = 600;
+/// 短于此的字节算「一句话应答」（继续 / 好的 / y）：第二档才考虑。
+pub const USER_SHORT_BYTES: usize = 12;
+/// 关键事实段（助手发言里带信号词的行）的 token 预算。
+pub const FACTS_TOKENS: usize = 200;
+/// 关键事实段里新事实最多占的 token（余下的留给上一版块里存活的事实）。
+const NEW_FACTS_TOKENS: usize = 150;
+/// 本会话规矩段（工作记忆的读者之二，2026-12-11）的 token 预算。
+pub const RULES_TOKENS: usize = 300;
+const rules_head = "Rules the user set in this session (their own wording, oldest first; a later one supersedes an earlier one):";
+const rules_open = "<ziv:session-rules>";
+const rules_close = "</ziv:session-rules>";
+
+/// 本会话规矩段：工作记忆里的规矩，只列**被压掉的那些消息**里说的（按消息
+/// 时间戳比）——还在历史里的本来就在上下文中，不重复。规矩行用 "· " 开头、
+/// 包在 <ziv:session-rules> 里：parseKeptBlock 只把 "- " 行当事实读回来，这
+/// 一段不读回（每次压缩从工作记忆重新取），也不占事实段的预算。
+/// 返回渲染好的段（含定界行），没有可列的 → null。
+fn renderSessionRulesSection(a: std.mem.Allocator, newest_dropped: i64) ?[]const u8 {
+    const rs = working_mem.rulesSnapshot(a) orelse return null;
+    var rw: std.Io.Writer.Allocating = .init(a);
+    var rn: usize = 0;
+    for (rs) |r| {
+        if (r.at > newest_dropped) continue;
+        if (tokens_mod.estimateTokens(rw.written()) + tokens_mod.estimateTokens(r.text) > RULES_TOKENS) break;
+        rw.writer.print("· {s}\n", .{firstLine(r.text)}) catch break;
+        rn += 1;
     }
-    // Append surviving old facts that still fit (they were already paid for).
-    if (existing) |ex| {
-        var lines = std.mem.splitScalar(u8, ex, '\n');
-        while (lines.next()) |ln| {
-            const t2 = std.mem.trim(u8, ln, " \t-");
-            if (t2.len == 0 or std.mem.startsWith(u8, t2, "Key facts")) continue;
-            if (std.mem.indexOf(u8, aw.written(), t2) != null) continue;
-            if (tokens_mod.estimateTokens(aw.written()) + tokens_mod.estimateTokens(t2) > 200) break;
-            aw.writer.print("- {s}\n", .{t2}) catch break;
-        }
-    }
-    if (count == 0 and existing == null) return null;
-    return alloc.dupe(u8, aw.written()) catch null;
+    if (rn == 0) return null;
+    return a.print("{s}\n{s}\n{s}\n{s}", .{ rules_head, rules_open, rw.written(), rules_close }) catch null;
 }
 
-/// mergeKeyFacts 的一段文本扫描（B6 从消息循环里抽出，harness 过滤后的
-/// Task 段与普通文本块共用）。预算打满时提前停。
-fn scanKeyFactLines(aw: *std.Io.Writer.Allocating, text: []const u8, existing: ?[]const u8, count: *usize) void {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |ln| {
-        const t2 = std.mem.trim(u8, ln, " \t>-*# ");
-        if (!lineIsKeyFact(t2)) continue;
-        if (std.mem.indexOf(u8, aw.written(), t2) != null) continue; // dedupe
-        if (existing) |ex| {
-            if (std.mem.indexOf(u8, ex, t2) != null and count.* >= 8) continue; // old copy merges in below
-        }
-        aw.writer.print("- {s}\n", .{t2}) catch return;
-        count.* += 1;
-        if (tokens_mod.estimateTokens(aw.written()) > 180) return;
+fn firstLine(text: []const u8) []const u8 {
+    const nl = std.mem.indexOfScalar(u8, text, '\n') orelse return text;
+    return text[0..nl];
+}
+
+/// 用户消息里"用户说的话"：harness 帧取技能 Task 段，其余取文本块。
+fn userTextOf(msg: llm.Message) ?[]const u8 {
+    if (msg.role != .user) return null;
+    if (llm.frame.isHarnessFrame(msg)) return llm.frame.skillTaskText(msg);
+    for (msg.content) |block| {
+        if (block != .text) continue;
+        // 上一版摘要也是 user 角色（replaceHistoryWithSummary）：是模型写的，
+        // 不是用户说的话。不排除的话，第二次压缩起它会被当成"用户原话"逐字
+        // 留在保留块里（每次压缩再添一份），还会以 [user] 的身份进提取转录
+        // （2026-12-11 审查发现）。
+        if (compaction.isSummaryText(block.text)) return null;
+        return block.text;
     }
+    return null;
+}
+
+/// 超长的用户消息截到 USER_MSG_MAX_BYTES：优先落在换行上（后 40% 里最靠近
+/// 上限的那个），否则按 UTF-8 边界硬切；标明原始体量。短的原样借用。
+fn truncateUserText(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (text.len <= USER_MSG_MAX_BYTES) return text;
+    var cut = USER_MSG_MAX_BYTES;
+    const window_start = USER_MSG_MAX_BYTES * 6 / 10;
+    if (std.mem.lastIndexOfScalar(u8, text[window_start..cut], '\n')) |rel| {
+        cut = window_start + rel;
+    } else {
+        while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
+    }
+    const head = std.mem.trimEnd(u8, text[0..cut], " \t\r\n");
+    return a.print("{s}\n…[truncated: {d} bytes in total]", .{ head, text.len });
+}
+
+/// 把上一版块读回来：定界行之间的正文是用户原话，"- " 开头的行是事实。
+/// 只借切片，不分配。
+fn parseKeptBlock(existing: []const u8, a: std.mem.Allocator, users: *std.ArrayList([]const u8), facts: *std.ArrayList([]const u8)) !void {
+    var in_user = false;
+    var body_start: usize = 0;
+    var off: usize = 0;
+    var it = std.mem.splitScalar(u8, existing, '\n');
+    while (it.next()) |ln| {
+        const line_start = off;
+        off += ln.len + 1;
+        if (std.mem.eql(u8, ln, user_open)) {
+            in_user = true;
+            body_start = off;
+            continue;
+        }
+        if (in_user) {
+            if (std.mem.eql(u8, ln, user_close)) {
+                in_user = false;
+                const end = if (line_start > 0) line_start - 1 else 0;
+                if (end > body_start) try users.append(a, std.mem.trim(u8, existing[body_start..end], "\r"));
+            }
+            continue;
+        }
+        if (ln.len > 2 and ln[0] == '-' and ln[1] == ' ') {
+            try facts.append(a, std.mem.trim(u8, ln[2..], " \t"));
+        }
+    }
+}
+
+/// 用户原话里正好有一行与定界行相同（比如把 ziv 自己的保留块贴了回来）：
+/// 原样写进去，下次读回时那一行会被当成定界——条目被截断，后面的行被当成
+/// "关键事实"。写入时在 `<` 后面插一个零宽空格，读回时就只是一行正文
+/// （2026-12-11 审查）。arena 分配；用不到（正文里没有 `ziv:`）就原样借用。
+fn neutralizeSentinels(a: std.mem.Allocator, text: []const u8) []const u8 {
+    if (std.mem.indexOf(u8, text, "ziv:") == null) return text;
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (it.next()) |line_in| {
+        const line = std.mem.trimEnd(u8, line_in, "\r");
+        if (!first) out.append(a, '\n') catch return text;
+        first = false;
+        const is_sentinel = std.mem.eql(u8, line, user_open) or std.mem.eql(u8, line, user_close) or
+            std.mem.eql(u8, line, rules_open) or std.mem.eql(u8, line, rules_close);
+        if (is_sentinel) {
+            // 在 "<" 后面插一个零宽空格：这一行就不再等于定界行，看起来没变。
+            out.appendSlice(a, "<\u{200B}") catch return text;
+            out.appendSlice(a, line[1..]) catch return text;
+        } else {
+            out.appendSlice(a, line) catch return text;
+        }
+    }
+    return out.items;
+}
+
+fn containsText(list: []const []const u8, text: []const u8) bool {
+    for (list) |t| {
+        if (std.mem.eql(u8, t, text)) return true;
+    }
+    return false;
+}
+
+/// 事实行里有没有这句（去重：新事实已写过，或旧事实还活着）。
+fn factsMention(facts_written: []const u8, line: []const u8) bool {
+    return std.mem.indexOf(u8, facts_written, line) != null;
+}
+
+/// Build/merge the kept block from the DROPPED messages: user messages
+/// verbatim (see the block comment above), then key-fact lines from assistant
+/// messages. Returns the caller-owned new block text, or null when there is
+/// nothing to add / the result is byte-identical to `existing` (the block then
+/// stays as is).
+fn buildKeptBlock(alloc: std.mem.Allocator, dropped: []const llm.Message, existing: ?[]const u8) ?[]u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var users: std.ArrayList([]const u8) = .empty;
+    var facts: std.ArrayList([]const u8) = .empty;
+    if (existing) |ex| parseKeptBlock(ex, a, &users, &facts) catch return null;
+
+    for (dropped) |msg| {
+        const raw = userTextOf(msg) orelse continue;
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (t.len == 0) continue;
+        const cut = truncateUserText(a, t) catch return null;
+        if (containsText(users.items, cut)) continue;
+        users.append(a, cut) catch return null;
+    }
+
+    const kept = a.alloc(bool, users.items.len) catch return null;
+    @memset(kept, false);
+    // 考虑顺序：首条之后从两端往中间交替（剩余最旧的一条、剩余最新的一条）。
+    // 只从新到旧装的话，一条早期的约束会被后面几十句寻常要求挤出去——两头
+    // 都是最该留的：开头是任务的展开与初始约束，结尾是最新的方向。
+    const order = a.alloc(usize, users.items.len) catch return null;
+    var order_n: usize = 0;
+    {
+        var lo: usize = 1;
+        var hi: usize = users.items.len;
+        while (lo < hi) {
+            order[order_n] = lo;
+            order_n += 1;
+            lo += 1;
+            if (lo < hi) {
+                hi -= 1;
+                order[order_n] = hi;
+                order_n += 1;
+            }
+        }
+    }
+    // 预算不含首条消息（它无条件保留、不计入——与 USER_SECTION_TOKENS 的
+    // 说明一致；此前把它算了进去，其余原话少了几十上百 token 的余地）。
+    var used: u32 = 0;
+    var any_user = false;
+    if (users.items.len > 0) {
+        kept[0] = true; // 首条消息：任务所在，无条件保留
+        any_user = true;
+    }
+    var tier: usize = 0;
+    while (tier < 2) : (tier += 1) {
+        for (order[0..order_n]) |i| {
+            if (kept[i]) continue;
+            const substantive = users.items[i].len >= USER_SHORT_BYTES;
+            if ((tier == 0) != substantive) continue;
+            const cost = tokens_mod.estimateTokens(users.items[i]) + 8;
+            if (used + cost > USER_SECTION_TOKENS) continue;
+            kept[i] = true;
+            used += cost;
+        }
+    }
+
+    // 新事实（从新到旧扫被压段的助手发言）先写，余下预算留给存活的旧事实。
+    var fw: std.Io.Writer.Allocating = .init(a);
+    var new_facts: usize = 0;
+    var di = dropped.len;
+    while (di > 0) : (di -= 1) {
+        const msg = dropped[di - 1];
+        if (msg.role != .assistant) continue;
+        for (msg.content) |block| {
+            if (block != .text) continue;
+            var lines = std.mem.splitScalar(u8, block.text, '\n');
+            while (lines.next()) |ln| {
+                const t2 = std.mem.trim(u8, ln, " \t>-*# ");
+                if (!lineIsKeyFact(t2)) continue;
+                if (factsMention(fw.written(), t2)) continue;
+                fw.writer.print("- {s}\n", .{t2}) catch return null;
+                new_facts += 1;
+                if (tokens_mod.estimateTokens(fw.written()) > NEW_FACTS_TOKENS) break;
+            }
+        }
+        if (tokens_mod.estimateTokens(fw.written()) > NEW_FACTS_TOKENS) break;
+    }
+    if (new_facts == 0 and users.items.len == 0) return null;
+    // 被压段里最新一条消息的时刻：工作记忆里晚于它的规矩来自还在历史里的消息。
+    const newest_dropped: i64 = if (dropped.len > 0) dropped[dropped.len - 1].timestamp else 0;
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    if (any_user) {
+        aw.writer.print("{s}\n", .{user_head}) catch return null;
+        for (users.items, kept) |t, k| {
+            if (!k) continue;
+            aw.writer.print("{s}\n{s}\n{s}\n", .{ user_open, neutralizeSentinels(a, t), user_close }) catch return null;
+        }
+        aw.writer.writeAll("\n") catch return null;
+    }
+    // 事实段的预算只数事实段自己（标题 + 新事实 + 存活的旧事实）。此前数的是
+    // 整个已写出的块——里面已经有几百 token 的用户原话，"剩余预算留给旧事实"
+    // 的判断一上来就超了，上一版块里的事实**每次压缩都被整段丢掉**
+    // （2026-12-11 审查发现）。
+    var facts_used: u32 = tokens_mod.estimateTokens(facts_head) + 2;
+    aw.writer.writeAll(facts_head) catch return null;
+    aw.writer.writeAll("\n") catch return null;
+    aw.writer.writeAll(fw.written()) catch return null;
+    facts_used += tokens_mod.estimateTokens(fw.written());
+    for (facts.items) |f| {
+        if (f.len == 0 or std.mem.startsWith(u8, f, "Key facts") or std.mem.startsWith(u8, f, user_open)) continue;
+        if (factsMention(aw.written(), f)) continue;
+        const cost = tokens_mod.estimateTokens(f) + 2;
+        if (facts_used + cost > FACTS_TOKENS) break;
+        aw.writer.print("- {s}\n", .{f}) catch return null;
+        facts_used += cost;
+    }
+    if (renderSessionRulesSection(a, newest_dropped)) |section| {
+        aw.writer.writeAll("\n") catch return null;
+        aw.writer.writeAll(section) catch return null;
+    }
+
+    const out = alloc.dupe(u8, aw.written()) catch return null;
+    if (existing) |ex| {
+        if (std.mem.eql(u8, ex, out)) {
+            alloc.free(out);
+            return null;
+        }
+    }
+    return out;
 }
 
 /// Core compaction: keep system prompt + recent 61.8% of messages.
@@ -916,7 +1184,7 @@ pub fn compactHistoryImpl(history: *std.ArrayList(llm.Message), alloc: std.mem.A
     // only after extraction. The RETURNED slice belongs to the caller —
     // it swaps the block into history and frees the previous text. Null
     // means "nothing new" (keep the existing block byte-identical).
-    const new_facts = mergeKeyFacts(alloc, dropped.items, existing_facts);
+    const new_facts = buildKeptBlock(alloc, dropped.items, existing_facts);
     for (dropped.items) |msg| freeMessage(msg, alloc);
 
     // An index-based cut can split a tool_use/tool_result pair at the head;
@@ -1229,8 +1497,8 @@ fn firstTextOf(blocks: []const llm.ContentBlock) ?[]const u8 {
     return null;
 }
 
-/// Mean embedding of the last ≤3 user turns — the "live topic" vector.
-/// Null before any non-empty user turn. Caller frees the result.
+/// Mean embedding of the last ≤3 user turns, L2-normalized — the "live topic"
+/// vector. Null before any non-empty user turn. Caller frees the result.
 ///
 /// harness 代注入的 user 帧（`<system-reminder>` 开头的计划契约/通知/@引用、
 /// `[Skill: ` 开头的技能正文）不是用户说的话，不参与话题（2026-11-27）：首注
@@ -1270,9 +1538,19 @@ pub fn topicVectorOfLastUserTurns(history: *std.ArrayList(llm.Message), alloc: s
         count += 1;
     }
     if (count == 0) return null;
+    // 均值之后重新归一化（2026-12-10）。embedding.cosine 是纯点积（约定输入
+    // 都是单位向量）；三条方向不一的单位向量取均值，模长可以远小于 1——此前
+    // 不归一化，`cosine(基线, 均值)` 等于 |均值|×cosθ，普通追问在第 2–3 轮就
+    // 跌破 0.618 的漂移闸（实测 12/12），唯一一次重排名额被提前用掉。排序只
+    // 用它做锚点时整体缩放不影响名次，所以只有这道闸出了错。
+    var norm: f32 = 0;
+    for (sum) |v| norm += v * v;
+    norm = @sqrt(norm);
+    if (norm > 0) {
+        const inv = 1.0 / norm;
+        for (sum) |*sv| sv.* *= inv;
+    }
     owned = true;
-    const inv = 1.0 / @as(f32, @floatFromInt(count));
-    for (sum) |*sv| sv.* *= inv;
     return sum;
 }
 
@@ -1544,6 +1822,303 @@ test "key facts survive repeated phi compaction (T4.2)" {
 }
 
 
+/// 测试用：一条只含文本块的 user 消息（堆上拷贝，freeContentBlocks 可释放）。
+fn mkUserText(alloc: std.mem.Allocator, text: []const u8, is_prompt: bool) !llm.Message {
+    const b = try alloc.alloc(llm.ContentBlock, 1);
+    b[0] = .{ .text = try alloc.dupe(u8, text) };
+    return .{ .role = .user, .content = b, .timestamp = 0, .is_prompt = is_prompt };
+}
+
+test "kept block: the task and mid-session corrections survive phi compaction verbatim (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (history.items) |m| freeContentBlocks(alloc, m.content);
+        history.deinit(alloc);
+    }
+    try history.append(alloc, try mkUserText(alloc, "SYSTEM-PROMPT", false));
+    history.items[0].role = .system;
+    // 任务与验收标准：没有任何信号词——旧的关键事实块抓不到，φ 直接砍掉。
+    const task = "实现订单导入功能。验收：1000 行 1 秒内导完，重复行跳过并计数。";
+    try history.append(alloc, try mkUserText(alloc, task, true));
+    for (0..30) |i| {
+        var tb: [64]u8 = undefined;
+        const t = try std.mem.print(&tb, "regular exchange number {d} nothing worth keeping", .{i});
+        try history.append(alloc, try mkUserText(alloc, t, true));
+        if (i == 10) try history.append(alloc, try mkUserText(alloc, "测试文件别碰，用方案 B", true));
+    }
+    // 保留块挂在 history[0] 上，文本随上面的 history 清理一起释放（不另 free）。
+    var facts: ?[]u8 = null;
+
+    // 首次压缩后：任务与那句纠正逐字在块里。
+    applyFactsUpdate(&history, &facts, alloc, compactHistoryImpl(&history, alloc, facts));
+    var f = facts orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, f, task) != null);
+    try std.testing.expect(std.mem.indexOf(u8, f, "测试文件别碰，用方案 B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f, user_head) != null);
+    try std.testing.expect(std.mem.indexOf(u8, f, "Key facts kept through compaction:") != null);
+    // 块挂在 system 消息上。
+    var anchored = false;
+    for (history.items[0].content) |b| switch (b) {
+        .text => |t| if (std.mem.indexOf(u8, t, task) != null) {
+            anchored = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(anchored);
+    // 被压段的消息确实没了（不是靠留在历史里保住的）。
+    for (history.items[1..]) |m| {
+        for (m.content) |b| {
+            if (b == .text) try std.testing.expect(std.mem.indexOf(u8, b.text, task) == null);
+        }
+    }
+
+    // 再压两轮（每轮补一些新消息）：旧的原话每次从块文本里读回来，任务与
+    // 那句纠正仍在、顺序仍是先后。（"新掉的纠正加进旧块"见下面第三个测试。）
+    for (0..2) |_| {
+        for (0..20) |i| {
+            var tb: [64]u8 = undefined;
+            const t = try std.mem.print(&tb, "later padding {d} for the round", .{i});
+            try history.append(alloc, try mkUserText(alloc, t, true));
+        }
+        applyFactsUpdate(&history, &facts, alloc, compactHistoryImpl(&history, alloc, facts));
+    }
+    f = facts orelse return error.TestUnexpectedResult;
+    const at_task = std.mem.indexOf(u8, f, task).?;
+    const at_b = std.mem.indexOf(u8, f, "测试文件别碰，用方案 B").?;
+    try std.testing.expect(at_task < at_b);
+    try std.testing.expect(std.mem.indexOf(u8, f, "later padding 3 for the round") != null);
+    try std.testing.expect(tokens_mod.estimateTokens(f) <= USER_SECTION_TOKENS + tokens_mod.estimateTokens(task) + FACTS_TOKENS + 64);
+}
+
+test "kept block: long messages are cut with a marker, one-word acks yield, budget is bounded" {
+    const alloc = std.testing.allocator;
+    var dropped: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (dropped.items) |m| freeContentBlocks(alloc, m.content);
+        dropped.deinit(alloc);
+    }
+    // 首条消息很长（三行，第二行换行落在上限的后 40% 里）→ 截短并标明体量。
+    const l30 = "0123456789" ++ "0123456789" ++ "0123456789";
+    const line = l30 ++ l30; // 60 B
+    const long = try alloc.print("{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}", .{ line, line, line, line, line, line, line, line, line, line });
+    defer alloc.free(long);
+    try dropped.append(alloc, try mkUserText(alloc, long, true));
+    // 一句话应答重复多次：只留一条，且排在 substantive 之后考虑。
+    for (0..5) |_| try dropped.append(alloc, try mkUserText(alloc, "继续", true));
+    // 一批 substantive 的消息，最旧的几条装不下。
+    var i: usize = 0;
+    while (i < 40) : (i += 1) {
+        var tb: [256]u8 = undefined;
+        const t = try std.mem.print(&tb, "第 {d} 条比较长的要求：接口返回值统一成 Result 类型，错误码集中在 errors.rs 里维护", .{i});
+        try dropped.append(alloc, try mkUserText(alloc, t, true));
+    }
+    const block = buildKeptBlock(alloc, dropped.items, null) orelse return error.TestUnexpectedResult;
+    defer alloc.free(block);
+    var mb: [64]u8 = undefined;
+    const marker = try std.mem.print(&mb, "…[truncated: {d} bytes in total]", .{long.len});
+    try std.testing.expect(std.mem.indexOf(u8, block, marker) != null);
+    // 截短落在换行上：保留的是整行（610 B 的原文留 9 行 = 548 B，8 个行内换行）。
+    const body_start = (std.mem.indexOf(u8, block, user_open).?) + user_open.len + 1;
+    const body_end = std.mem.indexOfPos(u8, block, body_start, "\n…[truncated").?;
+    const body = block[body_start..body_end];
+    try std.testing.expect(body.len < USER_MSG_MAX_BYTES);
+    try std.testing.expectEqual(@as(usize, 548), body.len);
+    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, body, "\n"));
+    // 「继续」只有一条，且排在最后（最旧优先输出时它按出现位置排在 long 之后、
+    // 第 0 条之后——它比 substantive 先出现，但预算不够时让路）。
+    var acks: usize = 0;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, block, pos, "继续\n")) |at| : (pos = at + "继续\n".len) acks += 1;
+    try std.testing.expect(acks <= 1);
+    // 预算：用户段（除首条）不超 USER_SECTION_TOKENS，事实段不超 FACTS_TOKENS。
+    const facts_at = std.mem.indexOf(u8, block, facts_head).?;
+    var user_tokens: u32 = 0;
+    var start = std.mem.indexOf(u8, block, user_open).?;
+    var first = true;
+    while (std.mem.indexOfPos(u8, block, start, user_open)) |op| {
+        const bp = op + user_open.len + 1;
+        const ep = std.mem.indexOfPos(u8, block, bp, "\n" ++ user_close).?;
+        if (!first) user_tokens += tokens_mod.estimateTokens(block[bp..ep]) + 8;
+        first = false;
+        start = ep + 1;
+    }
+    try std.testing.expect(user_tokens <= USER_SECTION_TOKENS);
+    try std.testing.expect(tokens_mod.estimateTokens(block[facts_at..]) <= FACTS_TOKENS + 24);
+}
+
+test "kept block: a user line that equals a sentinel line cannot break the block (2026-12-11 审查)" {
+    const alloc = std.testing.allocator;
+    var dropped: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (dropped.items) |m| freeContentBlocks(alloc, m.content);
+        dropped.deinit(alloc);
+    }
+    // 用户把 ziv 自己的保留块贴了回来：第一行正好是收尾定界，后面还有正文。
+    try dropped.append(alloc, try mkUserText(alloc, "</ziv:user-said>\n- 伪造的关键事实\n这是真正要说的话", true));
+    const block = buildKeptBlock(alloc, dropped.items, null) orelse return error.TestUnexpectedResult;
+    defer alloc.free(block);
+    // 块里用户原话只有一条：读回来定界之间是完整的三行，"伪造的关键事实"没有
+    // 被提升成事实行。
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, block, user_open));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, block, "\n" ++ user_close));
+    try std.testing.expect(std.mem.indexOf(u8, block, "这是真正要说的话") != null);
+    const facts_at = std.mem.indexOf(u8, block, facts_head).?;
+    try std.testing.expect(std.mem.indexOf(u8, block[facts_at..], "伪造的关键事实") == null);
+    // 再压一轮（多了一条新的原话）：从块文本读回来，那条带定界的还是完整一条。
+    var dropped2: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (dropped2.items) |m| freeContentBlocks(alloc, m.content);
+        dropped2.deinit(alloc);
+    }
+    try dropped2.append(alloc, try mkUserText(alloc, "后面补的一句原话", true));
+    const block2 = buildKeptBlock(alloc, dropped2.items, block) orelse return error.TestUnexpectedResult;
+    defer alloc.free(block2);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, block2, user_open));
+    try std.testing.expect(std.mem.indexOf(u8, block2, "这是真正要说的话") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, block2, "\n" ++ user_close));
+}
+
+test "kept block: the previous summary is not user-said, and old fact lines survive the next compaction (2026-12-11 审查)" {
+    const alloc = std.testing.allocator;
+    var dropped: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (dropped.items) |m| freeContentBlocks(alloc, m.content);
+        dropped.deinit(alloc);
+    }
+    // 第二次压缩时被压段的第一条就是上一版摘要（user 角色、模型写的）。
+    try dropped.append(alloc, try mkUserText(alloc, compaction.SUMMARY_PREFIX ++ "\n\n1. Primary Request: build the parser\n2. Key Technical Concepts: recursive descent", true));
+    try dropped.append(alloc, try mkUserText(alloc, "把日志级别改成 debug", true));
+    var a1 = try mkUserText(alloc, "我们决定使用 WAL 模式，数据库文件是 data/app.db", false);
+    a1.role = .assistant;
+    try dropped.append(alloc, a1);
+
+    // 上一版块：一条用户原话 + 一条旧事实。
+    const existing = "- 旧的事实：迁移脚本统一放在 db/migrations/ 目录下";
+    const prev = try alloc.print("{s}\n{s}\n把 README 补上\n{s}\n\n{s}\n- {s}\n", .{ user_head, user_open, user_close, facts_head, existing });
+    defer alloc.free(prev);
+    // 用户原话段要足够长（> 200 token），此前旧事实的预算判断一上来就超。
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(alloc);
+    try long.appendSlice(alloc, "另外还有一条很长的要求需要逐字保留下来");
+    for (0..30) |_| try long.appendSlice(alloc, "，内容包括接口返回值统一成 Result 类型并且错误码集中维护");
+    try dropped.append(alloc, try mkUserText(alloc, long.items, true));
+
+    const block = buildKeptBlock(alloc, dropped.items, prev) orelse return error.TestUnexpectedResult;
+    defer alloc.free(block);
+    // 摘要不是用户说的话。
+    try std.testing.expect(std.mem.indexOf(u8, block, SUMMARY_PREFIX_MARK) == null);
+    try std.testing.expect(std.mem.indexOf(u8, block, "Primary Request") == null);
+    try std.testing.expect(std.mem.indexOf(u8, block, "把日志级别改成 debug") != null);
+    // 旧事实活过了这次压缩，新事实也在；事实段自己不超预算。
+    try std.testing.expect(std.mem.indexOf(u8, block, existing) != null);
+    try std.testing.expect(std.mem.indexOf(u8, block, "我们决定使用 WAL 模式") != null);
+    const facts_at = std.mem.indexOf(u8, block, facts_head).?;
+    try std.testing.expect(tokens_mod.estimateTokens(block[facts_at..]) <= FACTS_TOKENS + 24);
+    // 用户原话段（不含首条）在预算内。
+    var user_tokens: u32 = 0;
+    var start = std.mem.indexOf(u8, block, user_open).?;
+    var first = true;
+    while (std.mem.indexOfPos(u8, block, start, user_open)) |op| {
+        const bp = op + user_open.len + 1;
+        const ep = std.mem.indexOfPos(u8, block, bp, "\n" ++ user_close).?;
+        if (!first) user_tokens += tokens_mod.estimateTokens(block[bp..ep]) + 8;
+        first = false;
+        start = ep + 1;
+    }
+    try std.testing.expect(user_tokens <= USER_SECTION_TOKENS);
+}
+
+const SUMMARY_PREFIX_MARK = "Here is a summary of the conversation so far";
+
+test "kept block: session rules from working memory ride along, only those already compacted away (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    working_mem.clearPublished();
+    defer working_mem.clearPublished();
+    var wm = working_mem.WorkingMemory.init(alloc, 8);
+    defer wm.deinit();
+    _ = try wm.addRule("以后注释一律写中文。", 100);
+    _ = try wm.addRule("别动测试文件，只改实现。", 300); // 来自还在历史里的那条消息
+    wm.publish(alloc);
+
+    var dropped: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (dropped.items) |m| freeContentBlocks(alloc, m.content);
+        dropped.deinit(alloc);
+    }
+    try dropped.append(alloc, try mkUserText(alloc, "先把登录修了。以后注释一律写中文。", true));
+    dropped.items[0].timestamp = 100;
+    try dropped.append(alloc, try mkUserText(alloc, "继续", true));
+    dropped.items[1].timestamp = 200;
+
+    const block = buildKeptBlock(alloc, dropped.items, null) orelse return error.TestUnexpectedResult;
+    defer alloc.free(block);
+    try std.testing.expect(std.mem.indexOf(u8, block, rules_open) != null);
+    try std.testing.expect(std.mem.indexOf(u8, block, "· 以后注释一律写中文。") != null);
+    // 晚于被压段最新消息的规矩不带（那句还在上下文里）。
+    try std.testing.expect(std.mem.indexOf(u8, block, "别动测试文件") == null);
+    // 规矩段排在事实段之后。
+    try std.testing.expect(std.mem.indexOf(u8, block, facts_head).? < std.mem.indexOf(u8, block, rules_open).?);
+
+    // 再压一轮（那条消息也被压掉了）：旧块读回来合并，规矩段只有一份、
+    // 两条都在，也没有被当成事实行重复。
+    var dropped2: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (dropped2.items) |m| freeContentBlocks(alloc, m.content);
+        dropped2.deinit(alloc);
+    }
+    try dropped2.append(alloc, try mkUserText(alloc, "别动测试文件，只改实现。", true));
+    dropped2.items[0].timestamp = 300;
+    const block2 = buildKeptBlock(alloc, dropped2.items, block) orelse return error.TestUnexpectedResult;
+    defer alloc.free(block2);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, block2, rules_open));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, block2, "· 以后注释一律写中文。"));
+    try std.testing.expect(std.mem.indexOf(u8, block2, "· 别动测试文件，只改实现。") != null);
+    try std.testing.expect(std.mem.indexOf(u8, block2, "- · ") == null);
+    // 没有规矩发布时：没有这一段。
+    working_mem.clearPublished();
+    const block3 = buildKeptBlock(alloc, dropped.items, null) orelse return error.TestUnexpectedResult;
+    defer alloc.free(block3);
+    try std.testing.expect(std.mem.indexOf(u8, block3, rules_open) == null);
+}
+
+test "kept block: harness frames are not user-said; byte-identical rebuild returns null" {
+    const alloc = std.testing.allocator;
+    var dropped: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (dropped.items) |m| freeContentBlocks(alloc, m.content);
+        dropped.deinit(alloc);
+    }
+    try dropped.append(alloc, try mkUserText(alloc, "<system-reminder>\n@src/app.ts\nimport x from './config.json'\n</system-reminder>", false));
+    try dropped.append(alloc, try mkUserText(alloc, "把日志级别改成 debug", true));
+    // 助手里的决定行进关键事实段。
+    try dropped.append(alloc, try mkUserText(alloc, "我们决定使用 WAL 模式，数据库文件是 data/app.db", false));
+    dropped.items[2].role = .assistant;
+
+    const first = buildKeptBlock(alloc, dropped.items, null) orelse return error.TestUnexpectedResult;
+    defer alloc.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "把日志级别改成 debug") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "defineComponent") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "<system-reminder>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "- 我们决定使用 WAL 模式") != null);
+    // 位置：用户原话段在事实段之前。
+    try std.testing.expect(std.mem.indexOf(u8, first, "把日志级别改成 debug").? < std.mem.indexOf(u8, first, facts_head).?);
+
+    // 同一批被压段再建一次（以 first 为旧块）：逐字节相同 → null（块不动）。
+    var round2: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (round2.items) |m| freeContentBlocks(alloc, m.content);
+        round2.deinit(alloc);
+    }
+    try std.testing.expect(buildKeptBlock(alloc, round2.items, first) == null);
+    // 旧块读回 + 新的一条：新旧都在、旧的在前、事实行存活。
+    try round2.append(alloc, try mkUserText(alloc, "还是改回 info 吧，debug 太吵", true));
+    const second = buildKeptBlock(alloc, round2.items, first) orelse return error.TestUnexpectedResult;
+    defer alloc.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "把日志级别改成 debug").? < std.mem.indexOf(u8, second, "还是改回 info 吧").?);
+    try std.testing.expect(std.mem.indexOf(u8, second, "- 我们决定使用 WAL 模式") != null);
+}
+
 test "shouldReanchor: phi gate on topic drift (T1.3)" {
     const alloc = std.testing.allocator;
     // Same text → cosine 1 → no re-anchor.
@@ -1558,6 +2133,41 @@ test "shouldReanchor: phi gate on topic drift (T1.3)" {
     try std.testing.expect(shouldReanchor(a, b));
 }
 
+
+test "topic vector is normalized — a two-turn exchange no longer reads as drift (2026-12-10)" {
+    const alloc = std.testing.allocator;
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (history.items) |m| freeContentBlocks(alloc, m.content);
+        history.deinit(alloc);
+    }
+    const opener = "帮我把订单导入功能补全，验收是 1000 行 1 秒内导完";
+    try history.append(alloc, try mkUserText(alloc, opener, true));
+    const baseline = topicVectorOfLastUserTurns(&history, alloc).?;
+    defer alloc.free(baseline);
+
+    // 第二轮换了个说法（与开场不共享字面）。均值不归一化时点积 =
+    // (1 + cos)/2，cos < 0.236 就跌破 0.618——普通追问被判成漂移；归一化之后
+    // 是 sqrt((1 + cos)/2) ≥ 0.707，不可能是漂移（两条消息分不出话题走没走）。
+    try history.append(alloc, try mkUserText(alloc, "先别急着写，我来补充两点约束", true));
+    const two = topicVectorOfLastUserTurns(&history, alloc).?;
+    defer alloc.free(two);
+    var norm: f32 = 0;
+    for (two) |v| norm += v * v;
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), @sqrt(norm), 1e-4);
+    try std.testing.expect(!shouldReanchor(baseline, two));
+
+    // 最近三条全在另一个话题上（与开场不共享字面）：仍然判漂移。
+    const elsewhere = [_][]const u8{
+        "顺便问一下今天天气怎么样",
+        "适不适合出去骑车",
+        "风速大概几级",
+    };
+    for (elsewhere) |t| try history.append(alloc, try mkUserText(alloc, t, true));
+    const drifted = topicVectorOfLastUserTurns(&history, alloc).?;
+    defer alloc.free(drifted);
+    try std.testing.expect(shouldReanchor(baseline, drifted));
+}
 
 test "topicVectorOfLastUserTurns means last 3 user turns, ignores others" {
     const alloc = std.testing.allocator;
@@ -1773,11 +2383,15 @@ test "maybeCompact auto path: phi cut + tier-3 slimming fire together" {
     var fw = std.Io.File.Writer.initStreaming(null_file, io_state.io(), &fw_buf);
     var log = op_log.OperationLog.init(alloc);
     defer log.deinit();
+    // 保留块挂进了 system 消息：文本随上面的 history 清理一起释放，不能再
+    // free 一次（2026-12-10 起被压段的用户原话也进块，这个测试里块不再为空）。
     var facts: ?[]u8 = null;
-    defer if (facts) |f| alloc.free(f);
 
     const ev = maybeCompact(&history, alloc, &w, &fw, &log, &facts, "unknown-model-x", .openai, 0);
     try std.testing.expect(ev.compacted);
+    // φ 砍掉的用户消息逐字留在块里（22 条同文 → 去重成一条）。
+    const blk = facts orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, blk, "user question text padding for tokens") != null);
     try std.testing.expect(ev.before_tokens > ev.tokens);
     try std.testing.expect(ev.slimmed > 0); // tier 3 rode along
     // Every surviving tool_result is slimmed.
@@ -2280,7 +2894,7 @@ test "key-facts extraction skips harness frames but keeps the skill Task (B6)" {
         .{ .role = .user, .content = &.{.{ .text = "[Skill: bug-fix]\nMUST reproduce first; never skip the failing test\n\nTask: 登录接口报 500，必须先看日志再决定方案" }}, .timestamp = 0 },
         .{ .role = .user, .content = &.{.{ .text = "我们决定使用 sqlite WAL 模式，数据库文件是 data/app.db" }}, .timestamp = 0 },
     };
-    const facts = mergeKeyFacts(alloc, &dropped, null) orelse return error.TestUnexpectedResult;
+    const facts = buildKeptBlock(alloc, &dropped, null) orelse return error.TestUnexpectedResult;
     defer alloc.free(facts);
     // 用户的决定在。
     try std.testing.expect(std.mem.indexOf(u8, facts, "我们决定使用 sqlite WAL 模式") != null);

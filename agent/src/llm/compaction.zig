@@ -17,6 +17,7 @@
 /// All strategies share the φ threshold math below.
 const std = @import("std");
 const provider = @import("provider.zig");
+const frame = @import("frame.zig");
 const math_mod = @import("../math/mod.zig");
 
 pub const CompactionStrategy = enum {
@@ -77,8 +78,22 @@ pub fn toolSlimMarker(buf: []u8, original_bytes: usize) []const u8 {
 /// ride on user-role messages (Anthropic convention), and they belong to the
 /// round that called the tool — the boundary therefore never separates a
 /// tool_result from its tool_use across tiers.
+///
+/// 2026-12-10（长链路保真批）：回合锚只认真正的提示。用户角色的文本消息里
+/// 还有 harness 代注入帧（计划契约 / @引用 / 后台通知）、回合中排队的补充、
+/// 上一版摘要——它们此前都算一"回合"，plan 模式下说好保留 5 回合实际只剩约
+/// 2.5 个。历史里带提示标记（is_prompt）时只认标记。/resume 恢复的那一段
+/// 没有标记（存档不存这个字段）：第一个标记之前的消息退回结构规则，但同样
+/// 排除 harness 帧与摘要消息——否则恢复的会话要重新攒满 5 个提示才压得动，
+/// 攒不满就一直落 φ 截断。
 pub fn hybridSplit(messages: []const provider.Message, keep_rounds: usize) usize {
     if (messages.len <= 1) return 1;
+    const first_mark: usize = blk: {
+        for (messages, 0..) |m, i| {
+            if (m.is_prompt) break :blk i;
+        }
+        break :blk messages.len;
+    };
     // Index of the message that starts the keep_rounds-th-from-last round.
     var rounds_seen: usize = 0;
     var acc: u32 = 0;
@@ -91,7 +106,7 @@ pub fn hybridSplit(messages: []const provider.Message, keep_rounds: usize) usize
         if (acc > KEEP_TAIL_TOKEN_CAP and capped_start == null) {
             capped_start = @min(i + 1, messages.len - 1);
         }
-        if (m.role == .user and m.content.len > 0 and m.content[0] == .text) {
+        if (isRoundAnchor(m, i < first_mark)) {
             rounds_seen += 1;
             if (rounds_seen == keep_rounds) {
                 // A bare user message at index 0 would mean index 0 is not the
@@ -108,6 +123,26 @@ pub fn hybridSplit(messages: []const provider.Message, keep_rounds: usize) usize
     // 从未超帽的小历史整体保留（确实无需压缩）。
     if (capped_start) |cs| return cs;
     return 1;
+}
+
+/// 上一版摘要消息的开头（turn/history.zig replaceHistoryWithSummary）。
+pub const SUMMARY_PREFIX = "Here is a summary of the conversation so far:";
+
+/// 这条 user 消息是不是回合锚（见 hybridSplit）。`unmarked`：这条消息在
+/// 第一个提示标记之前（没有标记的历史段）。
+fn isRoundAnchor(m: provider.Message, unmarked: bool) bool {
+    if (m.role != .user or m.content.len == 0 or m.content[0] != .text) return false;
+    if (m.is_prompt) return true;
+    if (!unmarked) return false;
+    if (frame.isHarnessFrame(m)) return false;
+    return !isSummaryText(m.content[0].text);
+}
+
+/// 这段文本是不是上一版摘要的开头。摘要是 user 角色的消息
+/// （turn/history.zig replaceHistoryWithSummary）——凡是"用户说过的话"的地方
+/// 都要把它排除掉（回合锚、压缩保留块的用户原话段、提取转录）。
+pub fn isSummaryText(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, SUMMARY_PREFIX);
 }
 
 fn messageTokens(m: provider.Message) u32 {
@@ -292,6 +327,62 @@ test "hybridSplit: fat single-round marathon no longer refuses to compact (2026-
     // 保留窗体量有界：帽 12K tokens × 3B/token = 36KB，12 条 6KB = 72KB
     // 全量必超帽——锚点应切在尾部一段。
     try std.testing.expect(msgs.items.len - split < 12);
+}
+
+test "hybridSplit: only real prompts are round anchors (2026-12-10)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = [_]provider.ContentBlock{.{ .text = "x" }};
+    // 七个真实回合；其中 plan 模式式的回合里，提示后面跟着 harness 帧
+    // （计划契约、@引用、后台通知）与排队的补充——都不是回合起点。
+    var msgs: std.ArrayList(provider.Message) = .empty;
+    try msgs.append(a, .{ .role = .system, .content = a.dupe(provider.ContentBlock, &text) catch unreachable, .timestamp = 0 });
+    var r: usize = 0;
+    while (r < 7) : (r += 1) {
+        try msgs.append(a, .{ .role = .user, .content = a.dupe(provider.ContentBlock, &text) catch unreachable, .timestamp = 0, .is_prompt = true });
+        if (r == 5) {
+            // 上一版摘要 + 计划契约帧 + @引用帧 + 排队补充：旧实现各算一回合。
+            const filler = [_][]const u8{
+                SUMMARY_PREFIX ++ "\n\n1. Primary Request: …",
+                "<system-reminder>\nPlan mode contract … present the plan via plan_approve instead.\n</system-reminder>",
+                "<system-reminder>\n@src/app.ts\nimport x from './config.json'\n</system-reminder>",
+                "also update the docs please",
+            };
+            for (filler) |f| {
+                const b = try a.alloc(provider.ContentBlock, 1);
+                b[0] = .{ .text = f };
+                try msgs.append(a, .{ .role = .user, .content = b, .timestamp = 0 });
+            }
+        }
+        try msgs.append(a, .{ .role = .assistant, .content = a.dupe(provider.ContentBlock, &text) catch unreachable, .timestamp = 0 });
+    }
+    // 保留最近 3 个回合：锚在倒数第 3 个提示上。旧实现把第 5 回合里的四条
+    // user 文本各算一回合——锚点落进那个回合内部（保留窗缩水）。
+    var prompt_idx: [7]usize = undefined;
+    var n: usize = 0;
+    for (msgs.items, 0..) |m, i| {
+        if (m.is_prompt) {
+            prompt_idx[n] = i;
+            n += 1;
+        }
+    }
+    const want = prompt_idx[7 - 3];
+    try std.testing.expectEqual(want, hybridSplit(msgs.items, 3));
+    // 没有标记的历史（/resume 恢复的旧会话）：退回结构规则，harness 帧与摘要
+    // 仍不算回合——四条 filler 里只有排队的补充「also update the docs」算一个
+    // 锚（没有标记时它与提示分不开），锚点因此比有标记时早一个位置。
+    const unmarked = try a.dupe(provider.Message, msgs.items);
+    for (unmarked) |*m| m.is_prompt = false;
+    try std.testing.expectEqual(prompt_idx[7 - 2], hybridSplit(unmarked, 3));
+    // 恢复的旧会话（无标记）后面接着新会话（有标记）：前 4 个回合没标记、
+    // 后 3 个有——保留最近 3 个时锚在倒数第 3 个提示上（= 恢复段的最后一回合）。
+    const resumed = try a.dupe(provider.Message, msgs.items);
+    for (resumed[0..prompt_idx[7 - 3]]) |*m| {
+        if (m.role == .user and m.content.len > 0 and m.content[0] == .text and !frame.isHarnessFrame(m.*)) m.is_prompt = false;
+    }
+    // 第 5 回合里的 filler 本来就没有标记；它的提示被清掉了 → 按结构规则算一个锚。
+    try std.testing.expectEqual(prompt_idx[7 - 3], hybridSplit(resumed, 3));
 }
 
 test "toolSlimMarker carries the original byte count" {

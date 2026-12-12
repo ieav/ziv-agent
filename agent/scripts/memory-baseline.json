@@ -1,0 +1,39 @@
+{
+  "_comment": "记忆检索的词面基线（2026-12-10 第 3 批）。每个 case：一句提问 query、应当召回的记忆 relevant、同话题但不该召回的 near、全局干扰池 pool（所有 case 共用）。related = 该召回的里进了前 4 且过阈值的比例；noise = 不该召回的（near + pool）里过线并被排进前 4 的条数。改 embedding / 阈值前后各跑一次：zig run scripts/memory_baseline.zig。人工编写的合成样本，不代表真实库分布。",
+  "pool": [
+    "提交前必须跑一遍 zig build test，全过再提交",
+    "dist/ 的打包产物不进 git，发版走 GitHub Releases",
+    "工具输出显示档三态：full / brief / key，Ctrl+O 循环切换",
+    "权限模式有六档，auto 档由分类器判定灰区写操作",
+    "会话转录存在 .ziv/sessions.db，/resume 可以恢复",
+    "pty 套件有 66 个场景，改动 TUI 行为后必须全绿",
+    "压缩梯子 75% 起压，92% 紧急，压后目标 45%",
+    "用户偏好用中文回复，代码注释也保持中文",
+    "代码索引存在 .ziv/index.db，FileRead 成功后写入",
+    "后台任务最多同时跑 8 个，子孙占管道会被杀整组",
+    "the release script builds five targets including Windows",
+    "MCP servers connect over stdio or HTTP and auto-start",
+    "system prompt carries the date only, never the time of day",
+    "tree-sitter validates six languages after an edit"
+  ],
+  "cases": [
+    { "query": "提交之前要不要先跑测试", "relevant": ["提交前必须跑一遍 zig build test，全过再提交"], "near": ["用户偏好用中文回复，代码注释也保持中文"] },
+    { "query": "打包出来的二进制要不要提交到仓库里", "relevant": ["dist/ 的打包产物不进 git，发版走 GitHub Releases"], "near": ["提交前必须跑一遍 zig build test，全过再提交"] },
+    { "query": "工具输出太多看不清，能不能只看关键的", "relevant": ["工具输出显示档三态：full / brief / key，Ctrl+O 循环切换"], "near": ["后台任务最多同时跑 8 个，子孙占管道会被杀整组"] },
+    { "query": "auto 模式下写文件会不会被拦", "relevant": ["权限模式有六档，auto 档由分类器判定灰区写操作"], "near": ["工具输出显示档三态：full / brief / key，Ctrl+O 循环切换"] },
+    { "query": "昨天那个会话还能找回来吗", "relevant": ["会话转录存在 .ziv/sessions.db，/resume 可以恢复"], "near": ["代码索引存在 .ziv/index.db，FileRead 成功后写入"] },
+    { "query": "改了终端相关的代码要跑什么验证", "relevant": ["pty 套件有 66 个场景，改动 TUI 行为后必须全绿"], "near": ["tree-sitter validates six languages after an edit"] },
+    { "query": "上下文到多少才会触发压缩", "relevant": ["压缩梯子 75% 起压，92% 紧急，压后目标 45%"], "near": ["后台任务最多同时跑 8 个，子孙占管道会被杀整组"] },
+    { "query": "回复用哪种语言", "relevant": ["用户偏好用中文回复，代码注释也保持中文"], "near": ["system prompt carries the date only, never the time of day"] },
+    { "query": "代码索引是什么时候建立的", "relevant": ["代码索引存在 .ziv/index.db，FileRead 成功后写入"], "near": ["会话转录存在 .ziv/sessions.db，/resume 可以恢复"] },
+    { "query": "后台能同时开几个任务", "relevant": ["后台任务最多同时跑 8 个，子孙占管道会被杀整组"], "near": ["pty 套件有 66 个场景，改动 TUI 行为后必须全绿"] },
+    { "query": "how many platforms does the release build cover", "relevant": ["the release script builds five targets including Windows"], "near": ["pty 套件有 66 个场景，改动 TUI 行为后必须全绿"] },
+    { "query": "怎么接入一个 MCP 服务器", "relevant": ["MCP servers connect over stdio or HTTP and auto-start"], "near": ["代码索引存在 .ziv/index.db，FileRead 成功后写入"] },
+    { "query": "模型知道现在几点吗", "relevant": ["system prompt carries the date only, never the time of day"], "near": ["压缩梯子 75% 起压，92% 紧急，压后目标 45%"] },
+    { "query": "编辑完文件有没有语法检查", "relevant": ["tree-sitter validates six languages after an edit"], "near": ["代码索引存在 .ziv/index.db，FileRead 成功后写入"] },
+    { "query": "怎么跑测试", "relevant": ["提交前必须跑一遍 zig build test，全过再提交"], "near": ["pty 套件有 66 个场景，改动 TUI 行为后必须全绿"] },
+    { "query": "记忆都存在哪里", "relevant": ["会话转录存在 .ziv/sessions.db，/resume 可以恢复"], "near": ["代码索引存在 .ziv/index.db，FileRead 成功后写入"] },
+    { "query": "数据库开了 WAL 模式", "relevant": ["dist/ 的打包产物不进 git，发版走 GitHub Releases"], "near": ["提交前必须跑一遍 zig build test，全过再提交"] },
+    { "query": "为什么构建这么慢", "relevant": ["the release script builds five targets including Windows"], "near": ["tree-sitter validates six languages after an edit"] }
+  ]
+}

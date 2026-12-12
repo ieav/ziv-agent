@@ -55,6 +55,12 @@ pub const EpisodicStore = struct {
     stmt_update: database.CachedStatement = .{ .sql =
         \\UPDATE memories SET type = ?1, name = ?2, description = ?3, content = ?4, updated_at = ?5 WHERE id = ?6
     },
+    /// 原地更新并改"学到的日期"：只有说法被**翻转**时用（「提交前跑测试」→
+    /// 「提交前不要跑测试」——行的内容换了意思，日期必须是新说法的时间，
+    /// 否则块尾的"日期晚的为准"会让模型选回旧规矩）。
+    stmt_update_relearned: database.CachedStatement = .{ .sql =
+        \\UPDATE memories SET type = ?1, name = ?2, description = ?3, content = ?4, updated_at = ?5, created_at = ?7 WHERE id = ?6
+    },
     /// 置顶 / 取消置顶：复用现有 scope 列的取值（'private' ↔ 'pinned'），
     /// schema 不动。
     stmt_pin: database.CachedStatement = .{ .sql = "UPDATE memories SET scope = ?1 WHERE id = ?2" },
@@ -80,6 +86,7 @@ pub const EpisodicStore = struct {
         self.stmt_all.deinit();
         self.stmt_stale.deinit();
         self.stmt_update.deinit();
+        self.stmt_update_relearned.deinit();
         self.stmt_pin.deinit();
         self.stmt_delete_one.deinit();
         self.stmt_count.deinit();
@@ -109,6 +116,19 @@ pub const EpisodicStore = struct {
         try stmt.bindText(4, entry.content);
         try stmt.bindInt64(5, entry.updated_at);
         try stmt.bindBlob(6, &entry.id);
+        if (try stmt.step()) return error.UnexpectedRow;
+    }
+
+    /// 同 updateContent，另把 `entry.created_at` 写进行里（说法被翻转时用）。
+    pub fn updateContentRelearned(self: *Self, entry: types.MemoryEntry) !void {
+        var stmt = try self.stmt_update_relearned.acquire(self.allocator, self.db);
+        try stmt.bindText(1, @tagName(entry.mem_type));
+        try stmt.bindText(2, entry.name);
+        try stmt.bindText(3, entry.description);
+        try stmt.bindText(4, entry.content);
+        try stmt.bindInt64(5, entry.updated_at);
+        try stmt.bindBlob(6, &entry.id);
+        try stmt.bindInt64(7, entry.created_at);
         if (try stmt.step()) return error.UnexpectedRow;
     }
 

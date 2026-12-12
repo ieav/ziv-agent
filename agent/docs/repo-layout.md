@@ -22,7 +22,7 @@
 |---|---|---|
 | `release.sh` | 出包脚本：5 目标交叉编译 → tar.gz/zip/pkg → SHA256SUMS + install.sh/ps1 | 跟踪 |
 | `dist/` | release.sh 产物（`ziv-v<版本>/`：5 平台二进制 + 校验和 + 安装脚本）。**不跟踪**（2026-11-22 用户裁定，见 agent/CLAUDE.md；分发走 GitHub Releases） | 忽略 |
-| `scripts/` | 开发脚本：`pty_suite.py`（66 个场景 pty 端到端测试，TUI 行为改动的验收标准；用法 `python3 scripts/pty_suite.py zig-out/bin/ziv`）；同目录 `bench/` 是真模型效率基准（2026-12-06 入仓：录制代理 / pty 驱动 / 沙盒 / 分析，见其 README）。**没有 CI**——这些只在本地手跑；`bench` 同样跟踪；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
+| `scripts/` | 开发脚本：`pty_suite.py`（74 个场景 pty 端到端测试，TUI 行为改动的验收标准；用法 `python3 scripts/pty_suite.py zig-out/bin/ziv`）；同目录 `bench/` 是真模型效率基准（2026-12-06 入仓：录制代理 / pty 驱动 / 沙盒 / 分析，见其 README）；`memory_baseline.zig` + `memory-baseline.json` 是记忆检索的词面基线（2026-12-10）；`worth_check.zig` 把入库前过滤跑在一份标注样本上（样本不进 git，2026-12-11）。**没有 CI**——这些只在本地手跑；`bench` 同样跟踪；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
 
 ### 运行时数据
 
@@ -62,8 +62,8 @@
 | `turn/` | 单回合执行：流式输出 `stream`、工具执行与显示档 `tools`、历史压缩/折叠 `history`（2293 行）、ask 门 `ask`、错误恢复 `error_recovery`（其中四选项选择器是死代码） |
 | `agent/` | oneshot（`-p` 打印模式）+ subagent 子代理 |
 | `llm/` | 后端适配（openai / claude / ollama）+ 历史 compaction + 推理强度 `effort` + 消息模型 |
-| `session/` | 会话存储 `session_store`、输入历史、模型切换器 `model_switcher`、**`memory_ops`（7088 行，全仓最大文件：会话事实提取、反思与后台收件箱、cron 任务体、`/memory` `/research` `/diagnose` 命令体；其中约 3000 行是测试）** |
-| `memory/` | 记忆系统：提取 extraction、注入 injection（记忆块 + 按问题检索）、情景 episodic（项目层 / 用户层两份库）、事实查重 fact_dedup、反思 reflection |
+| `session/` | 会话存储 `session_store`、输入历史、模型切换器 `model_switcher`、**`memory_ops`（全仓最大文件：会话事实提取（含教训）、cron 任务体、`/memory` `/research` `/diagnose` 命令体；其中约 3000 行是测试）** |
+| `memory/` | 记忆系统：提取 extraction、入库前过滤 worth（助手套话 / 进度旁白 / 说了一半的不进库、不建向量，2026-12-11）、注入 injection（记忆块 + 按问题检索，后者默认关）、情景 episodic（项目层 / 用户层两份库）、事实查重 fact_dedup、工作记忆 working（本会话用户立的规矩：派子代理时进系统提示、压缩后进保留块，2026-12-11）、向量索引 vec_dedup（写入 + `/memory search` 的近邻读）（reflection.zig 已于 2026-12-11 删除——反思并入提取） |
 | `tools/` 下的会话记忆 | `notes_store.zig`（会话笔记存储）+ `session_notes.zig`（工具）+ `tool_recall.zig`（工具输出全文取回，数据源是 checkpoint/op_log.zig） |
 | `knowledge/` | 知识图 graph + Web 搜索 search + 代码索引 code_index（FTS5，`.ziv/index.db`） |
 | `research/` | optimization_researcher：并发搜方案、排序、兼容性打分（消费 math/） |

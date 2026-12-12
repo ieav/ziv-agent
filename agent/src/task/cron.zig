@@ -1,5 +1,5 @@
 /// Cron scheduler — periodic tasks with π/φ/e-based intervals.
-/// Runs background maintenance, reflection, and knowledge updates.
+/// Runs background maintenance (memory decay, health checks, graph scans).
 ///
 /// P3 threading contract: the scheduler thread NEVER runs task code —
 /// it only pushes due-task indices into `due_inbox`. The MAIN thread
@@ -134,7 +134,7 @@ pub const CronScheduler = struct {
     }
 
     /// Main-thread drain: run every task that came due. Called at the REPL
-    /// loop top (same cadence as the reflection inbox).
+    /// loop top and in the turn's quiet UI slices.
     pub fn drainDue(self: *Self) void {
         while (self.due_inbox.pop()) |i| {
             // 锁内只拷贝执行所需字段（append 可能使旧指针失效）；

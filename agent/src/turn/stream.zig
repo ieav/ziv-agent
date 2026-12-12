@@ -514,15 +514,9 @@ const StreamJob = struct {
 /// burn unbounded tokens.
 pub const MAX_OUTPUT_BUDGET: u32 = 32_768;
 
-/// True when a response shows the budget-truncation signature: the wire
-/// said max_tokens, OR output landed on the cap (some gateways report
-/// end_turn at the length cap — out==cap is the tell). Reasoning models
-/// burning the whole budget on thinking produce exactly this shape: zero
-/// visible text, out == max_tokens.
-pub fn outputBudgetExhausted(stop: llm.provider.CompleteResponse.StopReason, out: u32, cap: u32) bool {
-    if (stop == .max_tokens) return true;
-    return cap > 0 and out >= cap;
-}
+/// 转出口（2026-12-11 起定义在 llm/provider.zig：REPL 主循环、子代理、`-p`
+/// 三条路径共用同一份判定）。
+pub const outputBudgetExhausted = llm.provider.outputBudgetExhausted;
 
 test "outputBudgetExhausted detects the cap signature" {
     const SR = llm.provider.CompleteResponse.StopReason;

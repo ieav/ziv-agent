@@ -59,7 +59,6 @@ const fs_ops = @import("util/fs_ops.zig");
 const memory_mod = @import("memory/mod.zig");
 const injection_mod = @import("memory/injection.zig");
 const extraction_mod = @import("memory/extraction.zig");
-const reflection_mod = @import("memory/reflection.zig");
 const database_mod = @import("storage/database.zig");
 const system_dirs_mod = @import("util/system_dirs.zig");
 const math_mod = @import("math/mod.zig");
@@ -73,6 +72,8 @@ const openai_mod = @import("llm/openai.zig");
 
 const knowledge_search = @import("knowledge/search.zig");
 const knowledge_graph = @import("knowledge/graph.zig");
+const knowledge_graph_tool = @import("tools/knowledge_graph.zig");
+const memory_search_tool = @import("tools/memory_search.zig");
 const researcher_mod = @import("research/optimization_researcher.zig");
 const env = @import("util/env.zig");
 const turn_clock = @import("util/turn_clock.zig");
@@ -97,6 +98,10 @@ const allocator = std.heap.smp_allocator;
 /// its entire duration. Both turn-phase UI loops (streaming + tools)
 /// now drain due tasks on their quiet 100ms slices.
 var cron_ptr: ?*task_mod.CronScheduler = null;
+
+/// 工作记忆的宿主：Esc 取回的回调定义在 mem_sys 之前，拿它来作废被撤回的
+/// 那条消息里立的规矩（run() 启动时赋值）。
+var takeback_mem: ?*memory_mod.MemorySystem = null;
 
 // Agent-loop cap lives in settings.agent_loop_limit (default 50, clamp
 // 1..200) — see the turn loop's max_agent_iters.
@@ -447,6 +452,46 @@ fn injectMemoryBlock(
     return block.included;
 }
 
+/// 记忆块重排：按当前库重排 system 消息上的记忆块。两个触发方共用——话题
+/// 漂移（T1.3）与「上次会话的提取刚落库」（2026-12-10）。块建在首条消息时，
+/// 而延迟档的后台提取多半在那之后才入库：新事实此前只能靠每回合的尾注
+/// （词面余弦 ≥ 0.20、最多 4 条）露面，单轮会话里完全看不到。
+/// 成功返回 true；块文本与续期清单的归属同 injectMemoryBlock。
+fn reRankMemoryBlock(
+    ms: *memory_mod.MemorySystem,
+    switcher: *ModelSwitcher,
+    history: *std.ArrayList(llm.Message),
+    memory_block: *?[]u8,
+    injected_count: *usize,
+    block_ids: *std.ArrayList([16]u8),
+    anchor: []const f32,
+    alloc: std.mem.Allocator,
+) bool {
+    var rows_arena = std.heap.ArenaAllocator.init(alloc);
+    defer rows_arena.deinit();
+    const entries = ms.retrieveTiersArena(rows_arena.allocator(), 1000) catch return false;
+    const ctx_est = llm.provider.contextEstimate(switcher.modelName(), switcher.backend);
+    const eff_budget = injection_mod.effectiveBudget(switcher.settings.memory_budget_tokens, ctx_est);
+    // 入选条目同步续期并顶替去重清单（#7/#10）。
+    var touched: std.ArrayList([16]u8) = .empty;
+    defer touched.deinit(alloc);
+    const nb = injection_mod.buildMemoryBlockTracked(alloc, entries, eff_budget, anchor, &touched) catch return false;
+    const blk = nb orelse return false;
+    if (!turn_history.swapMemoryBlockText(history, alloc, memory_block.*.?, blk.text)) {
+        alloc.free(blk.text); // no block matched: don't leak
+        return false;
+    }
+    alloc.free(memory_block.*.?);
+    memory_block.* = blk.text;
+    injected_count.* = blk.included;
+    block_ids.clearRetainingCapacity();
+    for (touched.items) |id| {
+        ms.touchAmong(entries, id);
+        block_ids.append(alloc, id) catch {};
+    }
+    return true;
+}
+
 pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void {
     // Windows one-shot: VT output + UTF-8 console CP (posix no-op).
     termio.init();
@@ -621,6 +666,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             if (last.role != .user) return; // defensive: unanswered tail only
             turn_history.freeMessage(last, allocator);
             _ = h.pop();
+            // 这条消息被撤走了：它里面立的规矩一并作废（否则用户取回、删掉
+            // 那句话重发之后，旧规矩还在往子代理那里送）。mem_sys 在回调定义
+            // 之后才建，所以经进程级的指针拿（2026-12-11 审查）。
+            if (takeback_mem) |ms| _ = ms.dropSessionRulesFrom(last.timestamp);
         }
     }.cb;
 
@@ -698,16 +747,32 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     else
         null;
     defer if (mem_sys) |*ms| ms.deinit();
+    takeback_mem = if (mem_sys) |*ms| ms else null;
     // 接入用户层（库打不开时 hasUserStore() 为 false，写入回落项目层）。
     if (mem_sys) |*ms| {
         if (user_db) |*udb| ms.attachUserStore(udb);
     }
+    // 向量索引对版（2026-12-11）：嵌入算法 2026-12-10 改过，老库里的向量是旧
+    // 算法算的——/memory search 的"相近"读的就是它们，余弦不可比。启动时重建一次。
+    if (mem_sys) |*ms| _ = memory_ops.reindexVectorsIfNeeded(ms);
     // Semantic tier: the knowledge graph shares the memory database.
     var kgraph: ?knowledge_graph.KnowledgeGraph = if (mem_db != null)
         knowledge_graph.KnowledgeGraph.init(allocator, &mem_db.?)
     else
         null;
     defer if (kgraph) |*g| g.deinit(); // finalize cached stmts before db close
+    // 知识图谱快照（2026-12-11，KnowledgeGraph 工具读它）：启动冻一份，之后
+    // 有新事实落库（图谱跟着写）时在提示符处重建——那时没有回合在飞。
+    knowledge_graph_tool.refresh(allocator, if (kgraph) |*g| g else null);
+    defer knowledge_graph_tool.clear(allocator);
+    // 记忆行快照（MemorySearch 工具的读源，2026-12-11）：行变过才重建。
+    memory_search_tool.refreshIfNeeded(allocator, if (mem_sys) |*ms| ms else null);
+    defer memory_search_tool.clear(allocator);
+
+    // "已有事实"清单要在这次补提**起跑之前**建好（2026-12-11 真模型核对）：
+    // 启动时这次补提就是"下次启动提取上次会话"的主路径，清单空着模型没法
+    // 回抄 supersedes——循环顶那次刷新（下方）来得太晚，提示词里一直是空的。
+    if (mem_sys) |*ms| memory_ops.refreshExistingPromptIfNeeded(allocator, ms);
 
     // 延迟提取（2026-11-10）：上次退出存档的会话转录在后台补提（LLM），
     // 结果经 .reply 文件交接，提示符循环顶落库——启动零延迟。
@@ -722,20 +787,31 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 c2.deinit(allocator);
             }
         }
+        // 记忆健康信号（2026-12-10）：积压里有一直在失败重试的、或有存档放了
+        // 超过一天还没提的——启动时说一次。此前提取静默失效了 27 天没人发现。
+        {
+            const bl = memory_ops.pendingBacklog(allocator, io);
+            const stale = if (bl.oldest_ms) |ms| util_time.nowMillis() - ms > 24 * 3600 * 1000 else false;
+            if (bl.retrying > 0 or bl.gave_up > 0 or (bl.archives > 0 and stale)) {
+                var buf: [320]u8 = undefined;
+                const line = memory_ops.backlogLine(&buf, bl, util_time.nowMillis()) orelse "";
+                std.Io.Writer.print(w, "  \x1b[2m[{s}——后台提取恢复后会自动补提]\x1b[0m\n", .{line}) catch {};
+            }
+        }
     }
 
     // ──── P3: runtime layer — typed event bus + cron (main-thread exec) ────
-    // Threading contract: the bus emits ONLY on the main thread; the cron
-    // scheduler thread never runs task code, it just queues due indices
-    // which the loop-top drain executes here (SQLite THREADSAFE=0 rule).
+    // Threading contract: the cron scheduler thread never runs task code, it
+    // just queues due indices which the loop-top drain executes here (SQLite
+    // THREADSAFE=0 rule). emit 本身任意线程可调（2026-12-11 起环有锁：agent_dispatch
+    // 在工具线程上报子代理的成败），但碰库的处理器只会挂在主线程的 emit 上。
     var evbus = task_mod.EventBus.init(allocator);
     defer evbus.deinit();
     var monitor = runtime_monitor.RuntimeMonitor.init(allocator);
-    defer monitor.deinit();
-    monitor.setEventBus(&evbus);
     // Live stats the health check reads (updated in the main loop below).
     var live_llm_calls = std.atomic.Value(u32).init(0);
     var live_llm_429s = std.atomic.Value(u32).init(0); // real 429s → monitor rule
+    var live_llm_neterrs = std.atomic.Value(u32).init(0); // 网络类失败 → monitor 的网络规则（2026-12-11）
     var live_est_tokens = std.atomic.Value(u32).init(0);
     monitor.setLiveStats(&live_llm_calls, &live_llm_429s, &live_est_tokens);
     // Test hook: ZIV_CRON_SCALE=60 compresses the timeline (81.5min → ~82s)
@@ -759,6 +835,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .llm_calls = &live_llm_calls,
         .llm_429s = &live_llm_429s,
         .est_tokens = &live_est_tokens,
+        .llm_neterrs = &live_llm_neterrs,
+        .mem = if (mem_sys) |*ms| ms else null,
     };
     var cron = task_mod.CronScheduler.init(allocator);
     defer cron.deinit();
@@ -844,6 +922,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     var mem_topic_baseline: ?[]f32 = null;
     defer if (mem_topic_baseline) |v| allocator.free(v);
     var mem_block_rebuilt = false;
+    // 现有记忆块是"第几批落库的事实"之后建的（memory_ops.landedFactSeq）：序号
+    // 变了 = 有新事实入库、块里还没有 → 提示符处重排一次（见下方 collect 之后）。
+    var mem_block_fact_seq: u64 = memory_ops.landedFactSeq();
+    // 图谱快照对应"第几批落库的事实"（applyLlmExtraction 写图谱）。
+    var kgraph_snap_seq: u64 = memory_ops.graphSeq();
     // P6-③ + F1: per-question code context text (index-backed). NEVER enters
     // history — injected as an ephemeral request tail (codeContextOverlay)
     // so persisted bytes stay identical across requests and the gateway
@@ -964,24 +1047,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // 任务里它占输出的九成以上，是"时间去哪了"的第一指标。
     var total_reasoning_tokens: u64 = 0;
 
-    // ──── Reflection window (M4: periodic self-review) ────
-    var reflector = reflection_mod.ReflectionEngine.init(allocator);
-    defer reflector.deinit();
-    // Arm the π×10min timer from session START — it used to stay 0 until
-    // the first successful reflection, so short sessions (<10 queries)
-    // never got a time-based trigger.
-    reflector.last_reflection_at.store(util_time.nowMillis(), .monotonic);
-    // T3.2 wiring: arm the insight inbox — background workers push here,
-    // the main loop drains it before each prompt. v0.6.0 shipped with
-    // this init (and the drain call) missing, so every background insight
-    // was silently discarded: the LLM round trip ran, the store never did.
-    memory_ops.reflect_inbox = .init();
-    memory_ops.reflect_inbox_init = true;
-    var window_queries: std.ArrayList([]u8) = .empty;
-    defer {
-        for (window_queries.items) |q| allocator.free(q);
-        window_queries.deinit(allocator);
-    }
+    // 工具 / 报错窗口计数：/diagnose 的实测指标，对话边界清零。
+    // （独立的反思引擎 2026-12-11 并入提取——教训由提取顺带产出，见 EXTRACT_INSTRUCTION。）
     var window_tools: u32 = 0;
     var window_errors: u32 = 0;
 
@@ -1015,6 +1082,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .current_mode = &current_mode,
         .switcher = &switcher,
         .io = io,
+        .bus = &evbus, // 批准 → solution_selected 事件（2026-12-11）
     };
     for (reg.entries.items) |*entry| {
         if (std.mem.eql(u8, entry.def.name, "plan_approve")) {
@@ -1205,6 +1273,41 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         memory_ops.reapAbandonedExtractions(allocator);
         if (mem_sys) |*ms| {
             memory_ops.collectPendingExtraction(ms, if (kgraph) |*g| g else null, &evbus, w, allocator, io);
+            // 上次会话的提取刚入库（2026-12-10）：记忆块按新库重排——此时没有
+            // 请求在飞，改写 system 消息只影响下一条消息的前缀缓存。每会话至多
+            // 一次，与漂移重排共用名额（mem_block_rebuilt）。
+            memory_ops.applyForgetRequests(ms, w);
+            memory_ops.refreshExistingPromptIfNeeded(allocator, ms);
+            // 记忆行快照：上面刚有删除 / 落库的话在这里重建（工具读的是它）。
+            memory_search_tool.refreshIfNeeded(allocator, ms);
+            // MemorySearch 查到的行续期：块外的行只有这条路会用到了它们，
+            // 不续期的话每回合都要查的那几条满 30 天就被清理掉。
+            if (memory_search_tool.takeTouched(allocator)) |hits| {
+                defer allocator.free(hits);
+                // 绝大多数循环没有命中：不为一次空转去读一遍库。
+                if (hits.len > 0) {
+                    var hit_arena = std.heap.ArenaAllocator.init(allocator);
+                    defer hit_arena.deinit();
+                    if (ms.retrieveTiersArena(hit_arena.allocator(), 1000)) |entries| {
+                        for (hits) |id| ms.touchAmong(entries, id);
+                    } else |_| {}
+                }
+            } else |_| {}
+            if (memory_ops.graphSeq() != kgraph_snap_seq) {
+                kgraph_snap_seq = memory_ops.graphSeq();
+                knowledge_graph_tool.refresh(allocator, if (kgraph) |*g| g else null);
+            }
+            if (!mem_block_rebuilt and memory_block != null and memory_ops.landedFactSeq() != mem_block_fact_seq) {
+                if (turn_history.topicVectorOfLastUserTurns(&history, allocator)) |cur| {
+                    defer allocator.free(cur);
+                    if (reRankMemoryBlock(ms, &switcher, &history, &memory_block, &injected_count, &mem_block_ids, cur, allocator)) {
+                        mem_block_rebuilt = true;
+                        mem_block_fact_seq = memory_ops.landedFactSeq();
+                        logger.info("memory: block re-ranked — facts from the previous session landed", .{});
+                        std.Io.Writer.print(w, "  \x1b[2m[上次会话学到的新记忆已并入本会话的记忆块（{d} 条）]\x1b[0m\n", .{injected_count}) catch {};
+                    }
+                }
+            }
             // B2（2026-11-22）：补位 spawn——上一份 worker 结束后此处取
             // 下一份，会话期间逐步清积压（busy 闸防重；仅主线程调用）。
             if (memory_ops.backgroundLlmConfig(allocator, &switcher)) |cfg| {
@@ -1267,10 +1370,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             _ = reloadRulesBlock(&history, &rules_state, &rules_text, allocator, io, w, &file_writer);
         }
 
-        // T3.2: land any background-reflection insights that completed
-        // since the last prompt (SQLite writes and printing stay on this
-        // thread — the worker only pushed into the inbox).
-        memory_ops.drainReflectionInbox(allocator, if (mem_sys) |*ms| ms else null, &evbus, w);
+        // 健康检查读的上下文水位要先刷新（2026-12-11 审查）：drainDue 在下面这行
+        // store 之前跑，看到的是**上一个提示符**的估值——上一回合里刚压缩过的话，
+        // 整个下一回合它都在误报"上下文窗口接近上限"。
+        live_est_tokens.store(@intCast(@min(turn_history.estimateHistoryTokens(history.items), std.math.maxInt(u32))), .monotonic);
         // P3: run cron tasks that came due (same main-thread contract).
         cron.drainDue();
 
@@ -1311,13 +1414,17 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // ONE input. The returned slice is allocator-owned and may exceed
         // 4 KiB after a big paste — freed at the end of this iteration.
         var from_auto_queue = false;
+        var auto_from_user_queue = false; // 自动提交的其实是用户回合中排队的那几条（不是模型 / harness 写的）
         var maybe_line: ?[]u8 = null;
         // Queue refill (2026-12-01): a queued COMMAND dispatched by the
         // previous iteration ran no turn, so the turn-end drain never saw
         // the items behind it — take the next one here. Only when the slot
         // is free: an auto_submit set by the turn end (user input has
         // priority over Stop/wakeup prompts there) is already decided.
-        if (auto_submit == null) fillAutoSubmitFromQueue(allocator, &auto_submit);
+        if (auto_submit == null) {
+            fillAutoSubmitFromQueue(allocator, &auto_submit);
+            auto_from_user_queue = auto_submit != null;
+        }
         if (auto_submit) |a| {
             from_auto_queue = true;
             auto_submit = null;
@@ -1339,23 +1446,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         }
         const line = maybe_line orelse {
             // Ctrl-D on an empty line (EOF): same session-end cleanup as
-            // /quit — this path used to skip reflection + memory extraction,
-            // silently losing the session's learnings on a common exit habit.
-            // Extract first, reflect last — see the /quit path note.
+            // /quit — this path used to skip memory extraction, silently
+            // losing the session's learnings on a common exit habit.
             if (mem_sys) |*ms| {
                 // 两档决策收敛在 memory_ops.sessionEndExtraction（2026-11-27）：
                 // 有模型 → 只存档、下次启动后台提取；没有模型 → 关键词兜底。
-                memory_ops.sessionEndExtraction(ms, if (kgraph) |*g| g else null, &history, &evbus, w, &file_writer, allocator, io, memory_ops.backgroundLlmConfig(allocator, &switcher), switcher.settings.max_tokens);
-            }
-            if (mem_sys != null and window_queries.items.len > 0) {
-                // 退出路径没有 provider → 没有质量门 → 启发式洞察只打印不入库
-                // （口径在 runReflection 里）。
-                memory_ops.runReflection(&reflector, &mem_sys.?, &window_queries, &window_tools, &window_errors, allocator, w, null, .full, null, null);
-                // Best-effort drain: an insight that already landed in the
-                // inbox is stored now; one still in flight dies with the
-                // process (the heuristic reflection was stored synchronously
-                // above — nothing of value blocks on a detached thread).
-                memory_ops.drainReflectionInbox(allocator, if (mem_sys) |*ms| ms else null, &evbus, w);
+                memory_ops.sessionEndExtraction(ms, if (kgraph) |*g| g else null, &history, &evbus, w, &file_writer, allocator, io, memory_ops.backgroundLlmConfig(allocator, &switcher), switcher.settings.max_tokens, &monitor);
             }
             if (sess_store) |st| {
                 st.flush(history.items);
@@ -1428,10 +1524,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             .live_llm_429s = &live_llm_429s,
             .live_est_tokens = &live_est_tokens,
             .live_trace = &live_trace,
-            .reflector = &reflector,
             .reg = &reg,
             .denial_state = &denial_state,
-            .window_queries = &window_queries,
             .window_tools = &window_tools,
             .sessions = sess_store,
             .window_errors = &window_errors,
@@ -1491,14 +1585,25 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             }
             var user_blocks = try allocator.alloc(llm.ContentBlock, 1);
             user_blocks[0] = .{ .text = try allocator.dupe(u8, input) };
+            const prompt_at = util_time.nowMillis();
             try history.append(allocator, .{
                 .role = .user,
                 .content = user_blocks,
-                .timestamp = util_time.nowMillis(),
+                .timestamp = prompt_at,
                 // 回合的起点标记（llm/effort.zig scanTurn）：强度与护栏按它
                 // 区分"规划轮"和"续轮"。回合内追进来的 user 消息都不带。
                 .is_prompt = true,
             });
+            // 工作记忆（2026-12-11）：用户这句话里立的规矩当场收进去，不等
+            // 退出提取。读它的两处——子代理的系统提示（agent/subagent.zig）、
+            // 压缩后的保留块（turn/history.zig buildKeptBlock，按消息时间戳
+            // 只收已被压掉的那些，所以这里的时间戳要与消息一致）。
+            // 自动提交的文本里，ScheduleWakeup 的 prompt 是模型自己写的、Stop
+            // 续跑指令是 harness 写的——不是用户说的话，不收；回合中排队的用户
+            // 文本走的是同一条自动提交，要收（2026-12-11 审查）。
+            if (!from_auto_queue or auto_from_user_queue) {
+                if (mem_sys) |*ms| _ = ms.captureSessionRule(input, prompt_at);
+            }
         }
 
         // 记忆首注（2026-11-27 记忆修复批次 #8/#9）：记忆块在第一条真实消息
@@ -1511,6 +1616,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 memory_ops.collectPendingExtraction(ms, if (kgraph) |*g| g else null, &evbus, w, allocator, io);
                 const anchor: ?[]f32 = turn_history.topicVectorOfLastUserTurns(&history, allocator);
                 _ = injectMemoryBlock(ms, &switcher, &history, &memory_block, &injected_count, &mem_block_ids, anchor, allocator);
+                mem_block_fact_seq = memory_ops.landedFactSeq();
+                // 刚收进来的上次会话的事实也在 MemorySearch 的快照里（否则
+                // 第一回合它答"没有这条记忆"，而记忆块里明明有）。
+                memory_search_tool.refreshIfNeeded(allocator, ms);
                 // 基线 = 首条消息的话题：之后每回合拿最近 3 条用户消息的话题
                 // 与它比，余弦跌破 0.618 才重排（每会话最多一次，下方）。
                 if (mem_topic_baseline) |old| allocator.free(old);
@@ -1527,30 +1636,29 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         }
         // 每回合的按问题检索（#10）：用当前消息再查一遍全库，相关的几条走
         // 请求尾注（不进历史，前缀缓存不受影响）。块里已有的条目不重复。
+        // 默认关（settings.related_memory_retrieval，2026-12-11）：真实库 +
+        // 真实提问实测它带回的几乎全是噪声（TODO P55 B）。关着的时候块外的
+        // 记忆不再被检索续期——装不进记忆块又满 30 天没碰的，会被清理。
         if (mem_sys) |*ms| {
             if (related_text) |rt| allocator.free(rt);
             related_text = null;
-            var rel_arena = std.heap.ArenaAllocator.init(allocator);
-            defer rel_arena.deinit();
-            related_text = memory_ops.retrieveRelated(ms, allocator, rel_arena.allocator(), input, mem_block_ids.items);
+            if (switcher.settings.related_memory_retrieval) {
+                var rel_arena = std.heap.ArenaAllocator.init(allocator);
+                defer rel_arena.deinit();
+                related_text = memory_ops.retrieveRelated(ms, allocator, rel_arena.allocator(), input, mem_block_ids.items);
+            }
         }
         // B7：检索续期完，再补跑第一次清理（每进程一次）。
         if (decay_ctx.injected and !decay_ctx.catchup_done) {
             decay_ctx.catchup_done = true;
             memory_ops.memoryDecayTask(@ptrCast(&decay_ctx)) catch |e| logger.warning("memory decay sweep failed: {}", .{e});
+            // 清理可能删了行：本回合的 MemorySearch 快照别再端出刚删掉的那几条。
+            if (mem_sys) |*ms| memory_search_tool.refreshIfNeeded(allocator, ms);
         }
 
-        // Reflection window + message counter (M4): reflect() bails on an
-        // empty window — without this append the whole reflection subsystem
-        // silently never ran (the block was dropped in the skill commit).
+        // 提示计数（事件记录用）。反思窗口 2026-12-11 并入提取，不再收集提问原文。
         message_count += 1;
-        if (allocator.dupe(u8, input)) |q| {
-            window_queries.append(allocator, q) catch allocator.free(q);
-            evbus.emit(.{ .user_query_start = {} }); // P3 event record
-            if (window_queries.items.len > 256) {
-                allocator.free(window_queries.orderedRemove(0));
-            }
-        } else |_| {}
+        evbus.emit(.{ .user_query_start = {} }); // P3 event record
 
         // Arm Esc-recall: Esc during generation (interrupt) or within a few
         // seconds at the next empty prompt pulls this text back into the
@@ -1976,6 +2084,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     lineinput.regionEnd(w);
                     if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
                     lineinput.rewind_pending = false;
+                    evbus.emit(.user_concern_raised); // 用户打断 = 会话信号（2026-12-11）
                     try std.Io.Writer.print(ow, "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n\n", .{});
                     lineinput.recall_text = last_sent;
                     lineinput.prefill_text = last_sent;
@@ -1984,6 +2093,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     break;
                 }
                 if (err == error.FirstByteTimeout) {
+                    // 监控的网络规则（2026-12-11 审查补）：无首字节响应就是一次
+                    // 超时——它走自己的重试梯子、到不了下面那处计数，三次都在
+                    // 这一支里发生，规则一次也看不到。
+                    _ = live_llm_neterrs.fetchAdd(1, .monotonic);
                     // Gateway accepted the request but produced nothing
                     // within the (body-scaled) TTFT budget. Nothing was
                     // shown or stored yet, so a retry is invisible-safe:
@@ -2049,7 +2162,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 const account_limited = err == error.RateLimit and error_recovery.isAccountConcurrencyLimit(llm.provider.lastErrorDetail());
                 if (error_recovery.backoffPlanFor(err, switcher.settings.auto_fix, auto_fix_retries, account_limited)) |plan| {
                     auto_fix_retries += 1;
-                    if (err == error.RateLimit) _ = live_llm_429s.fetchAdd(1, .monotonic);
+                    if (err == error.RateLimit) {
+                        _ = live_llm_429s.fetchAdd(1, .monotonic);
+                    } else {
+                        _ = live_llm_neterrs.fetchAdd(1, .monotonic); // 监控的网络规则（超时 / 连接被拒 / 被重置）
+                    }
                     const max_retries: usize = if (account_limited) error_recovery.ACCOUNT_LIMIT_WAITS_MS.len else error_recovery.MAX_AUTO_RETRIES;
                     std.Io.Writer.print(ow, "\x1b[2m  [{s} — 退避 {d}s 后自动重试 {d}/{d}…]\x1b[0m\n", .{ plan.reason, plan.ms / 1000, auto_fix_retries, max_retries }) catch {};
                     try std.Io.File.Writer.flush(&file_writer);
@@ -2071,7 +2188,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     continue;
                 }
                 lineinput.regionEnd(w);
-                if (err == error.RateLimit) _ = live_llm_429s.fetchAdd(1, .monotonic); // monitor: real-429 evidence
+                if (err == error.RateLimit) {
+                    _ = live_llm_429s.fetchAdd(1, .monotonic); // monitor: real-429 evidence
+                } else if (err == error.NetworkTimeout or err == error.ConnectionRefused or err == error.ConnectionResetByPeer) {
+                    _ = live_llm_neterrs.fetchAdd(1, .monotonic);
+                }
                 // CC-parity error surface (2026-11-13, user call): retries
                 // ran (auto ladder above); what remains is ONE red label +
                 // the gateway's reason + the log pointer. The interactive
@@ -2135,53 +2256,74 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // out == max_tokens. Resending at the same cap reproduces the
             // failure (the old "[…如非预期可重发]" advice was a trap), so
             // escalate the budget level by level instead.
+            //
+            // 2026-12-11（分诊 2026-12-09/10 的五次「三分钟只回一个词」）：
+            //   · 判定从「0 个内容块」放宽到 reasoningAteBudget——正文只剩
+            //     几个 token 同样是预算被思考吃光（那五次都是 16,382 思考 +
+            //     2 个 token 的「状态」「IS」），此前被当成正常回答收下；
+            //   · 重试分两步。auto 档先**降 low、预算不变**重发一次：上一批
+            //     实测思考型模型在 low 下提取类任务思考为 0，加预算只是让
+            //     失控的思考多跑一倍时间（16K 要三分多钟）。固定档不动档位
+            //     （用户显式选的），照旧一级级加预算；降档重试也不加预算。
             var response = first_resp;
             var eff_cap = switcher.settings.max_tokens;
-            if (response.content.len == 0 and eff_cap < stream_mod.MAX_OUTPUT_BUDGET and
-                stream_mod.outputBudgetExhausted(response.stop_reason, response.usage.output_tokens, eff_cap))
-            {
+            var ate = llm.provider.reasoningAteBudget(response, eff_cap);
+            const recovery_effort: ?llm.provider.ReasoningEffort = if (effort_setting == .auto) .low else null;
+            var budget_retries: u32 = 0; // 这一轮因为预算被吃光多发的请求（收尾行的 LLM 次数要算上）
+            var recovered_at_low = false; // 最终回答来自"关掉思考"的那次重发
+            var retry_failed = false; // 重发本身没成（传输错误）——手里还是重试前的那份
+            if (ate and (recovery_effort != null or eff_cap < stream_mod.MAX_OUTPUT_BUDGET)) {
                 var esc_after_retry = false;
-                while (eff_cap < stream_mod.MAX_OUTPUT_BUDGET) {
+                var first_try = true;
+                while (true) {
                     const prev_cap = eff_cap;
-                    eff_cap = @min(eff_cap * 2, stream_mod.MAX_OUTPUT_BUDGET);
-                    logger.info("budget escalation: out={d} == cap {d} with 0 content blocks, retrying at max_tokens={d}", .{ response.usage.output_tokens, prev_cap, eff_cap });
+                    const same_cap = first_try and recovery_effort != null;
+                    if (!same_cap) {
+                        if (eff_cap >= stream_mod.MAX_OUTPUT_BUDGET) break;
+                        eff_cap = @min(eff_cap * 2, stream_mod.MAX_OUTPUT_BUDGET);
+                    }
+                    first_try = false;
+                    const retry_effort = recovery_effort orelse round_effort;
+                    logger.info("budget escalation: out={d} (reasoning {d}) == cap {d} with no usable output, retrying at max_tokens={d} effort={s}", .{
+                        response.usage.output_tokens, response.usage.reasoning_tokens, prev_cap, eff_cap, if (retry_effort) |e| e.name() else "default",
+                    });
                     // 预算被思考吃光 = 想得过头的极端形态：auto 档重发时带上
-                    // 提醒（同一份消息，只多一条尾注）。
+                    // 提醒（同一份消息，只多一条尾注）。被丢弃的那次尝试不在
+                    // 历史里——它的思考量、含它在内的回合累计由这里传进去。
                     var retry_tail: ?[]u8 = null;
                     defer if (retry_tail) |t| allocator.free(t);
                     var retry_overlay: ?[]llm.Message = null;
                     defer if (retry_overlay) |ov| freeCodeContextOverlay(allocator, ov);
                     var retry_msgs: []const llm.Message = req_msgs;
-                    // 预算被思考吃光 = 想得过头的极端形态：auto 档重发时带上
-                    // 提醒（同一份消息，只多一条尾注）。被丢弃的那次尝试不在
-                    // 历史里——它的思考量、含它在内的回合累计由这里传进去。
+                    // 重发失败时手里还是重试前那一份——它是上一个 sent_note 那次
+                    // 请求产出的，标注要跟着还原（2026-12-11 审查）。
+                    const sent_before_retry = sent_note;
                     if (effort_mod.escalationNote(effort_setting, view, response.usage.reasoning_tokens, turn_reasoning_tokens + response.usage.reasoning_tokens)) |esc| {
                         sent_note = esc;
                         retry_tail = try buildIterTail(allocator, overlay_text, esc);
                         retry_overlay = try codeContextOverlay(allocator, history.items, retry_tail orelse overlay_text, turn_t0);
                         retry_msgs = retry_overlay orelse history.items;
                     }
-                    std.Io.Writer.print(ow, "\x1b[2m  [思考耗尽输出预算（out={d} = 上限 {d}，正文 0）— 以 {d} tokens 预算重试…]\x1b[0m\n", .{
-                        response.usage.output_tokens, prev_cap, eff_cap,
-                    }) catch {};
-                    try std.Io.File.Writer.flush(&file_writer);
-                    const next = stream_mod.streamComplete(prov, cron_ptr, retry_msgs, .{
-                        .max_tokens = eff_cap,
-                        .temperature = 0.7,
-                        .reasoning_effort = round_effort,
-                        .tools = reg.toolSpecs(),
-                        .cancel_flag = null,
-                    }, r, w, ow, &file_writer, allocator, &had_thinking, null, null) catch |err2| {
-                        if (err2 == error.EscCancelled) {
-                            esc_after_retry = true; // the Esc recall below owns the messaging
+                    if (same_cap) {
+                        // 网关不报思考量时别写"思考 0 tok"（2026-12-11 审查）。
+                        if (response.usage.reasoning_tokens > 0) {
+                            std.Io.Writer.print(ow, "\x1b[2m  [思考耗尽输出预算（思考 {d} tok，上限 {d}，正文只剩几个 token）— 降为 low 以同一预算重试…]\x1b[0m\n", .{
+                                response.usage.reasoning_tokens, prev_cap,
+                            }) catch {};
                         } else {
-                            logger.info("budget escalation retry failed: {s}", .{@errorName(err2)});
-                            std.Io.Writer.print(ow, "  \x1b[2m[预算重试失败：{s} — 见下方诊断]\x1b[0m\n", .{@errorName(err2)}) catch {};
+                            std.Io.Writer.print(ow, "\x1b[2m  [思考耗尽输出预算（输出 {d} tok 用满了上限 {d}，没有可用正文）— 降为 low 以同一预算重试…]\x1b[0m\n", .{
+                                response.usage.output_tokens, prev_cap,
+                            }) catch {};
                         }
-                        break;
-                    };
-                    // The discarded attempt's tokens were really spent —
-                    // count them before it falls out of the totals.
+                    } else {
+                        std.Io.Writer.print(ow, "\x1b[2m  [思考耗尽输出预算（输出 {d} tok = 上限 {d}，没有可用正文）— 以 {d} tokens 预算重试…]\x1b[0m\n", .{
+                            response.usage.output_tokens, prev_cap, eff_cap,
+                        }) catch {};
+                    }
+                    try std.Io.File.Writer.flush(&file_writer);
+                    evbus.emit(.budget_burned); // 会话信号：这次请求的输出预算被思考吃光、正在重发
+                    // 被丢弃的那次是真花了钱的：先记账再重发——重发被打断（Esc）
+                    // 时这笔账此前会漏掉（2026-12-11 审查）。
                     total_input_tokens += response.usage.input_tokens;
                     total_output_tokens += response.usage.output_tokens;
                     total_cached_tokens += response.usage.cached_tokens;
@@ -2189,15 +2331,48 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     total_reasoning_tokens += response.usage.reasoning_tokens;
                     turn_in += response.usage.input_tokens;
                     turn_out += response.usage.output_tokens;
+                    budget_retries += 1;
+                    const next = stream_mod.streamComplete(prov, cron_ptr, retry_msgs, .{
+                        .max_tokens = eff_cap,
+                        .temperature = 0.7,
+                        .reasoning_effort = retry_effort,
+                        .tools = reg.toolSpecs(),
+                        .cancel_flag = null,
+                    }, r, w, ow, &file_writer, allocator, &had_thinking, null, null) catch |err2| {
+                        if (err2 == error.EscCancelled) {
+                            esc_after_retry = true; // the Esc recall below owns the messaging
+                        } else {
+                            retry_failed = true;
+                            // 手里还是重试前那一份，它的用量上面已经记过账了：清零，
+                            // 否则下面的通用记账会再记一遍（第二轮审查发现）。
+                            response.usage = std.mem.zeroes(llm.provider.Usage);
+                            response.ttft_ms = -1;
+                            sent_note = sent_before_retry;
+                            // 监控的网络 / 限速规则：预算重发里的这类失败也要计数
+                            // （此前只有主路径的两处计）。
+                            if (err2 == error.RateLimit) {
+                                _ = live_llm_429s.fetchAdd(1, .monotonic);
+                            } else if (err2 == error.NetworkTimeout or err2 == error.ConnectionRefused or err2 == error.ConnectionResetByPeer) {
+                                _ = live_llm_neterrs.fetchAdd(1, .monotonic);
+                            }
+                            logger.info("budget escalation retry failed: {s}", .{@errorName(err2)});
+                            std.Io.Writer.print(ow, "  \x1b[2m[预算重试失败：{s} — 下面保留的是重试前那一次的输出，不可用]\x1b[0m\n", .{@errorName(err2)}) catch {};
+                        }
+                        break;
+                    };
                     response = next;
-                    if (response.content.len > 0) break; // recovered
-                    if (!stream_mod.outputBudgetExhausted(response.stop_reason, response.usage.output_tokens, eff_cap)) break; // empty but not capped — escalating won't help
+                    ate = llm.provider.reasoningAteBudget(response, eff_cap);
+                    if (!ate) {
+                        recovered_at_low = retry_effort == .low;
+                        break; // recovered, or the retry failed in a way more budget won't fix
+                    }
                 }
                 if (esc_after_retry) {
                     // Same restore+rewind path as the main Esc branch above.
                     lineinput.regionEnd(w);
                     if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
                     lineinput.rewind_pending = false;
+                    evbus.emit(.user_concern_raised); // 用户打断 = 会话信号（2026-12-11）
                     try std.Io.Writer.print(ow, "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n\n", .{});
                     lineinput.recall_text = last_sent;
                     lineinput.prefill_text = last_sent;
@@ -2205,6 +2380,26 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     try std.Io.File.Writer.flush(&file_writer);
                     break;
                 }
+                if (ate and !retry_failed) {
+                    // 重试都没拿回可用的回答：照旧把这次的结果交给下面（空的
+                    // 走"输出预算耗尽"提示；只剩几个 token 的照实说它是什么）。
+                    std.Io.Writer.print(ow, "  \x1b[2m[重试后模型仍把输出预算花在思考上（本轮思考 {d} tok）—{s}换模型，或 /clear 后继续]\x1b[0m\n", .{
+                        response.usage.reasoning_tokens,
+                        if (effort_setting == .auto) " 可以" else " 可 /effort auto（会自动降档重试）、",
+                    }) catch {};
+                    try std.Io.File.Writer.flush(&file_writer);
+                }
+                if (!ate and recovered_at_low) {
+                    // 2026-12-11 真模型实测：需要推理的问题在 low（关闭思考）下会答错
+                    // （「9.11 和 9.9 哪个大」答成 9.11 大）——用户得知道这份回答是
+                    // 怎么来的。
+                    std.Io.Writer.print(ow, "  \x1b[2m[这次的回答是关闭思考（low）后重试得到的——需要推理的问题可能答错；可以 /effort high 重问，或调大 max_tokens]\x1b[0m\n", .{}) catch {};
+                    try std.Io.File.Writer.flush(&file_writer);
+                }
+            } else if (ate) {
+                // 固定档 + 预算已是上限：梯子走不了，但不能一声不吭地把残句当回答。
+                std.Io.Writer.print(ow, "  \x1b[2m[思考用光了输出预算（本轮思考 {d} tok，上限 {d}），正文只剩几个 token——这次回答不可用；/effort auto 会自动降档重试，也可以调大 max_tokens]\x1b[0m\n", .{ response.usage.reasoning_tokens, eff_cap }) catch {};
+                try std.Io.File.Writer.flush(&file_writer);
             }
 
             logger.info("LLM response: stop={s} tokens_in={d} tokens_out={d} blocks={d}", .{
@@ -2244,7 +2439,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // llm_t0, folding the discarded attempt into this window — a
             // bounded overcount, simpler than threading a second t0
             // through the escalation loop.
-            turn_llm_calls += 1 + @as(u32, @intFromBool(guard_cut)); // 截断重发是两次请求
+            turn_llm_calls += 1 + @as(u32, @intFromBool(guard_cut)) + budget_retries; // 截断 / 预算重发都是真的请求
             turn_clock.roundDone(turn_llm_calls); // StreamJob ticker mirror
             turn_llm_ms += util_time.nowMillis() - llm_t0;
 
@@ -2601,7 +2796,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                                 // Quiet slice: drain due cron tasks (health
                                 // check / memory decay) so a long batch no
                                 // longer starves them for the whole turn.
+                                live_est_tokens.store(@intCast(@min(turn_history.estimateHistoryTokens(history.items), std.math.maxInt(u32))), .monotonic); // 见提示符循环顶的同类注释
                                 if (cron_ptr) |cp| cp.drainDue();
+                                // 这里**不**重建记忆快照（第二轮审查发现）：工具线程上可能正有
+                                // MemorySearch 在读它，重建 = 释放它正在读的内存。回合中清理
+                                // 任务删掉的行，快照要等下一个提示符才跟上（只读、影响很窄）。
                                 const now = util_time.nowMillis();
                                 if (now - last_status >= 500) {
                                     last_status = now;
@@ -2678,8 +2877,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         if (errored) {
                             batch_errors += 1;
                             // expected_stop (timeout kill / user cancel / declined
-                            // question) is deliberate control flow — feeding it to
-                            // the reflection window's error rate diagnosed a
+                            // question) is deliberate control flow — feeding it to an
+                            // error-rate signal (at the time: the reflection window; now
+                            // /diagnose and the exit archive's session signals) diagnosed a
                             // timeout-driven debugging marathon as "unstable
                             // environment" and stored that as a cross-session
                             // "insight" (2026-11-06).
@@ -2762,18 +2962,15 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 const q = try allocator.dupe(u8, qm); // slot shifts on next take
                 const qb = try allocator.alloc(llm.ContentBlock, 1);
                 qb[0] = .{ .text = q };
+                const q_at = util_time.nowMillis();
                 try history.append(allocator, .{
                     .role = .user,
                     .content = qb,
-                    .timestamp = util_time.nowMillis(),
+                    .timestamp = q_at,
                 });
-                // Same bookkeeping as a regular query: reflection window +
-                // event record. The window owns its OWN copy — history
-                // frees qb's text on compact/clear and the window's defer
-                // frees its items; one shared pointer double-freed.
-                if (allocator.dupe(u8, q)) |wq| {
-                    window_queries.append(allocator, wq) catch allocator.free(wq);
-                } else |_| {}
+                // 回合中追进来的用户话也是用户说的话：立的规矩当场收（同一个
+                // 回合里之后派出的子代理就带得上）。时间戳与消息一致。
+                if (mem_sys) |*ms| _ = ms.captureSessionRule(q, q_at);
                 evbus.emit(.{ .user_query_start = {} });
                 // Committed-style echo — ONLY when the queue-time echo
                 // didn't already show it (null-w drain queues skip that).
@@ -2930,33 +3127,21 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         skills_mod.gate.disarm();
 
         // T1.3: topic-drift re-anchor — checked after EVERY completed turn
-        // (cheap: ≤3 hash embeddings + one cosine), fires at most once.
+        // (cheap: ≤3 hash embeddings + one cosine), fires at most once. 另一个
+        // 触发方：回合中（轮间安全点）落库的新事实，上一行提示符处没赶上。
         if (!mem_block_rebuilt and memory_block != null) {
             if (mem_sys) |*ms| {
                 if (turn_history.topicVectorOfLastUserTurns(&history, allocator)) |cur| {
                     if (mem_topic_baseline) |base| {
-                        if (turn_history.shouldReanchor(base, cur)) {
-                            const ctx_est = llm.provider.contextEstimate(switcher.modelName(), switcher.backend);
-                            const eff_budget = injection_mod.effectiveBudget(switcher.settings.memory_budget_tokens, ctx_est);
-                            var rows_arena = std.heap.ArenaAllocator.init(allocator);
-                            defer rows_arena.deinit();
-                            if (ms.retrieveTiersArena(rows_arena.allocator(), 1000) catch null) |entries| {
-                                // 入选条目同步续期并顶替去重清单（#7/#10）。
-                                var touched: std.ArrayList([16]u8) = .empty;
-                                defer touched.deinit(allocator);
-                                if (injection_mod.buildMemoryBlockTracked(allocator, entries, eff_budget, cur, &touched) catch null) |nb| {
-                                    if (turn_history.swapMemoryBlockText(&history, allocator, memory_block.?, nb.text)) {
-                                        allocator.free(memory_block.?);
-                                        memory_block = nb.text;
-                                        injected_count = nb.included;
-                                        mem_block_rebuilt = true;
-                                        mem_block_ids.clearRetainingCapacity();
-                                        for (touched.items) |id| {
-                                            ms.touchAmong(entries, id);
-                                            mem_block_ids.append(allocator, id) catch {};
-                                        }
-                                        logger.info("memory: re-anchored after topic drift (cosine < 0.618)", .{});
-                                    } else allocator.free(nb.text); // no block matched: don't leak
+                        const drift = turn_history.shouldReanchor(base, cur);
+                        const landed = memory_ops.landedFactSeq() != mem_block_fact_seq;
+                        if (drift or landed) {
+                            if (reRankMemoryBlock(ms, &switcher, &history, &memory_block, &injected_count, &mem_block_ids, cur, allocator)) {
+                                mem_block_rebuilt = true;
+                                mem_block_fact_seq = memory_ops.landedFactSeq();
+                                logger.info("memory: block re-ranked ({s})", .{if (drift) "topic drift, cosine < 0.618" else "facts landed"});
+                                if (landed) {
+                                    std.Io.Writer.print(w, "  \x1b[2m[新入库的记忆已并入本会话的记忆块（{d} 条）]\x1b[0m\n", .{injected_count}) catch {};
                                 }
                             }
                         }
@@ -2968,15 +3153,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             }
         }
 
-        // M4: periodic reflection on the query window (every N exchanges
-        // or after a π-spaced interval; see ReflectionEngine.shouldReflect).
         evbus.emit(.{ .user_query_end = .{ .tools = window_tools, .errors = window_errors } }); // P3 event record
-        if (mem_sys != null and reflector.shouldReflect()) {
-            memory_ops.runReflection(&reflector, &mem_sys.?, &window_queries, &window_tools, &window_errors, allocator, w, switcher.getProvider() catch null, llm.provider.capabilityTier(switcher.modelName(), switcher.backend), memory_ops.backgroundLlmConfig(allocator, &switcher), &evbus);
-            if (live_trace) |*t| {
-                traceAddStep(t, .reflection_trigger, 0.9, "query window", "insights stored", "phi/e heuristics", 0, allocator) catch {};
-            }
-        }
 
         // P4: queue survivors (queued during the FINAL stream, after the
         // last tool round) auto-send as the next turn via the single
@@ -3058,13 +3235,142 @@ fn fillAutoSubmitFromQueue(alloc: std.mem.Allocator, auto_submit: *?[]u8) void {
     };
 }
 
-/// Semantic tier listing: /knowledge shows graph size and recent nodes.
-pub fn printKnowledge(kg: ?*knowledge_graph.KnowledgeGraph, w: *std.Io.Writer) !void {
+/// `/knowledge`——知识图谱的常用操作（2026-12-11 补齐读路径；此前只有计数）。
+///
+///   /knowledge                    概况：节点 / 边数、体检、最近几个实体
+///   /knowledge find <实体>         这个实体连着什么（出边、入边各带关系名）
+///   /knowledge search <片段>      实体名包含这段文字的节点
+///   /knowledge edges [N]          最近的关系（默认 20 条）
+///   /knowledge orphans            没有任何边连着的节点
+///   /knowledge forget <实体>      删掉一个节点和它的全部边（名字要完全一致）
+///
+/// 名字可以不完全一致：`find` 在没有同名节点时接受**唯一**的片段匹配，多个
+/// 就列出来让人选——不猜。主线程调用（回合中属于"轮间只读显示"）。
+pub fn printKnowledge(kg: ?*knowledge_graph.KnowledgeGraph, args: []const u8, w: *std.Io.Writer) !void {
     if (kg == null) {
         try std.Io.Writer.writeAll(w, "  Knowledge graph unavailable (database disabled).\n\n");
         return;
     }
     const g: *knowledge_graph.KnowledgeGraph = kg.?;
+    var it = std.mem.tokenizeAny(u8, args, " \t");
+    const sub = it.next() orelse "";
+    // 子命令在 args 里可能前面有空格：按位置切，不能按 token 长度切
+    // （"/knowledge find Ziv" 曾被切成 "d Ziv"）。
+    const rest = std.mem.trim(u8, args[(if (sub.len > 0) std.mem.indexOf(u8, args, sub).? else 0) + sub.len ..], " \t");
+
+    if (std.ascii.eqlIgnoreCase(sub, "search")) {
+        if (rest.len == 0) {
+            try std.Io.Writer.writeAll(w, "  Usage: /knowledge search <text>\n\n");
+            return;
+        }
+        const rows = g.searchNodes(rest, 20) catch {
+            try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
+            return;
+        };
+        defer g.freeNodeRows(rows);
+        if (rows.len == 0) {
+            try std.Io.Writer.print(w, "  No entity contains \"{s}\".\n\n", .{rest});
+            return;
+        }
+        try std.Io.Writer.print(w, "  Entities containing \"{s}\" ({d}{s}):\n", .{ rest, rows.len, if (rows.len == 20) "+, first 20 shown" else "" });
+        for (rows) |r| try std.Io.Writer.print(w, "    {s}  ({s})\n", .{ knowledgeLine(r.entity, 80), r.entity_type });
+        try std.Io.Writer.writeAll(w, "  /knowledge find <实体> 看它连着什么。\n\n");
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(sub, "find")) {
+        if (rest.len == 0) {
+            try std.Io.Writer.writeAll(w, "  Usage: /knowledge find <entity>   (a unique name fragment also works)\n\n");
+            return;
+        }
+        const id = g.findNodeId(rest) orelse blk: {
+            const rows = g.searchNodes(rest, 50) catch break :blk null;
+            defer g.freeNodeRows(rows);
+            if (rows.len == 0) {
+                try std.Io.Writer.print(w, "  No entity is named \"{s}\" and none contains it.\n\n", .{rest});
+                break :blk null;
+            }
+            if (rows.len > 1) {
+                try std.Io.Writer.print(w, "  \"{s}\" matches {d} entities — use the exact name:\n", .{ rest, rows.len });
+                for (rows[0..@min(rows.len, 12)]) |r| try std.Io.Writer.print(w, "    {s}\n", .{knowledgeLine(r.entity, 80)});
+                try std.Io.Writer.writeAll(w, "\n");
+                break :blk null;
+            }
+            break :blk rows[0].id;
+        };
+        const nid = id orelse return;
+        const rows = g.neighbors(nid, 60) catch {
+            try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
+            return;
+        };
+        defer g.freeNeighborRows(rows);
+        if (rows.len == 0) {
+            try std.Io.Writer.print(w, "  \"{s}\" has no relations (an isolated node).\n\n", .{rest});
+            return;
+        }
+        try std.Io.Writer.print(w, "  \"{s}\" — {d} relation(s):\n", .{ rest, rows.len });
+        for (rows) |r| {
+            if (r.outgoing) {
+                try std.Io.Writer.print(w, "    --[{s}]--> {s}  ({s})\n", .{ knowledgeLine(r.relation, 48), knowledgeLine(r.entity, 64), r.entity_type });
+            } else {
+                try std.Io.Writer.print(w, "    <--[{s}]-- {s}  ({s})\n", .{ knowledgeLine(r.relation, 48), knowledgeLine(r.entity, 64), r.entity_type });
+            }
+        }
+        try std.Io.Writer.writeAll(w, "\n");
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(sub, "edges")) {
+        const n: usize = if (rest.len > 0) (std.fmt.parseInt(usize, rest, 10) catch 20) else 20;
+        const rows = g.recentEdges(@min(n, 200)) catch {
+            try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
+            return;
+        };
+        defer g.freeEdgeRows(rows);
+        const total = g.edgeCount() catch rows.len;
+        try std.Io.Writer.print(w, "  Relations: {d} total{s}:\n", .{ total, if (rows.len < total) " (newest first)" else "" });
+        for (rows) |r| try std.Io.Writer.print(w, "    {s}  --[{s}]-->  {s}\n", .{ knowledgeLine(r.from_entity, 48), knowledgeLine(r.relation, 40), knowledgeLine(r.to_entity, 48) });
+        try std.Io.Writer.writeAll(w, "\n");
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(sub, "orphans")) {
+        const rows = g.orphanNodes(40) catch {
+            try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
+            return;
+        };
+        defer g.freeNodeRows(rows);
+        if (rows.len == 0) {
+            try std.Io.Writer.writeAll(w, "  No isolated nodes — every entity has at least one relation.\n\n");
+            return;
+        }
+        try std.Io.Writer.print(w, "  Isolated nodes ({d}{s}):\n", .{ rows.len, if (rows.len == 40) "+, first 40 shown" else "" });
+        for (rows) |r| try std.Io.Writer.print(w, "    {s}  ({s})\n", .{ knowledgeLine(r.entity, 80), r.entity_type });
+        try std.Io.Writer.writeAll(w, "  /knowledge forget <实体> 可删。\n\n");
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(sub, "forget")) {
+        if (rest.len == 0) {
+            try std.Io.Writer.writeAll(w, "  Usage: /knowledge forget <entity>   (exact name)\n\n");
+            return;
+        }
+        const nid = g.findNodeId(rest) orelse {
+            try std.Io.Writer.print(w, "  No entity is exactly named \"{s}\" — /knowledge search <片段> 找名字。\n\n", .{rest});
+            return;
+        };
+        const removed = g.removeNode(nid) catch {
+            try std.Io.Writer.writeAll(w, "  (failed to delete the node)\n\n");
+            return;
+        };
+        try std.Io.Writer.print(w, "  Removed \"{s}\" and {d} relation(s) from the knowledge graph.\n\n", .{ knowledgeLine(rest, 80), removed });
+        // 这里直接改了库（不经事实落库）：立刻重建快照，否则 KnowledgeGraph
+        // 工具到下一次落库之前还看得到被删的节点。此时没有回合在飞。
+        knowledge_graph_tool.refresh(allocator, g);
+        return;
+    }
+    if (sub.len > 0) {
+        try std.Io.Writer.print(w, "  Unknown subcommand \"{s}\". Usage: /knowledge · find <entity> · search <text> · edges [N] · orphans · forget <entity>\n\n", .{sub});
+        return;
+    }
+
+    // 概况（原行为）。
     // P5: π 图谱扫描报告（孤立节点/断边）。
     if (memory_ops.last_graph_scan) |h| {
         if (h.orphan_nodes > 0 or h.broken_edges > 0) {
@@ -3078,18 +3384,25 @@ pub fn printKnowledge(kg: ?*knowledge_graph.KnowledgeGraph, w: *std.Io.Writer) !
         try std.Io.Writer.writeAll(w, "  Knowledge graph is empty — nodes are added when sessions extract memories.\n\n");
         return;
     }
-    const rows = g.recentNodes(5) catch {
+    const rows = g.recentNodes(8) catch {
         try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
         return;
     };
     defer g.freeNodeRows(rows);
-    try std.Io.Writer.print(w, "  Knowledge graph: {d} nodes. Most recent:\n", .{total});
+    try std.Io.Writer.print(w, "  Knowledge graph: {d} entities, {d} relations. Most recent:\n", .{ total, g.edgeCount() catch 0 });
     for (rows) |r| {
-        const entity = r.entity[0..@min(r.entity.len, 60)];
-        const src = r.source orelse "";
-        try std.Io.Writer.print(w, "    #{d} [{s}] {s} (from {s})\n", .{ r.id, r.entity_type, entity, src });
+        try std.Io.Writer.print(w, "    {s}  ({s})\n", .{ knowledgeLine(r.entity, 80), r.entity_type });
     }
-    try std.Io.Writer.writeAll(w, "\n");
+    try std.Io.Writer.writeAll(w, "  Subcommands: find <entity> · search <text> · edges [N] · orphans · forget <entity>\n\n");
+}
+
+/// 图谱的一行：取到首个换行、最多 `limit` 字节、不切 UTF-8。
+fn knowledgeLine(text: []const u8, limit: usize) []const u8 {
+    var s = text;
+    if (std.mem.indexOfScalar(u8, s, '\n')) |nl| s = s[0..nl];
+    var end = @min(s.len, limit);
+    while (end > 0 and end < s.len and (s[end] & 0xC0) == 0x80) end -= 1;
+    return s[0..end];
 }
 
 /// Append one step to the live decision trace (all strings duped; the

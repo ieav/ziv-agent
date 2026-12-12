@@ -45,7 +45,6 @@ const memory_mod = @import("../memory/mod.zig");
 const decision_trace = @import("../runtime/decision_trace.zig");
 const runtime_registry = @import("../tools/runtime_registry.zig");
 const knowledge_graph = @import("../knowledge/graph.zig");
-const reflection_mod = @import("../memory/reflection.zig");
 const denial_tracker_mod = @import("../tools/denial_tracker.zig");
 const repl_mod = @import("../repl.zig");
 const env_context = @import("../util/env_context.zig");
@@ -126,10 +125,8 @@ pub const ReplCtx = struct {
     live_llm_429s: *std.atomic.Value(u32),
     live_est_tokens: *std.atomic.Value(u32),
     live_trace: *?decision_trace.DecisionTrace,
-    reflector: *reflection_mod.ReflectionEngine,
     reg: *runtime_registry.RuntimeRegistry,
     denial_state: *denial_tracker_mod.DenialTracker,
-    window_queries: *std.ArrayList([]u8),
     window_tools: *u32,
     sessions: ?*session_store_mod.SessionStore,
     window_errors: *u32,
@@ -157,33 +154,53 @@ pub fn applyOutputStyle(
 }
 
 /// 对话边界收尾（修复批复审 I-1/I-2）：/clear 与 /resume 共用**一份**序列。
-/// 此前两处各抄一份，/resume 那份抄漏了反思、话题基线与去重清单的自洽——
+/// 此前两处各抄一份，/resume 那份抄漏了当时的反思收尾、话题基线与去重清单的自洽——
 /// 「清了基线和清单、却留着按旧对话排的记忆块」让漂移重排在恢复后永不
 /// 触发、尾注去重失效（复审确认的回归）。
 ///
 /// 做的事，按顺序：
 ///   1. 对即将被换走的对话跑记忆提取（与 /quit 同口径）；
-///   2. 反思 + 收尾在飞的洞察；清反思窗口（窗口里是被换走对话的查询，
-///      留着会污染下一段对话的失败率与 /diagnose 的置信度）；
+///   2. 工具 / 报错窗口清零（留着被换走对话的数字会污染 /diagnose）；
 ///   3. 清会话笔记（记的是被换走的对话）；
 ///   4. 摘掉关键事实块（同理）；
 ///   5. epoch +1（旧 rewind 点不再索引新对话）、ToolRecall 起点前移；
 ///   6. 记忆注入状态整体复位：摘掉记忆块、injected 清零、话题基线与去重
 ///      清单作废——**下一条消息按新对话的话题重新注入**。记忆块不是项目
 ///      状态（它是按某一段对话排的序），换了对话就该重排。
+///   7. （2026-12-11）工作记忆里上一段对话的规矩清掉；事件环清空——会话
+///      信号不跨对话（先提取：存档尾部要带上一段的信号）。
 /// 调用方随后自己 clearHistory / 重建或保留 system 消息。
+/// 对话里最后一条用户提示的时间戳（普通提示或技能帧；没有 → 0）。
+fn lastPromptTs(history: *const std.ArrayList(llm.Message)) i64 {
+    var i = history.items.len;
+    while (i > 0) : (i -= 1) {
+        const m = history.items[i - 1];
+        if (m.role != .user) continue;
+        if (m.is_prompt or memory_ops.skillTaskText(m) != null) return m.timestamp;
+    }
+    return 0;
+}
+
+/// /undo、/rewind 把对话截回去之后：被截掉的那些用户消息里立的规矩一并作废
+/// （工作记忆，2026-12-11 审查）。调用方在截之前记下最后一条提示的时间戳；
+/// 截之后它变了 = 有提示被撤走——从那一条起（含）全部作废。压缩也会拿走
+/// 消息，但那是另一条路（保留块会把规矩留下），不经过这里。
+fn dropRulesRemovedWith(ctx: *ReplCtx, last_prompt_before: i64) void {
+    const ms = if (ctx.mem_sys.*) |*m| m else return;
+    if (lastPromptTs(ctx.history) == last_prompt_before) return;
+    _ = ms.dropSessionRulesFrom(last_prompt_before);
+}
+
 fn closeConversation(ctx: *ReplCtx) void {
     if (ctx.mem_sys.*) |*ms| {
-        memory_ops.sessionEndExtraction(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, ctx.file_writer, allocator, ctx.io, memory_ops.backgroundLlmConfig(allocator, ctx.switcher), ctx.switcher.settings.max_tokens);
-        if (ctx.window_queries.items.len > 0) {
-            // 边界路径没有 provider → 没有质量门 → 启发式洞察只打印不入库。
-            memory_ops.runReflection(ctx.reflector, ms, ctx.window_queries, ctx.window_tools, ctx.window_errors, allocator, ctx.w, null, .full, null, null);
-            memory_ops.drainReflectionInbox(allocator, ms, ctx.evbus, ctx.w);
-        }
+        memory_ops.sessionEndExtraction(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, ctx.file_writer, allocator, ctx.io, memory_ops.backgroundLlmConfig(allocator, ctx.switcher), ctx.switcher.settings.max_tokens, ctx.monitor);
+        ms.clearSessionRules();
     }
-    if (ctx.window_queries.items.len > 0) {
-        memory_ops.resetReflectionWindow(ctx.window_queries, ctx.window_tools, ctx.window_errors, allocator);
-    }
+    ctx.evbus.clear();
+    // 工具 / 报错窗口清零：留着被换走那段对话的数字会污染 /diagnose。
+    memory_ops.resetToolWindow(ctx.window_tools, ctx.window_errors);
+    // 监控按规则的计数 likewise：会话信号不跨对话，计数也不跨。
+    ctx.monitor.resetFailCounts();
     session_notes_mod.clear();
     // 摘块 + 释放走 dropSystemBlock：摘不掉（内存不足）就留着文本和槽位——
     // /clear 紧接着整体重建 system 消息，/resume 之后还继续用（第三轮复审 n-3）。
@@ -263,22 +280,14 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
     // trip the command dispatcher.
     if (std.mem.startsWith(u8, input, "/") and std.mem.indexOfScalar(u8, input, '\n') == null) {
         if (std.ascii.eqlIgnoreCase(input, "/quit") or std.ascii.eqlIgnoreCase(input, "/q") or std.ascii.eqlIgnoreCase(input, "/exit")) {
-            // M4: session-end reflection on whatever the window still holds.
-            // Extract memories FIRST (valuable, durable, ms) — reflection
-            // is best-effort behind it; killing the window mid-exit
-            // used to lose the whole session's learnings.
+            // Session-end extraction on whatever the window still holds:
+            // killing the window mid-exit used to lose the whole session's
+            // learnings (the independent reflection step was folded into
+            // extraction on 2026-12-11).
             if (ctx.mem_sys.*) |*ms| {
                 // 两档决策收敛在 memory_ops.sessionEndExtraction（2026-11-27）：
                 // 有模型 → 只存档、下次启动后台提取；没有模型 → 关键词兜底。
-                memory_ops.sessionEndExtraction(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, ctx.file_writer, allocator, ctx.io, memory_ops.backgroundLlmConfig(allocator, ctx.switcher), ctx.switcher.settings.max_tokens);
-            }
-            if (ctx.mem_sys.* != null and ctx.window_queries.items.len > 0) {
-                // 退出/清空路径没有 provider → 没有质量门 → 启发式洞察只打印不入库。
-                memory_ops.runReflection(ctx.reflector, &ctx.mem_sys.*.?, ctx.window_queries, ctx.window_tools, ctx.window_errors, allocator, ctx.w, null, .full, null, null);
-                // Best-effort drain: an insight that already landed in the
-                // inbox is stored now; one still in flight dies with the
-                // process (nothing of value blocks on a detached thread).
-                memory_ops.drainReflectionInbox(allocator, if (ctx.mem_sys.*) |*ms| ms else null, ctx.evbus, ctx.w);
+                memory_ops.sessionEndExtraction(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, ctx.file_writer, allocator, ctx.io, memory_ops.backgroundLlmConfig(allocator, ctx.switcher), ctx.switcher.settings.max_tokens, ctx.monitor);
             }
             // Visibility: queued-but-unsent messages die with the
             // session — say so instead of dropping silently.
@@ -976,14 +985,10 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // P3: /clear starts a FRESH session row — the old conversation
             // stays resumable instead of being overwritten by the new one.
             if (ctx.sessions) |st| st.rotate(".", ctx.switcher.modelName(), ctx.current_mode.*);
-            // Reflect BEFORE the window is orphaned: /quit and Ctrl-D
-            // both reflect first; /clear used to skip it, leaking the
-            // cleared conversation's queries into the next one's
-            // reflection window.
-            // Extract memories FIRST (valuable, durable, ms) — reflection
-            // is best-effort behind it; killing the window mid-exit
-            // used to lose the whole session's learnings.
-            // 对话边界收尾（提取 + 反思 + 清反思窗口 + 清笔记 + epoch +
+            // Close the conversation BEFORE the window is orphaned (/quit
+            // and Ctrl-D do the same): killing the window mid-exit used to
+            // lose the whole session's learnings.
+            // 对话边界收尾（提取 + 清窗口 + 清笔记 + epoch +
             // recall 起点 + 注入状态复位）走 closeConversation——与 /resume
             // 同一份序列（修复批复审 I-1/I-2：两份手写序列曾再次漂移）。
             closeConversation(ctx);
@@ -1104,6 +1109,12 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             var failures: std.ArrayList(runtime_monitor.FailedCheck) = .empty;
             defer failures.deinit(allocator);
             mon.runChecks(&failures) catch {};
+            // 如实交代（2026-12-11 审查修正）：哪些规则是现场算的、哪些沿用
+            // 定时检查的结论、哪些没有数据源——笼统的"全部通过"是假安心。
+            var live: usize = 0;
+            for (mon.rules_list) |rule| {
+                if (runtime_monitor.RuntimeMonitor.ruleHasDataSource(rule.id)) live += 1;
+            }
             if (failures.items.len > 0) {
                 try std.Io.Writer.writeAll(ctx.w, "  检测规则:\n");
                 for (failures.items) |f| {
@@ -1114,8 +1125,13 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     }
                 }
             } else {
-                try std.Io.Writer.writeAll(ctx.w, "  检测规则: 全部通过\n");
+                try std.Io.Writer.print(ctx.w, "  检测规则: 有数据源的 {d} 条全部通过\n", .{live});
             }
+            for (mon.rules_list) |rule| {
+                if (runtime_monitor.RuntimeMonitor.ruleHasDataSource(rule.id)) continue;
+                try std.Io.Writer.print(ctx.w, "    · 未启用 [{s}] {s}——没有数据源\n", .{ rule.id, rule.name });
+            }
+            try std.Io.Writer.writeAll(ctx.w, "  （限速与上下文是现场算的；任务成败 / 库完整性 / 网络沿用最近一次定时检查的结论，库完整性每 10 分钟查一次）\n");
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/trace")) {
@@ -1198,7 +1214,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // 不带参数 = 状态；list / search / show / pin / unpin / forget /
             // user / project 见 memory_ops.runMemoryCommand（续批 #20/#21）。
             const rest = if (input.len > "/memory".len) input["/memory".len..] else "";
-            try memory_ops.runMemoryCommand(allocator, if (ctx.mem_sys.*) |*ms| ms else null, ctx.injected_count.*, rest, ctx.w, .{ .r = ctx.r, .file_writer = ctx.file_writer });
+            try memory_ops.runMemoryCommand(allocator, if (ctx.mem_sys.*) |*ms| ms else null, ctx.injected_count.*, ctx.mem_block_ids.items, rest, ctx.w, .{ .r = ctx.r, .file_writer = ctx.file_writer }, ctx.io);
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.startsWith(u8, input, "/research ")) {
@@ -1206,12 +1222,18 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             if (topic.len == 0) {
                 try std.Io.Writer.writeAll(ctx.w, "  Usage: /research <topic>\n\n");
             } else {
-                try memory_ops.runResearch(topic, allocator, ctx.io, ctx.w, ctx.switcher.settings.api_keys.brave_api_key, if (ctx.mem_sys.*) |*ms| ms else null, if (ctx.kgraph.*) |*g| g else null);
+                ctx.evbus.emit(.research_started); // 2026-12-11：事件此前没有发送方
+                try memory_ops.runResearch(topic, allocator, ctx.io, ctx.w, ctx.switcher.settings.api_keys.brave_api_key);
+                ctx.evbus.emit(.research_completed);
             }
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
-        } else if (std.mem.eql(u8, input, "/knowledge")) {
-            try repl_mod.printKnowledge(if (ctx.kgraph.*) |*g| g else null, ctx.w);
+        } else if (std.mem.startsWith(u8, input, "/knowledge") and
+            (input.len == "/knowledge".len or input["/knowledge".len] == ' ' or input["/knowledge".len] == '\t'))
+        {
+            // 只认裸命令和带空格的子命令：/knowledgeX 不是它（落到链尾当消息）。
+            const rest_k = if (input.len > "/knowledge".len) input["/knowledge".len..] else "";
+            try repl_mod.printKnowledge(if (ctx.kgraph.*) |*g| g else null, rest_k, ctx.w);
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.startsWith(u8, input, "/diagnose")) {
@@ -1232,15 +1254,18 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     .est_ctx_tokens = ctx.live_est_tokens.load(.monotonic),
                     .ctx_ceiling = llm.provider.contextEstimate(ctx.switcher.modelName(), ctx.switcher.backend),
                 };
-                try memory_ops.runDiagnose(if (ctx.live_trace.*) |*t| t else null, concern, ctx.injected_count.*, ctx.window_tools.*, ctx.window_errors.*, if (ctx.mem_sys.*) |*ms| ms else null, allocator, ctx.w, m);
+                try memory_ops.runDiagnose(if (ctx.live_trace.*) |*t| t else null, concern, ctx.injected_count.*, ctx.window_tools.*, ctx.window_errors.*, allocator, ctx.w, m);
+                ctx.evbus.emit(.diagnosis_completed);
             }
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/undo")) {
             // Only invalidate older rewind points when something was
             // actually removed — a no-op undo must not rewrite history.
+            const last_prompt_before = lastPromptTs(ctx.history);
             if (try history_cmds.undoLastExchange(ctx.history, allocator, ctx.w) > 0) {
                 ctx.log.bumpEpoch();
+                dropRulesRemovedWith(ctx, last_prompt_before);
             }
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
@@ -1257,7 +1282,9 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/rewind")) {
+            const last_prompt_before = lastPromptTs(ctx.history);
             try history_cmds.rewindOperation(ctx.rollback_engine, ctx.history, ctx.w, ctx.r, ctx.file_writer, allocator, ctx.io);
+            dropRulesRemovedWith(ctx, last_prompt_before);
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/plan") or std.mem.startsWith(u8, input, "/plan ")) {
@@ -1487,8 +1514,8 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // free history[0] out from under the live anchor pointers.
             //
             // 修复批 B3 + 复审 I-1/I-2：被换走的对话是完整的一段会话——收尾
-            // 走 closeConversation（与 /clear 同一份序列）：提取、反思、
-            // 清反思窗口与笔记、摘事实块与记忆块、epoch、ToolRecall 起点、
+            // 走 closeConversation（与 /clear 同一份序列）：提取、清工具 /
+            // 报错窗口与笔记、摘事实块与记忆块、epoch、ToolRecall 起点、
             // 注入状态复位。下一条消息按**恢复后**的对话重新注入记忆。
             closeConversation(ctx);
             const db_rows = msgs.len;
@@ -1581,11 +1608,17 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             }) catch return .handled;
             var skill_blocks = try allocator.alloc(llm.ContentBlock, 1);
             skill_blocks[0] = .{ .text = msg };
+            const frame_ts = util_time.nowMillis();
             try ctx.history.append(allocator, .{
                 .role = .user,
                 .content = skill_blocks,
-                .timestamp = util_time.nowMillis(),
+                .timestamp = frame_ts,
             });
+            // 工作记忆（2026-12-11 审查补）：技能命令里用户写的 Task 段也是
+            // 用户说的话——里面立的规矩同样当场收（时间戳与这一帧一致）。
+            if (task.len > 0) {
+                if (ctx.mem_sys.*) |*ms| _ = ms.captureSessionRule(task, frame_ts);
+            }
             skills_mod.gate.arm(skill.tools);
             return .skill;
         } else {

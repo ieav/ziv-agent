@@ -17,6 +17,7 @@ const runtime_registry = @import("../tools/runtime_registry.zig");
 const auth = @import("../tools/auth_mode.zig");
 const hooks_mod = @import("../hooks/hooks.zig");
 const env_context = @import("../util/env_context.zig");
+const working = @import("../memory/working.zig");
 
 /// F4a（2026-11-15）：10→16。委派的编码任务（读 N 文件 + grep + 写 + 验
 /// 证）在 10 轮内经常做不完——触顶即半途而废（#4 修复保住了报告，任务
@@ -34,7 +35,9 @@ pub const MAX_TURNS: usize = 16;
 /// 2026-11-27 增补：ToolRecall 读的是主会话的操作日志——子代理自己的工具
 /// 调用不进那份日志，能看到也只会取回别人的输出；SessionNotes 是主会话的
 /// 便签（随主会话的请求尾注回显），多个子代理并发写会互相覆盖。
-const deny_tools = [_][]const u8{ "TaskCreate", "TaskList", "TaskUpdate", "TaskGet", "AskUserQuestion", "BgTask", "agent", "plan_approve", "ScheduleWakeup", "ToolRecall", "SessionNotes" };
+/// 2026-12-10 增补：MemoryForget 动的是用户的长期记忆库，而子代理既不注入
+/// 记忆、也看不到主会话里用户说过什么——让它删记忆等于蒙着眼删。
+const deny_tools = [_][]const u8{ "TaskCreate", "TaskList", "TaskUpdate", "TaskGet", "AskUserQuestion", "BgTask", "agent", "plan_approve", "ScheduleWakeup", "ToolRecall", "SessionNotes", "MemoryForget" };
 
 fn toolAllowed(name: []const u8) bool {
     for (deny_tools) |d| {
@@ -93,8 +96,9 @@ pub const SubagentConfig = struct {
     /// oneshot 都从各自的 settings 接线。
     response_budget: u32 = 4096,
     /// 推理强度策略（2026-12-06，llm/effort.zig）：与主会话同源。子代理
-    /// 的每个任务是一个独立的小回合——首轮 high、续轮 low；用户选了
-    /// 固定档时照用（max 发出的请求字节与改动前相同）。
+    /// 的每个任务是一个独立的小回合——首轮 high、续轮 low，读到的工具结果
+    /// 合计 ≥ SUBAGENT_HEAVY_BATCH_BYTES 的续轮 high（2026-12-10）；用户
+    /// 选了固定档时照用（max 发出的请求字节与改动前相同）。
     effort_setting: effort_mod.Setting = .max,
     /// F4b（2026-11-15）：上下文窗口估算（tokens），驱动应急折叠阈值。
     /// 调用方应传 provider.contextEstimate(model, backend)（用户有
@@ -131,6 +135,49 @@ const headless_system_prompt =
     \\permissions, do NOT retry the same kind of operation — switch to a
     \\different allowed approach or report the denial as your result.
 ;
+
+/// 子代理的输出预算翻倍重发时的上限（与主循环 MAX_OUTPUT_BUDGET 同值）。
+pub const ESCALATION_CAP: u32 = 32_768;
+
+/// 思考把输出预算吃光、重发也没拿回可用的回答：不交回残句，明确报错（err）。
+/// `turns_used` 至少记 1——这是真跑过的一轮，派发那边据此不当成"没开始就
+/// 失败"去从头重跑。
+fn noUsableAnswer(alloc: std.mem.Allocator, resp: llm.provider.CompleteResponse, turn: usize, tool_calls: usize, tokens_in: u32, tokens_out: u32, budget: u32) !SubagentResult {
+    return .{
+        .summary = try alloc.print("no usable answer: reasoning used the whole output budget ({d} tokens of {d}); give the task a smaller scope or raise max_tokens", .{ resp.usage.reasoning_tokens, budget }),
+        .turns_used = turn + 1,
+        .tool_calls = tool_calls,
+        .tokens_in = tokens_in,
+        .tokens_out = tokens_out,
+        .err = true,
+    };
+}
+
+/// 子代理系统提示里的"本会话规矩"段（工作记忆的读者之一，2026-12-11）。
+/// 最多带 SESSION_RULES_MAX 条，每条压成一行；分配在回合堆（arena）上。
+pub const SESSION_RULES_MAX: usize = 20;
+const session_rules_head =
+    "Rules the user stated in THIS session, quoted from their own messages (oldest first; a later message supersedes an earlier one, and your task text comes first where it says something else). They apply to your task too:\n";
+
+fn renderSessionRules(a: std.mem.Allocator, rs: []const working.Rule) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    const w = &aw.writer;
+    try w.writeAll(session_rules_head);
+    // 超过上限带**最新的**那些（后面的说法覆盖前面的）；带不下的最早几条
+    // 已经被后来的说法盖过，丢了也不算错。
+    const start = rs.len -| @min(rs.len, SESSION_RULES_MAX);
+    for (rs[start..]) |r| {
+        // 多行 / 超长的规矩压成一行：这是提示里的一段，不是原文存档。
+        var line = r.text;
+        if (std.mem.indexOfScalar(u8, line, '\n')) |nl| line = line[0..nl];
+        var end = @min(line.len, 200);
+        while (end > 0 and end < line.len and (line[end] & 0xC0) == 0x80) end -= 1;
+        const cut = end < line.len or line.len < r.text.len;
+        try w.print("- {s}{s}\n", .{ line[0..end], if (cut) " …" else "" });
+    }
+    var list = aw.toArrayList();
+    return list.toOwnedSlice(a);
+}
 
 /// Run one subagent to completion. Errors are folded into the summary so
 /// the caller always gets printable text.
@@ -177,9 +224,21 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
         // 从「我在哪、项目长什么样、怎么跑测试」开始——此前它和主会话一样
         // 拿不到环境信息，第一轮先探查。arena 分配，随回合堆一起释放。
         const env_text: ?[]u8 = env_context.build(ba, cfg.io).text;
-        const sb = try ba.alloc(llm.ContentBlock, if (env_text != null) 2 else 1);
+        // 本会话用户立的规矩（工作记忆，2026-12-11）：子代理此前只拿到任务
+        // 文本，用户在第 5 轮说的纠正、第 80 轮派出去的子代理不知道。读的
+        // 是主线程发布的清单快照；没有规矩就不占这个块。
+        const rules_text: ?[]u8 = if (working.rulesSnapshot(alloc)) |rs| blk: {
+            defer working.freeRules(alloc, rs);
+            break :blk renderSessionRules(ba, rs) catch null;
+        } else null;
+        const sb = try ba.alloc(llm.ContentBlock, 1 + @as(usize, @intFromBool(env_text != null)) + @as(usize, @intFromBool(rules_text != null)));
         sb[0] = .{ .text = cfg.system_prompt orelse headless_system_prompt };
-        if (env_text) |et| sb[1] = .{ .text = et };
+        var si: usize = 1;
+        if (rules_text) |rt| {
+            sb[si] = .{ .text = rt };
+            si += 1;
+        }
+        if (env_text) |et| sb[si] = .{ .text = et };
         try history.append(alloc, .{ .role = .system, .content = sb, .timestamp = 0 });
         if (cfg.inherited) |inh| {
             // 借用块：只追加、永不单独释放（arena 只管新块）——安全。
@@ -228,12 +287,15 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
         // dispatch stops a BLOCKED complete within one 250ms tick instead
         // of waiting out the idle watchdog. Folded into the same
         // "(canceled by user)" result as the turn-boundary check.
-        const resp = cfg.provider.complete(history.items, .{
+        // 与主循环同一个判定：只看即将发出的历史（effort.zig）。subagent =
+        // 续轮在读到一大批结果后升 high（SUBAGENT_HEAVY_BATCH_BYTES）——
+        // 子代理的续轮里混着它最终的那份报告。
+        const round_effort = effort_mod.effortForRequest(cfg.effort_setting, .{ .msgs = history.items, .subagent = true });
+        var resp = cfg.provider.complete(history.items, .{
             .max_tokens = cfg.response_budget,
             .tools = specs.items,
             .cancel_flag = cfg.cancel,
-            // 与主循环同一个判定：只看即将发出的历史（effort.zig）。
-            .reasoning_effort = effort_mod.effortForRequest(cfg.effort_setting, .{ .msgs = history.items }),
+            .reasoning_effort = round_effort,
         }) catch |e| {
             if (e == error.EscCancelled) {
                 // 只有 cancel 标志真置位才是用户取消;标志未置的错误按
@@ -246,13 +308,49 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
             }
             return e;
         };
+        // 预算被思考吃光（2026-12-11，与主循环同一个分诊）：思考占了整个
+        // 输出上限、正文只剩几个 token、没有工具调用。
+        //   · auto 档且这一轮还不是 low：降 low、同一预算重发一次（实测思考型
+        //     模型在 low 下思考为 0）；
+        //   · 这已经是 low（续轮本来就是 low）、或者固定档：把预算翻一倍重发
+        //     一次（上限 ESCALATION_CAP）——2026-12-11 审查发现这两种形状此前
+        //     不重发，直接把只剩几个 token 的正文（"状态"）当成回答交回去，
+        //     `ziv -p` 还照样打印并退出码 0；
+        //   · 重发之后还是被吃光：不交回残句，明确报"没有可用回答"（err）。
+        if (llm.provider.reasoningAteBudget(resp, cfg.response_budget)) {
+            tokens_in += resp.usage.input_tokens;
+            tokens_out += resp.usage.output_tokens;
+            const low_first = cfg.effort_setting == .auto and round_effort != .low;
+            var budget = cfg.response_budget;
+            if (!low_first) {
+                // 预算已经到顶（max_tokens 可设到 128000，高于上限）：没有可加的，
+                // 重发也是白跑——直接报"没有可用回答"。（第二轮审查：原先翻倍后
+                // 被 ESCALATION_CAP 夹得比原预算还小。）
+                if (budget >= ESCALATION_CAP) return try noUsableAnswer(alloc, resp, turn, tool_calls, tokens_in, tokens_out, budget);
+                budget = @min(@max(budget, 1) * 2, ESCALATION_CAP);
+            }
+            const again = cfg.provider.complete(history.items, .{
+                .max_tokens = budget,
+                .tools = specs.items,
+                .cancel_flag = cfg.cancel,
+                .reasoning_effort = if (cfg.effort_setting == .auto) .low else round_effort,
+            }) catch |e| return e;
+            resp.free(alloc);
+            resp = again;
+            if (llm.provider.reasoningAteBudget(resp, budget)) {
+                // 重发的那一次也是真花了钱的。
+                tokens_in += resp.usage.input_tokens;
+                tokens_out += resp.usage.output_tokens;
+                return try noUsableAnswer(alloc, resp, turn, tool_calls, tokens_in, tokens_out, budget);
+            }
+        }
         tokens_in += resp.usage.input_tokens;
         tokens_out += resp.usage.output_tokens;
         // The response (and its DOM arena) is NEVER freed inside the loop:
         // tool_use.input slices live in it and outlive this turn inside
         // history. The process-level leak is bounded by max_turns and is
-        // reclaimed when the subagent finishes (same trade as the
-        // reflection timeout worker).
+        // reclaimed when the subagent finishes (same trade as the other
+        // per-run arenas).
         // Copy out the final text (caller-owned, survives the run).
         var final_text: ?[]u8 = null;
         var tool_uses: std.ArrayList(llm.provider.ToolUseBlock) = .empty;
@@ -654,6 +752,32 @@ test "utf8TokenCut respects budget and rune boundaries" {
     const cut = utf8TokenCut(cjk, 50);
     try std.testing.expect(cut.len < cjk.len);
     try std.testing.expect((cut.len % 3) == 0); // no mid-rune cut
+}
+
+test "session rules block: one line per rule, capped, multiline flattened (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rs = try a.dupe(working.Rule, &.{
+        .{ .text = "以后注释一律写中文。", .at = 10 },
+        .{ .text = "别动测试文件，\n只改实现。", .at = 20 },
+    });
+    const text = try renderSessionRules(a, rs);
+    try std.testing.expect(std.mem.startsWith(u8, text, session_rules_head));
+    try std.testing.expect(std.mem.indexOf(u8, text, "- 以后注释一律写中文。\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "- 别动测试文件， …\n") != null); // 第二行不带，截断处有标记
+    try std.testing.expect(std.mem.indexOf(u8, text, "只改实现") == null);
+
+    // 超过上限只带前 SESSION_RULES_MAX 条。
+    const many = try a.alloc(working.Rule, SESSION_RULES_MAX + 5);
+    for (many, 0..) |*r, i| r.* = .{ .text = try a.print("规矩第 {d} 条", .{i}), .at = @intCast(i) };
+    const big = try renderSessionRules(a, many);
+    var lines: usize = 0;
+    for (big) |c| {
+        if (c == '-') lines += 1;
+    }
+    try std.testing.expectEqual(SESSION_RULES_MAX, lines);
 }
 
 test "toolAllowed whitelist (T6.2)" {

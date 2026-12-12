@@ -114,8 +114,8 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     // P5 M1：后台任务——spawn 后立返任务号，不阻塞回合（见 bg_tasks）。
     const run_bg = getBoolField(input, "run_in_background") orelse false;
     // 前台裸长 sleep 拒绝（B1）：后台 sleep 是定时器语义，无害，不拦。
-    // expected_stop 同 timeout 杀：设计内控制流，不得灌入反思窗口的
-    // 错误率（否则重试被拒的马拉松会被误诊「环境不稳定」，2026-11-06
+    // expected_stop 同 timeout 杀：设计内控制流，不得灌入错误率信号
+    // （否则重试被拒的马拉松会被误诊「环境不稳定」，2026-11-06
     // 教训）；模型侧 is_error 语义不变，照样能看到引导文案。
     if (!run_bg) {
         if (bareSleepSeconds(command)) |secs| {

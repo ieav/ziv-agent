@@ -9,6 +9,9 @@ const database = @import("../storage/database.zig");
 const c = @import("../storage/sqlite_c.zig");
 const embedding = @import("../util/embedding.zig");
 
+/// 向量算法的版本标记记在哪（库里的一个小表）。
+const META_SQL = "CREATE TABLE IF NOT EXISTS vec_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+
 /// 重复判定阈值：hash 嵌入的 cosine 相似度 ≥ 此值视为同一语义。
 /// 实测定标（2026-11-10，256 维 bag-of-hash bigram）：
 ///   改写对 0.45 / 0.40（「退出速度太慢…」vs「退出耗时太长…」）
@@ -54,6 +57,57 @@ pub fn indexMemory(db: *database.Database, id: [16]u8, content: []const u8) void
     const bytes = std.mem.sliceAsBytes(&vec);
     _ = c.sqlite3_bind_blob(stmt, 2, bytes.ptr, @intCast(bytes.len), c.SQLITE_STATIC);
     _ = c.sqlite3_step(stmt);
+    // 这条是按现在的算法算的：顺手把版本标记写上（重建在启动时、先于本进程的
+    // 任何写入，所以不会把新旧向量混着标成"现在的"）。
+    markIndexCurrent(db);
+}
+
+/// 库里的向量是不是按现在的嵌入算法算的（embedding.ALGO_VERSION）。向量特性
+/// 不可用 / 表刚建（空的）→ true，不必重建。
+///
+/// 2026-12-11 审查：嵌入的分词 2026-12-10 改过（认中文标点、不再截断），老库
+/// 里的行向量还是旧算法算的——新算的查询向量和它们不是同一套特征，`knn` 的
+/// 余弦不可比（实测同一对文本新旧混算是 0.59，新对新是 0.63）。
+pub fn indexIsCurrent(db: *database.Database) bool {
+    if (!db.vec_ready) return true;
+    if (c.sqlite3_exec(db.db, META_SQL, null, null, null) != c.SQLITE_OK) return true;
+    var stmt: ?*c.sqlite3_stmt = null;
+    const sql = "SELECT value FROM vec_meta WHERE key = 'algo'";
+    if (c.sqlite3_prepare_v2(db.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return true;
+    defer _ = c.sqlite3_finalize(stmt);
+    if (c.sqlite3_step(stmt) != c.SQLITE_ROW) {
+        // 还没有版本标记：表是空的才算对版（老库建过向量却没有标记 → 重建）。
+        return countIndexed(db) == 0;
+    }
+    const text = c.sqlite3_column_text(stmt, 0) orelse return false;
+    return std.mem.eql(u8, std.mem.sliceTo(text, 0), embedding.ALGO_VERSION);
+}
+
+fn countIndexed(db: *database.Database) usize {
+    var stmt: ?*c.sqlite3_stmt = null;
+    const sql = "SELECT COUNT(*) FROM vec_memories";
+    if (c.sqlite3_prepare_v2(db.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return 0;
+    defer _ = c.sqlite3_finalize(stmt);
+    if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return 0;
+    return @intCast(c.sqlite3_column_int64(stmt, 0));
+}
+
+/// 清空向量表（重建的第一步；行向量随后由调用方逐条重写）。
+pub fn clearIndex(db: *database.Database) void {
+    if (!ensureTable(db)) return;
+    _ = c.sqlite3_exec(db.db, "DELETE FROM vec_memories", null, null, null);
+}
+
+/// 记下"这张表是按现在的算法建的"。
+pub fn markIndexCurrent(db: *database.Database) void {
+    if (!ensureTable(db)) return;
+    if (c.sqlite3_exec(db.db, META_SQL, null, null, null) != c.SQLITE_OK) return;
+    const sql = "INSERT OR REPLACE INTO vec_meta(key, value) VALUES ('algo', ?)";
+    var stmt: ?*c.sqlite3_stmt = null;
+    if (c.sqlite3_prepare_v2(db.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return;
+    defer _ = c.sqlite3_finalize(stmt);
+    _ = c.sqlite3_bind_text(stmt, 1, embedding.ALGO_VERSION.ptr, @intCast(embedding.ALGO_VERSION.len), c.SQLITE_STATIC);
+    _ = c.sqlite3_step(stmt);
 }
 
 /// 语义查重：库中已有与 content 足够相似的记忆 → true。
@@ -87,7 +141,94 @@ pub fn forgetMemory(db: *database.Database, id: [16]u8) void {
     _ = c.sqlite3_step(stmt);
 }
 
+/// 向量索引的一条近邻。
+pub const Hit = struct { id: [16]u8, cosine: f32 };
+
+/// 读向量索引（2026-12-11：此前只写不读）：与 `content` 词面最近的至多
+/// `out.len` 条，余弦降序。返回写进了几条；向量特性不可用 / 查询失败 → 0。
+/// 用途：`/memory search` 的"相近"一栏——不含关键字、但用词相近的记忆
+/// （「打招呼」带出「只打招呼时等指令」）。模型侧的 MemorySearch 读的是内存
+/// 快照、在进程内算同一套向量（工具线程不能碰库）；只有主线程的调用方
+/// 走这里。 vec0 的 distance = 1 - cosine。
+pub fn knn(db: *database.Database, content: []const u8, out: []Hit) usize {
+    if (out.len == 0 or !ensureTable(db)) return 0;
+    var vec: [embedding.DIMS]f32 = undefined;
+    embedding.embedInto(&vec, content);
+    const q_sql = "SELECT memory_id, distance FROM vec_memories WHERE embedding MATCH ? AND k = ?";
+    var stmt: ?*c.sqlite3_stmt = null;
+    if (c.sqlite3_prepare_v2(db.db, q_sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return 0;
+    defer _ = c.sqlite3_finalize(stmt);
+    const bytes = std.mem.sliceAsBytes(&vec);
+    _ = c.sqlite3_bind_blob(stmt, 1, bytes.ptr, @intCast(bytes.len), c.SQLITE_STATIC);
+    _ = c.sqlite3_bind_int64(stmt, 2, @intCast(out.len));
+    var n: usize = 0;
+    while (n < out.len and c.sqlite3_step(stmt) == c.SQLITE_ROW) {
+        const txt = c.sqlite3_column_text(stmt, 0) orelse continue;
+        const hex = std.mem.sliceTo(txt, 0);
+        if (hex.len != 32) continue;
+        var id: [16]u8 = undefined;
+        var ok = true;
+        for (&id, 0..) |*b, i| {
+            const hi = hexVal(hex[i * 2]) catch {
+                ok = false;
+                break;
+            };
+            const lo = hexVal(hex[i * 2 + 1]) catch {
+                ok = false;
+                break;
+            };
+            b.* = (hi << 4) | lo;
+        }
+        if (!ok) continue;
+        const dist: f32 = @floatCast(c.sqlite3_column_double(stmt, 1));
+        out[n] = .{ .id = id, .cosine = 1.0 - dist };
+        n += 1;
+    }
+    return n;
+}
+
+fn hexVal(ch: u8) !u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => error.InvalidHex,
+    };
+}
+
 // ──── Tests：真库 + 真扩展 ────
+
+test "vec_dedup: knn reads the index back — nearest first, forget removes, empty table yields nothing (2026-12-11)" {
+    const alloc = std.testing.allocator;
+    var pbuf: [128]u8 = undefined;
+    const db_path = try std.mem.print(&pbuf, "/tmp/ziv_vec_knn_test_{d}.db", .{@import("../util/time.zig").nowMillis()});
+    var db = try database.Database.init(alloc, db_path);
+    defer db.deinit();
+    try std.testing.expect(db.vec_ready);
+
+    var hits: [4]Hit = undefined;
+    try std.testing.expectEqual(@as(usize, 0), knn(&db, "随便查点什么", &hits)); // 空表
+
+    const id_greet = [_]u8{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    const id_wal = [_]u8{ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 };
+    const id_quick = [_]u8{ 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 };
+    indexMemory(&db, id_greet, "用户只是打招呼时不要接着写项目，必须等待明确的任务指令");
+    indexMemory(&db, id_wal, "数据库统一用 WAL 模式，不要改成 delete 模式");
+    indexMemory(&db, id_quick, "quicksort 的最坏复杂度是 n 方");
+
+    const n = knn(&db, "打招呼", &hits);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(id_greet, hits[0].id); // 最近的第一
+    try std.testing.expect(hits[0].cosine > hits[1].cosine and hits[1].cosine >= hits[2].cosine);
+    // k 比表里的条数小：只返回 k 条。
+    var two: [2]Hit = undefined;
+    try std.testing.expectEqual(@as(usize, 2), knn(&db, "WAL 模式", &two));
+    try std.testing.expectEqual(id_wal, two[0].id);
+    // 删掉之后再查：没有了。
+    forgetMemory(&db, id_greet);
+    try std.testing.expectEqual(@as(usize, 2), knn(&db, "打招呼", &hits));
+    try std.testing.expect(hits[0].id[0] != 1);
+}
 
 test "vec_dedup: paraphrase detected, distinct not, degrade safe" {
     const alloc = std.testing.allocator;
