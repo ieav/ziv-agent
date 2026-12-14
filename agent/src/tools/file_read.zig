@@ -132,6 +132,11 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     const st: ?std.Io.Dir.Stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch null;
 
     const contents = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, alloc, std.Io.Limit.limited(max_size)) catch |err| {
+        // 超过整读上限：说清楚出路（分页读是流式的，不受这个上限约束）。
+        if (err == error.StreamTooLong) {
+            const msg = alloc.print("File '{s}' is larger than the whole-read cap ({d} KiB) — read it in pages with offset/limit (e.g. offset=1, limit=500), or search it with Grep", .{ path, max_size / 1024 }) catch return error.OutOfMemory;
+            return registry.ToolResult{ .output = msg, .is_error = true };
+        }
         const msg = alloc.print("Failed to read '{s}': {}", .{ path, err }) catch return error.OutOfMemory;
         return registry.ToolResult{ .output = msg, .is_error = true };
     };
@@ -145,8 +150,10 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     }
 
     // P6: deposit the successful read into the code index (before the raw
-    // buffer is freed) — literal Grep queries then serve from .ziv/index.db
-    // instead of spawning rg. Best-effort: index failure never fails the read.
+    // buffer is freed) — the per-question code-context block (buildContextBlock)
+    // is selected from it. Grep does NOT read this index (2026-12-15: it only
+    // knows files that went through FileRead, see code_index.zig's header).
+    // Best-effort: index failure never fails the read.
     if (st) |s| {
         code_index.upsertFile(alloc, io, path, @intCast(s.mtime.nanoseconds), @intCast(s.size), contents);
     }
@@ -229,33 +236,184 @@ fn getIntField(input: std.json.Value, key: []const u8) ?usize {
 /// shared byte cap (fix #2): past it the same continuation marker fires,
 /// so an oversized slice request degrades honestly instead of feeding
 /// the history layer a silent cut.
+///
+/// 2026-12-15 起是**流式**的：边读边数行，只把要的那一段收进内存。此前先
+/// 整文件 `readFileAlloc`（上限 1 MiB）再切片——≥1 MiB 的文件即使显式给了
+/// offset/limit 也读不出来（大日志、生成代码、锁文件完全没法分页读）。总行数
+/// 仍报真实的：收完这一段后继续扫到文件末尾数换行（最多再扫 64 MiB，再大的
+/// 文件如实说「未扫描」）。
 fn readSlice(alloc: std.mem.Allocator, io: std.Io, path: []const u8, opt_offset: ?usize, opt_limit: ?usize, max_size: usize) !registry.ToolResult {
+    _ = max_size;
     const start_line: usize = if (opt_offset) |o| @max(o, 1) else 1;
-    const contents = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, alloc, std.Io.Limit.limited(max_size)) catch |err| {
-        const msg = alloc.print("Failed to read '{s}': {}", .{ path, err }) catch return error.OutOfMemory;
+    const limit: usize = opt_limit orelse std.math.maxInt(usize);
+
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        const msg = try alloc.print("Failed to read '{s}': {}", .{ path, err });
         return registry.ToolResult{ .output = msg, .is_error = true };
     };
-    defer alloc.free(contents);
-    if (looksBinary(contents)) {
-        const msg = try alloc.print("Binary file ({d} bytes): {s} — not readable as text. Locate content with Grep, or extract strings via Bash: strings {s}", .{ contents.len, path, path });
+    defer f.close(io);
+    const size: u64 = blk: {
+        const st = f.stat(io) catch break :blk 0;
+        break :blk st.size;
+    };
+
+    var rbuf: [16 * 1024]u8 = undefined;
+    var fr = f.reader(io, &rbuf);
+    const r = &fr.interface;
+    var chunk: [16 * 1024]u8 = undefined;
+
+    // 文件头 8 KiB + 收到的这一段，一起做二进制嗅探（只看这两处）。
+    var head: [8192]u8 = undefined;
+    var head_len: usize = 0;
+    var slice: std.ArrayList(u8) = .empty;
+    defer slice.deinit(alloc);
+    // 收段的字节帽留足余量：真正的每行截断规则交给下面按 SLICE_BYTE_CAP 判。
+    const slice_cap: usize = SLICE_BYTE_CAP * 2 + 16 * 1024;
+
+    var at_line_start = true;
+    var line_no: usize = 0; // 已经开始的行数（1 起）
+    var capturing = start_line == 1;
+    var done = false;
+    var lines_captured: usize = 0;
+    var slice_cut = false; // 这一段在字节帽处被截（末尾可能有半行）
+    // done 之后剩下的字节只为数总行数。
+    var rest_first_line: usize = 0; // 余下部分的第一个行号
+    var rest_bytes: usize = 0;
+    var rest_newlines: usize = 0;
+    var rest_tail_open = false; // 余下部分最后一个字节不是换行
+    const rest_scan_cap: usize = 64 * 1024 * 1024;
+
+    // 余下部分的字节累计：换行数、字节数、最后一个字节是不是换行。
+    const countRest = struct {
+        fn tally(bytes: []const u8, nls: *usize, total: *usize, tail: *bool) void {
+            nls.* += std.mem.count(u8, bytes, "\n");
+            total.* += bytes.len;
+            if (bytes.len > 0) tail.* = bytes[bytes.len - 1] != '\n';
+        }
+    }.tally;
+
+    while (true) {
+        const n = r.readSliceShort(&chunk) catch |err| {
+            const msg = try alloc.print("Failed to read '{s}': {}", .{ path, err });
+            return registry.ToolResult{ .output = msg, .is_error = true };
+        };
+        if (n == 0) break;
+        if (head_len < head.len) {
+            const take = @min(n, head.len - head_len);
+            @memcpy(head[head_len .. head_len + take], chunk[0..take]);
+            head_len += take;
+        }
+        if (done) {
+            countRest(chunk[0..n], &rest_newlines, &rest_bytes, &rest_tail_open);
+            if (rest_bytes > rest_scan_cap) break; // 太大了：总行数如实报「未扫描」
+            continue;
+        }
+        var stopped_at: ?usize = null; // done 发生在这个字节上
+        for (chunk[0..n], 0..) |c, bi| {
+            if (at_line_start) {
+                at_line_start = false;
+                line_no += 1;
+                if (line_no >= start_line) {
+                    if (lines_captured >= limit) {
+                        // 这一行的前一行就是最后要的一行：它已经收完了。
+                        capturing = false;
+                        done = true;
+                        rest_first_line = line_no;
+                        stopped_at = bi;
+                        break;
+                    }
+                    capturing = true;
+                }
+            }
+            if (capturing) {
+                if (slice.items.len >= slice_cap) {
+                    slice_cut = true;
+                    capturing = false;
+                    done = true;
+                    // 字节帽：这一行没收完，丢掉它的开头（下面裁到最后一个换行）。
+                    rest_first_line = line_no + 1;
+                    stopped_at = bi;
+                    break;
+                }
+                slice.append(alloc, c) catch {
+                    const msg = try alloc.print("Failed to read '{s}': OutOfMemory", .{path});
+                    return registry.ToolResult{ .output = msg, .is_error = true };
+                };
+            }
+            if (c == '\n') {
+                at_line_start = true;
+                if (capturing) {
+                    lines_captured += 1;
+                    if (lines_captured >= limit) {
+                        capturing = false;
+                        done = true;
+                        rest_first_line = line_no + 1;
+                        stopped_at = bi;
+                        break;
+                    }
+                }
+            }
+        }
+        if (done) {
+            if (stopped_at) |bi| {
+                // 这一字节属于收下的段；它之后的才算余下。
+                if (bi + 1 < n) countRest(chunk[bi + 1 .. n], &rest_newlines, &rest_bytes, &rest_tail_open);
+            }
+        }
+    }
+    if (slice_cut) {
+        // 末尾的半行不要（截断必须落在行边界上）。
+        if (std.mem.lastIndexOfScalar(u8, slice.items, '\n')) |nl| {
+            slice.shrinkRetainingCapacity(nl + 1);
+        }
+    }
+    if (looksBinary(head[0..head_len]) or looksBinary(slice.items)) {
+        const msg = try alloc.print("Binary file ({d} bytes): {s} — not readable as text. Locate content with Grep, or extract strings via Bash: strings {s}", .{ size, path, path });
         return registry.ToolResult{ .output = msg, .is_error = true };
     }
 
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
     const pw = &aw.writer;
-    const limit: usize = opt_limit orelse std.math.maxInt(usize);
-    const capped = writeCappedLines(&aw, contents, start_line, limit, SLICE_BYTE_CAP);
-    const total_lines = capped.total;
-    const shown = capped.shown;
-    // B5：切片读同样登记（同一 path 去重、行数更新）。
-    noteFileRead(path, total_lines);
-    if (start_line > total_lines) {
-        const msg = try alloc.print("offset {d} is past the end of the file (it has {d} lines)", .{ start_line, total_lines });
+    // 总行数：没收完就到 EOF → line_no；提前停了 → 余下部分的首行号 + 余下
+    // 部分的换行数（±末行有无换行）。余下部分超过扫描帽 → null（如实说未扫描）。
+    var total_lines: ?usize = null;
+    if (!done) {
+        total_lines = line_no;
+    } else if (rest_bytes <= rest_scan_cap) {
+        if (rest_bytes == 0) {
+            total_lines = rest_first_line - 1;
+        } else {
+            total_lines = rest_first_line + rest_newlines - 1 + @intFromBool(rest_tail_open);
+        }
+    }
+
+    // 与 writeCappedLines 同一排版与同一逐行截断规则（行号是文件里的绝对行号）。
+    var shown: usize = 0;
+    var line_num: usize = start_line;
+    var it = std.mem.splitSequence(u8, slice.items, "\n");
+    while (it.next()) |line| : (line_num += 1) {
+        // 末尾换行之后的空段是切分产物，不是一行（空段同理——offset 越过文件
+        // 末尾时 slice 为空，不能凭空印出一个空行来）。
+        if (line.len == 0 and it.rest().len == 0) break;
+        if (shown >= limit) break;
+        if (shown > 0 and aw.written().len + line.len + 16 > SLICE_BYTE_CAP) break;
+        pw.print("{d:6}\t{s}\n", .{ line_num, line }) catch break;
+        shown += 1;
+    }
+    const total_known = total_lines orelse 0;
+    noteFileRead(path, total_known);
+    if (shown == 0 and (total_lines != null and start_line > total_lines.?)) {
+        const msg = try alloc.print("offset {d} is past the end of the file (it has {d} lines)", .{ start_line, total_lines.? });
         return registry.ToolResult{ .output = msg, .is_error = true };
     }
-    if (start_line + shown <= total_lines and shown > 0) {
-        pw.print("(showing lines {d}-{d} of {d}; pass offset={d} to continue)", .{ start_line, start_line + shown - 1, total_lines, start_line + shown }) catch {};
+    if (shown > 0) {
+        const reached_end = total_lines != null and start_line + shown > total_lines.?;
+        if (total_lines == null) {
+            pw.print("(showing lines {d}-{d}; the file is larger than the scan cap — pass offset={d} to continue)", .{ start_line, start_line + shown - 1, start_line + shown }) catch {};
+        } else if (!reached_end) {
+            pw.print("(showing lines {d}-{d} of {d}; pass offset={d} to continue)", .{ start_line, start_line + shown - 1, total_lines.?, start_line + shown }) catch {};
+        }
     }
     var formatted = aw.toArrayList();
     return registry.ToolResult{ .output = try formatted.toOwnedSlice(alloc) };
@@ -478,4 +636,69 @@ test "FileRead formats with line numbers and caches repeats" {
     defer alloc.free(r2.output);
     try std.testing.expect(std.mem.indexOf(u8, r2.output, "gamma") != null);
     try std.testing.expect(std.mem.indexOf(u8, r2.output, "alpha") == null);
+}
+
+test "FileRead offset/limit pages through a file larger than the 1 MiB read cap (2026-12-15)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    defer code_index.closeGlobal();
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    file_cache.globalInit(std.testing.allocator);
+    defer file_cache.deinitGlobal();
+    // 工具入参的 JSON 对象放 arena（执行结果 r*.output 才是逐个释放的）。
+    var jarena = std.heap.ArenaAllocator.init(alloc);
+    defer jarena.deinit();
+    const ja = jarena.allocator();
+
+    const tmp = "/tmp/ziv_fileread_big_test.txt";
+    // 30,000 行 × 60 字节 ≈ 1.8 MiB：超过整读上限；最后一行不带换行。
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var i: usize = 1;
+    while (i <= 30_000) : (i += 1) {
+        if (i < 30_000) try body.print(alloc, "row {d:0>6} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", .{i}) else try body.print(alloc, "row {d:0>6} LAST-LINE-WITHOUT-NEWLINE", .{i});
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = body.items });
+    defer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+
+    const mk = struct {
+        fn call(a: std.mem.Allocator, offset: ?i64, limit: ?i64) std.json.Value {
+            var obj: std.json.ObjectMap = .empty;
+            obj.put(a, "path", .{ .string = "/tmp/ziv_fileread_big_test.txt" }) catch unreachable;
+            if (offset) |o| obj.put(a, "offset", .{ .integer = o }) catch unreachable;
+            if (limit) |l| obj.put(a, "limit", .{ .integer = l }) catch unreachable;
+            return .{ .object = obj };
+        }
+    }.call;
+
+    // 整读（不带 offset/limit）：超过 1 MiB → 明确报错并指路，不是裸的 StreamTooLong。
+    const r0 = try execute(alloc, mk(ja, null, null), io);
+    defer alloc.free(r0.output);
+    try std.testing.expect(r0.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, r0.output, "offset") != null);
+
+    // 分页读得出：中间一段，行号是绝对行号，总行数如实。
+    const r1 = try execute(alloc, mk(ja, 29_995, 3), io);
+    defer alloc.free(r1.output);
+    try std.testing.expect(!r1.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, r1.output, " 29995\trow 029995") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r1.output, " 29997\trow 029997") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r1.output, " 29998\t") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r1.output, "of 30000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r1.output, "offset=29998 to continue") != null);
+
+    // 最后三行（末行无换行）：读到文件末尾，不带续读标记。
+    const r2 = try execute(alloc, mk(ja, 29_998, null), io);
+    defer alloc.free(r2.output);
+    try std.testing.expect(!r2.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, r2.output, " 30000\trow 030000 LAST-LINE-WITHOUT-NEWLINE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r2.output, "to continue") == null);
+
+    // 越过末尾：报错点名真实行数。
+    const r3 = try execute(alloc, mk(ja, 30_001, null), io);
+    defer alloc.free(r3.output);
+    try std.testing.expect(r3.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, r3.output, "it has 30000 lines") != null);
 }

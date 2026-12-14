@@ -7,7 +7,6 @@
 const std = @import("std");
 const registry = @import("registry.zig");
 const ripgrep = @import("../util/ripgrep.zig");
-const code_index = @import("../knowledge/code_index.zig");
 
 /// context 参数的上限（每侧行数）。
 const max_context: usize = 50;
@@ -16,8 +15,8 @@ const context_budget: usize = 20 * 1024;
 /// 为取上下文而读入的文件上限（与 FileRead 的 1 MiB 同口径）。
 const context_read_cap: usize = 1024 * 1024;
 
-/// 一条命中：路径、行号（1 起）、命中行文本。切片全部借用（索引结果的
-/// 归调用方释放；rg 结果归 freeResult）——render 只读。
+/// 一条命中：路径、行号（1 起）、命中行文本。切片全部借用（归 rg 的
+/// freeResult 释放）——render 只读。
 const Hit = struct { path: []const u8, line: usize, text: []const u8 };
 
 pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anyerror!registry.ToolResult {
@@ -27,26 +26,9 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     const max_results: u32 = @intCast(registry.getIntField(input, "maxResults") orelse 100);
     const context: usize = @intCast(@min(registry.getIntField(input, "context") orelse 0, max_context));
 
-    // P6 dual-path: a PLAIN LITERAL pattern can be served by the code
-    // index (FTS is keyword, not regex) — no rg spawn at all. Any stale hit
-    // (file changed since it was indexed) forces the real scan below.
-    if (code_index.isLiteralPattern(pattern)) {
-        const r = code_index.queryLiteral(alloc, io, pattern, path, max_results);
-        var served = r.stats.served_from_index;
-        defer {
-            for (r.matches) |*m| code_index.freeMatch(alloc, m.*);
-            if (r.matches.len > 0) alloc.free(r.matches);
-        }
-        if (served) {
-            // 命中切片归 r.matches 所有——在 defer 释放之前就地渲染。
-            const hits = try alloc.alloc(Hit, r.matches.len);
-            defer alloc.free(hits);
-            for (r.matches, 0..) |m, i| hits[i] = .{ .path = m.path, .line = m.lineno, .text = m.body };
-            return render(alloc, io, hits, context, false, "\x1b[2m[…索引命中 — .ziv/index.db]\x1b[0m\n");
-        }
-        _ = &served;
-    }
-
+    // 全仓搜索一律交给 rg / grep（2026-12-15）。此前「字面量模式先查代码索引、
+    // 命中就不再跑 rg」——索引只收得到经 FileRead 读过的文件，读过 a.zig 之后
+    // 搜全仓永远只返回 a.zig，其余文件的命中静默漏掉（见 code_index 文件头）。
     const search_result = ripgrep.search(alloc, pattern, path, io) catch |err| switch (err) {
         error.NoSearchBackend => return registry.ToolResult{
             .output = alloc.dupe(u8, "Error: neither rg nor grep is available on PATH") catch "",
@@ -63,11 +45,22 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     };
 
     defer ripgrep.freeResult(alloc, search_result);
+    // rg / grep 自己失败（正则语法错、`-` 开头的参数被当成选项、路径不存在）：
+    // 此前被吞成 "No matches found."——写错的正则看起来像没有结果。
+    if (search_result.failed) {
+        return registry.ToolResult{
+            .output = try alloc.print("Error: search failed: {s} (pattern: {s}; path: {s})", .{ search_result.error_detail orelse "unknown error", pattern, path }),
+            .is_error = true,
+        };
+    }
     const n = @min(search_result.matches.len, max_results);
     const hits = try alloc.alloc(Hit, n);
     defer alloc.free(hits);
     for (search_result.matches[0..n], 0..) |m, i| hits[i] = .{ .path = m.file_path, .line = m.line_number, .text = m.line_content };
-    return render(alloc, io, hits, context, search_result.truncated, null);
+    // 命中被 maxResults 截掉同样要带截断提示（此前只有后端在 500 条处停
+    // 才标 truncated，模型不知道结果不全）。
+    const truncated = search_result.truncated or search_result.matches.len > n;
+    return render(alloc, io, hits, context, truncated, null);
 }
 
 /// 渲染：context == 0 → 每条一行 `path:line: text`；否则在字节预算内每条

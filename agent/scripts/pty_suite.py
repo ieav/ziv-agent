@@ -542,35 +542,52 @@ def s9_error_selector():
 
 
 def s10_code_index():
-    """P6 dual-path: FileRead deposits a file into .ziv/index.db, a LITERAL
-    Grep is then served from the index (marker line, no rg spawn), and a
-    regex pattern still goes to the real scan (no index marker)."""
+    """P6 (contract changed 2026-12-15): FileRead still deposits into
+    .ziv/index.db, but Grep NEVER answers from it. The index only knows the
+    files that went through FileRead — the old literal shortcut answered a
+    whole-repo search from those few files (read a.zig, then Grep returned
+    a.zig only; hits in every unread file were silently dropped). Now a
+    literal Grep must return the hit in the file that was never read, and
+    the "索引命中" marker is gone. Also: a pattern starting with "-" is a
+    pattern (not an option), and a bad regex is an error (not "No matches")."""
     d = tempfile.mkdtemp(prefix="ziv-p6-")
     try:
-        marker_file = os.path.join(d, "indexed_file.zig")
-        with open(marker_file, "w") as f:
-            f.write("const UNIQUE_ZIV_TOKEN_77 = 42;\n")
+        read_file = os.path.join(d, "indexed_file.zig")
+        with open(read_file, "w") as f:
+            f.write("const UNIQUE_ZIV_TOKEN_77 = 42;\nconst DASHTOK = 1;  // uses --verbose-flag\n")
+        unread_file = os.path.join(d, "never_read.zig")
+        with open(unread_file, "w") as f:
+            f.write("// UNIQUE_ZIV_TOKEN_77 is referenced here too\n")
         z = ZivSession(reuse_dir=d)
         try:
             z.wait_prompt()
-            # 1. FileRead deposits the file into the code index.
-            z.send(f'/run FileRead {{"path":"{marker_file}"}}\n')
+            # 1. FileRead deposits ONLY the first file into the code index.
+            z.send(f'/run FileRead {{"path":"{read_file}"}}\n')
             z.read_until("UNIQUE_ZIV_TOKEN_77", 15)
-            # 2. Literal Grep — must serve from the index.
-            z.send('/run Grep {"pattern":"UNIQUE_ZIV_TOKEN_77","path":"."}\n')
-            out = z.read_until("索引命中", 15)
-            if marker_file not in out:
-                raise Fail("index hit did not carry the file path")
-            # 3. Regex pattern — real scan, no index marker in THIS response.
+            z.drain(0.5)
             z.clear_buf()
-            z.send('/run Grep {"pattern":"UNIQUE_ZIV.*77","path":"."}\n')
-            out2 = z.read_until("UNIQUE_ZIV_TOKEN_77", 15)
-            # The marker line may appear from the match itself; the INDEX
-            # tag must NOT be in this second response.
-            if "索引命中" in out2:
-                raise Fail("regex query was served from the index (must real-scan)")
+            # 2. Literal Grep over the whole dir — the never-read file's hit
+            #    must come back (old binary: served from the index, only
+            #    indexed_file.zig), and no index marker.
+            z.send('/run Grep {"pattern":"UNIQUE_ZIV_TOKEN_77","path":"."}\n')
+            out = z.read_until("never_read.zig", 15)
+            z.drain(0.5)
+            if "索引命中" in z.buf.decode("utf-8", "replace"):
+                raise Fail("Grep was served from the code index (must real-scan)")
+            # 3. A pattern that starts with "-" is a pattern, not an option.
+            z.clear_buf()
+            z.send('/run Grep {"pattern":"--verbose-flag","path":"."}\n')
+            z.read_until("indexed_file.zig", 15)
+            z.drain(0.4)
+            # 4. A syntactically broken regex is an ERROR — not "No matches".
+            z.clear_buf()
+            z.send('/run Grep {"pattern":"(unclosed","path":"."}\n')
+            err_out = z.read_until("search failed", 15)
+            if "No matches found" in err_out:
+                raise Fail("a broken regex was reported as no matches")
+            z.drain(0.4)
             quit_and_wait(z)
-            return "FileRead→index→literal Grep served, regex real-scans ✓"
+            return "Grep real-scans: unread file's hit returned, no index marker; '-' pattern searched; bad regex errors ✓"
         finally:
             z.close()
     finally:

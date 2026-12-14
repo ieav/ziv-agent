@@ -1,11 +1,17 @@
 //! Code index — P6's retrieval layer. `.ziv/index.db` holds an FTS5 index
 //! over file CONTENTS (line-granular rows); FileRead deposits successful
-//! reads into it, literal-pattern Grep queries try it before shelling out
-//! to rg (regex always goes to rg — FTS is keyword, not regex).
+//! reads into it, and buildContextBlock (below) turns the user's question
+//! into a few relevant snippets for the request tail.
+//!
+//! **Grep 不走这份索引**（2026-12-15）。它只收得到经 FileRead 读过的文件，
+//! 此前「字面量模式 + 索引里命中 ≥1 条且未过期 → 直接返回、不再跑 rg」的
+//! 捷径等于用读过的那几个文件冒充全仓：读过 a.zig 之后搜一个只在 b.zig 出现
+//! 的词，永远只返回 a.zig。索引不知道自己漏了什么，覆盖完整性无从判断，
+//! 所以字面量查询这一路连同 queryLiteral / queryFrom 一并删除；全仓搜索
+//! 一律交给 rg。buildContextBlock 留下——它本来就是「相关性 top-k」。
 //!
 //! Freshness: every file row carries mtime+size; a stale-or-missing entry
-//! means the index cannot serve that file. Queries only answer from
-//! all-fresh hits — any stale hit forces the caller's real-scan fallback.
+//! never serves a snippet (the snippet is dropped, not answered stale).
 //!
 //! Threading: tools run on the pool while the REPL lives on main — every
 //! entry point serializes on a module Io mutex (same contract as
@@ -20,20 +26,6 @@ const database_mod = @import("../storage/database.zig");
 const util_time = @import("../util/time.zig");
 const logger = @import("../util/log.zig");
 const fs_ops = @import("../util/fs_ops.zig");
-
-pub const QueryResult = struct { matches: []Match, stats: QueryStats };
-
-pub const Match = struct {
-    path: []u8,
-    lineno: u32,
-    body: []u8,
-};
-
-pub const QueryStats = struct {
-    served_from_index: bool = false,
-    stale_hits: usize = 0,
-    matches: usize = 0,
-};
 
 /// One shared connection per process, opened lazily on first use (tools
 /// may run before the REPL wires anything). Null = index unavailable
@@ -90,29 +82,6 @@ pub fn closeGlobal() void {
     if (global_conn) |*db| db.deinit();
     global_conn = null;
     global_failed = false;
-}
-
-/// True when the pattern is a plain literal (no regex metacharacters) —
-/// only those can be served by the keyword index.
-pub fn isLiteralPattern(pattern: []const u8) bool {
-    if (pattern.len == 0) return false;
-    for (pattern) |ch| {
-        switch (ch) {
-            '.', '*', '[', ']', '(', ')', '{', '}', '+', '?', '|', '^', '$', '\\' => return false,
-            else => {},
-        }
-    }
-    return true;
-}
-
-/// FTS5 MATCH syntax escapes quotes; a literal pattern is quoted as a
-/// phrase so multi-word patterns match the phrase, and terms also match
-/// individually via the prefix query below.
-fn matchExpr(alloc: std.mem.Allocator, pattern: []const u8) ?[]u8 {
-    // Skip patterns with embedded quotes (rare in code search; avoid
-    // escaping bugs entirely).
-    if (std.mem.indexOfScalar(u8, pattern, '"') != null) return null;
-    return alloc.print("\"{s}\"", .{pattern}) catch null;
 }
 
 /// Deposit a successful full read. `contents` is the RAW file text.
@@ -196,75 +165,6 @@ pub fn upsertInto(alloc: std.mem.Allocator, db: *database_mod.Database, path: []
     } else {
         db.exec("ROLLBACK") catch {};
     }
-}
-
-/// Literal search over the index, restricted to `path_prefix`.
-/// Only ALL-FRESH results count: a stale file's hits are reported in
-/// stats.stale_hits and must force the caller's real-scan fallback.
-pub fn queryLiteral(alloc: std.mem.Allocator, io: std.Io, pattern: []const u8, path_prefix: []const u8, limit: usize) QueryResult {
-    global_mu.lockUncancelable(io);
-    defer global_mu.unlock(io);
-    const db = conn(alloc) orelse return .{ .matches = &.{}, .stats = .{} };
-    return queryFrom(alloc, io, db, pattern, path_prefix, limit);
-}
-
-/// Core (test-injectable): query against an explicit connection. Freshness
-/// still stats the real files on disk (that IS the mtime policy).
-pub fn queryFrom(alloc: std.mem.Allocator, io: std.Io, db: *database_mod.Database, pattern: []const u8, path_prefix: []const u8, limit: usize) QueryResult {
-
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    const expr = matchExpr(a, pattern) orelse return .{ .matches = &.{}, .stats = .{} };
-    const qprefix = database_mod.Database.quoteString(a, if (path_prefix.len == 0 or std.mem.eql(u8, path_prefix, ".")) "%" else tryPrefix(a, path_prefix)) catch return .{ .matches = &.{}, .stats = .{} };
-
-    var out: std.ArrayList(Match) = .empty;
-    errdefer {
-        for (out.items) |*m| freeMatch(alloc, m.*);
-        out.deinit(alloc);
-    }
-    var stats = QueryStats{};
-
-    const sql = a.print(
-        // NOTE: the FTS5 table must NOT be aliased — `l MATCH ...` fails to
-        // prepare on this sqlite build (bisected live); the bare table name
-        // is the only working MATCH LHS here.
-        "SELECT code_lines.path, code_lines.lineno, code_lines.body, f.mtime_ns, f.size FROM code_lines " ++
-            "JOIN code_files f ON f.path = code_lines.path " ++
-            "WHERE code_lines MATCH {s} AND code_lines.path LIKE {s} ORDER BY code_lines.path, code_lines.lineno LIMIT {d}",
-        .{ expr, qprefix, limit * 2 },
-    ) catch return .{ .matches = &.{}, .stats = .{} };
-    var st = database_mod.Statement.prepare(a, db, sql) catch return .{ .matches = &.{}, .stats = .{} };
-    defer st.finalize();
-    while (st.step() catch false) {
-        const p = st.columnText(0);
-        if (!freshOnDisk(io, p, st.columnInt64(3), st.columnInt64(4))) {
-            stats.stale_hits += 1;
-            continue;
-        }
-        if (out.items.len >= limit) continue;
-        const mp = alloc.dupe(u8, p) catch continue;
-        const mb = alloc.dupe(u8, st.columnText(2)) catch {
-            alloc.free(mp);
-            continue;
-        };
-        out.append(alloc, .{ .path = mp, .lineno = @intCast(st.columnInt64(1)), .body = mb }) catch {
-            alloc.free(mp);
-            alloc.free(mb);
-            continue;
-        };
-    }
-    stats.matches = out.items.len;
-    stats.served_from_index = stats.stale_hits == 0 and out.items.len > 0;
-    const owned = out.toOwnedSlice(alloc) catch return .{ .matches = &.{}, .stats = stats };
-    return .{ .matches = owned, .stats = stats };
-}
-
-/// LIKE prefix with % suffix; "./src" and "src" both work.
-fn tryPrefix(a: std.mem.Allocator, prefix: []const u8) []const u8 {
-    const trimmed = std.mem.trimEnd(u8, std.mem.trimStart(u8, prefix, "."), "/");
-    return a.print("{s}%", .{trimmed}) catch "%";
 }
 
 fn freshOnDisk(io: std.Io, path: []const u8, mtime_ns: i64, size: i64) bool {
@@ -383,97 +283,54 @@ fn isStopword(w: []const u8) bool {
     return false;
 }
 
-pub fn freeMatch(alloc: std.mem.Allocator, m: Match) void {
-    alloc.free(m.path);
-    alloc.free(m.body);
-}
 
 // ── tests ────────────────────────────────────────────────────────────
 
-test "isLiteralPattern separates plain words from regex" {
-    try std.testing.expect(isLiteralPattern("hybridSplit"));
-    try std.testing.expect(isLiteralPattern("pub fn"));
-    try std.testing.expect(!isLiteralPattern("foo.*bar"));
-    // "<" is NOT a regex metachar — rg (and the index) treats Vec< literally.
-    try std.testing.expect(isLiteralPattern("Vec<"));
-    try std.testing.expect(!isLiteralPattern("a|b"));
-    try std.testing.expect(!isLiteralPattern("^anchor"));
-    try std.testing.expect(!isLiteralPattern(""));
-}
-
-test "upsert + query + mtime staleness (roadmap acceptance)" {
-    const alloc = std.testing.allocator;
-    // The global index opens .ziv/index.db in CWD — tests run from the
-    // repo root, so use a scratch subdir cwd? The connection is global and
-    // path-fixed; instead this test exercises the freshness predicate and
-    // pattern logic directly. Full-stack index behavior is covered by the
-    // pty-level flow (FileRead deposits, Grep serves).
-    try std.testing.expect(isLiteralPattern("code_index"));
-    // matchExpr quoting.
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const expr = matchExpr(arena.allocator(), "pub fn").?;
-    try std.testing.expectEqualStrings("\"pub fn\"", expr);
-    try std.testing.expect(matchExpr(arena.allocator(), "has \"quote\"") == null);
-}
-
-test "upsert/query/staleness against a real index db (roadmap acceptance)" {
+test "upsertInto: a second deposit with the same mtime+size is a no-op, a changed file re-indexes (2026-12-15)" {
+    // 字面量查询那一路删掉之后（见文件头），这里直接数表里的行——保住
+    // 「重复读不重写、改了才重写」这条不变量的覆盖。
     const alloc = std.testing.allocator;
     const util_time2 = @import("../util/time.zig");
-
-    // Scratch dir + a real file (freshness stats the disk).
     var dbuf: [128]u8 = undefined;
     const dir = try std.mem.print(&dbuf, "/tmp/ziv_ci_{d}", .{util_time2.nowMillis()});
     try fs_ops.ensureDir(dir);
-
-    var pbuf: [160]u8 = undefined;
-    const file_a = try std.mem.print(&pbuf, "{s}/alpha.zig", .{dir});
-    try fs_ops.writeFile(file_a, "pub fn hybridSplit() usize {\n    return 46;\n}\n");
-
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
     defer std.Io.Dir.cwd().deleteTree(io_state.io(), dir) catch {};
-    const io = io_state.io();
-
     var vbuf: [128]u8 = undefined;
     const db_path = try std.mem.print(&vbuf, "{s}/index.db", .{dir});
     var db = try database_mod.Database.init(alloc, db_path);
     defer db.deinit();
     try ensureSchema(&db);
-
-    const st = try std.Io.Dir.cwd().statFile(io, file_a, .{});
-    upsertInto(alloc, &db, file_a, @as(i64, @intCast(st.mtime.nanoseconds)), st.size, "pub fn hybridSplit() usize {\n    return 46;\n}\n");
-
-    // Fresh query serves from the index.
-    const r1 = queryFrom(alloc, io, &db, "hybridSplit", dir, 10);
-    defer {
-        for (r1.matches) |*m| freeMatch(alloc, m.*);
-        if (r1.matches.len > 0) alloc.free(r1.matches);
-    }
-    try std.testing.expect(r1.stats.served_from_index);
-    try std.testing.expectEqual(@as(usize, 1), r1.matches.len);
-    try std.testing.expectEqual(@as(u32, 1), r1.matches[0].lineno);
-
-    // mtime policy: rewrite the file, DON'T re-index → the stale hit must
-    // force fallback (served_from_index false, stale_hits ≥ 1).
-    try fs_ops.writeFile(file_a, "pub fn hybridSplit() usize {\n    return 99;\n}\n");
-    const r2 = queryFrom(alloc, io, &db, "hybridSplit", dir, 10);
-    defer {
-        for (r2.matches) |*m| freeMatch(alloc, m.*);
-        if (r2.matches.len > 0) alloc.free(r2.matches);
-    }
-    try std.testing.expect(!r2.stats.served_from_index);
-    try std.testing.expect(r2.stats.stale_hits >= 1);
-
-    // Re-index the new content → serves again, and the NEW line count lands.
-    const st2 = try std.Io.Dir.cwd().statFile(io, file_a, .{});
-    upsertInto(alloc, &db, file_a, @as(i64, @intCast(st2.mtime.nanoseconds)), st2.size, "pub fn hybridSplit() usize {\n    return 99;\n}\n");
-    const r3 = queryFrom(alloc, io, &db, "hybridSplit", dir, 10);
-    defer {
-        for (r3.matches) |*m| freeMatch(alloc, m.*);
-        if (r3.matches.len > 0) alloc.free(r3.matches);
-    }
-    try std.testing.expect(r3.stats.served_from_index);
+    const count = struct {
+        fn f(a: std.mem.Allocator, d: *database_mod.Database, comptime table: []const u8) !i64 {
+            const q = try a.print("SELECT COUNT(*) FROM " ++ table, .{});
+            defer a.free(q);
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var st = try database_mod.Statement.prepare(arena.allocator(), d, q);
+            defer st.finalize();
+            if (!(try st.step())) return 0;
+            return st.columnInt64(0);
+        }
+    }.f;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const body1 = "pub fn hybridSplit() usize {\n    return 46;\n}\n";
+    upsertInto(alloc, &db, "alpha.zig", 1_000, body1.len, body1);
+    const files1 = try count(arena.allocator(), &db, "code_files");
+    const lines1 = try count(arena.allocator(), &db, "code_lines");
+    try std.testing.expectEqual(@as(i64, 1), files1);
+    try std.testing.expectEqual(@as(i64, 3), lines1);
+    // 同 mtime+size 再存一次：不重写（行数不变）。
+    upsertInto(alloc, &db, "alpha.zig", 1_000, body1.len, body1);
+    try std.testing.expectEqual(files1, try count(arena.allocator(), &db, "code_files"));
+    try std.testing.expectEqual(lines1, try count(arena.allocator(), &db, "code_lines"));
+    // 文件变了（mtime 不同、行数不同）：旧行清掉、新行进来。
+    const body2 = "pub fn hybridSplit() usize {\n    return 99;\n}\n// extra\n";
+    upsertInto(alloc, &db, "alpha.zig", 2_000, body2.len, body2);
+    try std.testing.expectEqual(@as(i64, 1), try count(arena.allocator(), &db, "code_files"));
+    try std.testing.expectEqual(@as(i64, 4), try count(arena.allocator(), &db, "code_lines"));
 }
 
 test "buildContextBlock: question keywords retrieve fresh snippets (P6-③)" {

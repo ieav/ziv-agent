@@ -21,6 +21,12 @@ pub const GrepResult = struct {
     /// True when parsing stopped early at max_matches (the search child may
     /// have produced more hits than kept).
     truncated: bool = false,
+    /// 搜索后端自己失败了（rg / grep 退出码 ≥ 2：正则语法错、路径不存在、
+    /// 被当成选项的参数…）。2026-12-15 之前这类失败被吞成「0 条命中」，
+    /// 调用方答 No matches found——一个写错的正则看起来像没有结果。
+    /// `error_detail` 是 stderr 的首行（调用方经 freeResult 释放）。
+    failed: bool = false,
+    error_detail: ?[]u8 = null,
 };
 
 /// Hard wall-clock bound for one search invocation.
@@ -78,6 +84,17 @@ pub fn freeResult(allocator: std.mem.Allocator, result: GrepResult) void {
         allocator.free(m.line_content);
     }
     allocator.free(result.matches);
+    if (result.error_detail) |d| allocator.free(d);
+}
+
+/// stderr 的首行（最多 200 字节，不切断多字节字符）：给调用方拼报错用。
+fn stderrHead(stderr: []const u8) []const u8 {
+    const nl = std.mem.indexOfAny(u8, stderr, "\n\r") orelse stderr.len;
+    const line = std.mem.trim(u8, stderr[0..nl], " \t");
+    if (line.len <= 200) return line;
+    var cut: usize = 200;
+    while (cut > 0 and (line[cut] & 0xC0) == 0x80) cut -= 1;
+    return line[0..cut];
 }
 
 /// Search for a pattern in files using ripgrep (rg), falling back to grep
@@ -93,6 +110,9 @@ pub fn search(
         // 文件名（"3:text"），解析器要的是 "path:line:text"——此前整行被丢，
         // 模型拿到 "No matches found."（2026-12-08 效率批 D 的测试撞出来的
         // 原有 bug：对单个文件的 Grep 从来搜不到东西）。
+        // `-e <pattern>`、路径前加 `--`（2026-12-15）：此前模式和路径都当位置
+        // 参数传，以 `-` 开头的搜索词（`--flag`、`-x`）被 rg / grep 解析成选项，
+        // 退出码 2 → 被吞成「0 条命中」。
         .rg => searchWith(rg_path_buf[0..rg_path_len], &.{
             "--no-heading",
             "--line-number",
@@ -102,7 +122,9 @@ pub fn search(
             // child's own output stays sane alongside the capture limit.
             "-m",
             "1000",
+            "-e",
             pattern,
+            "--",
             path,
         }, allocator, io),
         .grep => searchWith(grep_path_buf[0..grep_path_len], &.{
@@ -111,7 +133,9 @@ pub fn search(
             "-E",
             "-m",
             "1000",
+            "-e",
             pattern,
+            "--",
             path,
         }, allocator, io),
         .none => error.NoSearchBackend,
@@ -144,9 +168,12 @@ fn searchWith(
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
-    // exit 1 = "no matches" (not an error); exit 2 = real failure.
+    // exit 1 = "no matches" (not an error); exit 2+（或被信号打死）= 后端自己
+    // 失败——带上 stderr 首行如实上报，不冒充「0 条命中」。
     if (result.term != .exited or result.term.exited > 1) {
-        return .{ .matches = &.{}, .total_matches = 0, .files_with_matches = 0 };
+        const head = stderrHead(result.stderr);
+        const detail: ?[]u8 = if (head.len > 0) try allocator.dupe(u8, head) else try allocator.print("search backend exited abnormally (pattern may be invalid or the path missing)", .{});
+        return .{ .matches = &.{}, .total_matches = 0, .files_with_matches = 0, .failed = true, .error_detail = detail };
     }
 
     return parseGrepOutput(allocator, result.stdout);
@@ -229,4 +256,39 @@ test "parseGrepOutput exit-1-style empty output" {
     defer freeResult(alloc, result);
     try std.testing.expectEqual(@as(usize, 0), result.matches.len);
     try std.testing.expect(!result.truncated);
+}
+
+test "search: a '-' leading pattern is a pattern, a broken regex reports failure (2026-12-15)" {
+    // 需要 PATH 上有 rg 或 grep（仓库自己的测试环境两者都有）；都没有就跳过。
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var dbuf: [128]u8 = undefined;
+    const dir = try std.mem.print(&dbuf, "/tmp/ziv_rg_{d}", .{@import("time.zig").nowMillis()});
+    const Dir = std.Io.Dir;
+    try Dir.cwd().createDirPath(io, dir);
+    defer Dir.cwd().deleteTree(io, dir) catch {};
+    var fbuf: [160]u8 = undefined;
+    const file = try std.mem.print(&fbuf, "{s}/a.txt", .{dir});
+    try Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "uses --verbose-flag here\nplain line\n" });
+
+    // `-` 开头的搜索词：以前当位置参数传，被 rg / grep 解析成选项 → 退出码 2
+    // → 被吞成 0 条命中。
+    const r1 = try search(alloc, "--verbose-flag", dir, io);
+    defer freeResult(alloc, r1);
+    try std.testing.expect(!r1.failed);
+    try std.testing.expectEqual(@as(usize, 1), r1.matches.len);
+
+    // 正则语法错：如实报失败并带 stderr 首行，不冒充「没有命中」。
+    const r2 = try search(alloc, "(unclosed", dir, io);
+    defer freeResult(alloc, r2);
+    try std.testing.expect(r2.failed);
+    try std.testing.expect(r2.error_detail != null and r2.error_detail.?.len > 0);
+    try std.testing.expectEqual(@as(usize, 0), r2.matches.len);
+
+    // 路径不存在同样是失败，不是 0 条命中。
+    const r3 = try search(alloc, "plain", "/definitely/not/a/dir", io);
+    defer freeResult(alloc, r3);
+    try std.testing.expect(r3.failed);
 }
