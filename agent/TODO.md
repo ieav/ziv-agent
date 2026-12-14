@@ -1602,3 +1602,38 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 - `-p` 里配置损坏时：`-p` 自己不强制只读（裁定如此）。
 
 **验证**：单测 **673 pass / 5 skip / 0 fail**（678，这轮审查新增 9 条：泄漏计数锚点、看门狗取消路径、被占库的 flush、`edits_only`、受保护路径、ask 规则必须问用户、Bash 只读判定、`compactHistoryPhi` 的钩子、隔离策略四道护栏）；pty **78/78 ALL GREEN**（场景数未增；S17、S77 按修正后的契约改写——S77 多了"取消的菜单不解除只读"与"会话中途改坏不应用"两段）。
+
+## P61（2026-12-15）功能审查修复批：15 项「对使用有明显影响」的问题
+
+来源：一次只读的全仓功能审查（LLM 协议 / 流式 / 压缩、内置工具 / 编排 / 权限、REPL / TUI / 会话 / 回滚 / 配置、MCP / Skills / Hooks / 子代理 / 代码索引、记忆 / 定时 / 诊断五路），逐条回源码核实后按「对日常使用的实际影响」分三档，用户裁定修一档 8 条 + 二档 7 条。口径（用户定）：Esc 撤回按建议（整回合撤回、补充消息并回输入框、可再生帧一并撤回）；MCP 被杀后自动重连、失败则暂停并告知；规则 / 钩子跨层改合并；auto 模式破坏性命令直接禁、第二次发起确认；回滚粒度批次级；mcp.json 的 headers / env 纳入。
+
+| # | 问题（现象） | 根因与修法 | 锚点 |
+|---|---|---|---|
+| 1 | **WebFetch 对所有域名失效**（自 2026-11-19 加 SSRF 闸起） | `ssrf.hostAllowed` 只调 `IpAddress.resolve`——Zig 0.17 里它只解析字面 IP、不做 DNS，域名一律 ParseFailed。改三态 `checkHost`：字面 IP 直接判；域名走 `net.HostName.lookup`，任一地址在内网即拒；报错区分「内网地址 / 解析失败」 | 单测 `checkHost`（`localhost` 经 /etc/hosts 解析到环回被拒；公网放行用例要联网、未跑） |
+| 2 | **Grep 走代码索引静默漏结果** | 索引只收 FileRead 读过的文件，「字面量 + 索引命中 ≥1 且未过期 → 直接返回」等于用读过的文件冒充全仓。删掉这条捷径与 `queryLiteral` / `queryFrom` / `isLiteralPattern`；`buildContextBlock`（按问题注入片段）保留 | pty **S10** 改契约（读过 a 之后搜全仓，没读过的 b 的命中必须回来；旧二进制上复现失败） |
+| 3 | **工具跑完后 Esc 撤回删掉 tool_result，重发 400** | 撤回回调只看「末尾是 user」。改：找本回合的提问（`is_prompt`）——没被回答只弹它；已跑过工具则整回合撤回到提问 + `repairToolPairing` + epoch+1。回合中追加的消息并回预填；plan 契约 / @引用帧（提交时记时间戳）一并撤；后台通知帧保留；提示「已执行的操作不随撤回撤销」 | pty **S79**（重发的请求线格式合法、提示行；plan 模式连撤两次契约帧只有一份；旧二进制上复现失败） |
+| 4 | **压缩切点拆散 tool_use / tool_result → 此后每次 400** | token 帽的切点落在纯 tool_result 上时往前退（`backOffToolResults`）；`applyHybridLayout` 末尾加 `repairToolPairing` 兜底 | 单测：两个复现形状 + 大文件分页；`applyHybridLayout` 线格式不变量 |
+| 5 | **裸 `git` 崩溃** | `bashIsReadOnly` 的 git 分支 `seg[verb_end + 1 ..]` 越界。加守卫；`git` 换只读子命令白名单（全局选项只认 `-C` / `--git-dir` / `--work-tree` 与三个无副作用开关；branch / tag 带位置参数默认是创建） | 表驱动单测（只读 38 条 / 非只读 57 条） |
+| 6 | **子代理用启动时定格的模型 / Key / 规则** | `DispatchCtx` 存值。加 `source: *ModelSwitcher`，派发入口重读；模型名拷进自己的缓冲（切片长度曾冻在启动那一刻） | e2e：定格值故意全错，派发后网关收到的是切换后的模型名 |
+| 7 | **ScheduleWakeup 装上 ~1s 就触发** | `last_run = 0` 被 cron 当作立刻到期。记 `nowMillis()`；换下来的旧任务从调度表摘掉（此前只增不减；摘除在主线程收件箱排空时做——直接摘会让排队下标错位） | 单测去掉把间隔改成 1ms 的旧写法，断言间隔内不触发、过了才触发 |
+| 8a | **MCP 调用挂死无法超时 / Esc 无效** | 只有握手有看门狗。stdio 调用起看门狗线程（默认 120s、`timeout_ms` 可配；Esc 时杀进程组）；HTTP 套 `armWeb`。被杀后下一次调用自动重连；失败进入 60s 退避并提示（提示队列从「钩子异常」泛化成带标签的 `hooks.Notice`） | 单测（sh 写的假 MCP 服务器，默认会跑）：超时掐断 → 自动重连成功 → Esc 掐断 → 重连失败 → 退避期内快速失败 |
+| 8b | **Esc 后在飞的子代理跑完为止** | 派发只在 worker 领下一个任务前同步取消槽位。`cancel.toolBatchCancel()` 加钩子，派发注册它同步到自己的标志 | e2e：两个任务打挂住的网关，600ms 后取消，两个都以 `(canceled by user)` 返回 |
+| 9 | **配置分层互相污染** | ① 保存把三层合并后的整份写回用户层；② 规则 / 钩子跨层整表覆盖。① 加载记每个键的来源层（`Settings.origins`），保存跳过被更高层给出的键、只写用户层来源的规则 / 钩子、保留不认识的键（`saveSettingsAt` 读—改—写）；② 三层的规则 / 钩子改合并（`PermissionRule.origin_layer` / `HookEntry.origin_layer`） | 单测（合并 + 保存后的文件内容 + 能读回）；pty **S81**（旧二进制上复现泄漏）；S64 ① 改为读项目层 |
+| 10 | **后台任务：日志 > 8 KiB 读不出；256 KiB 处被 SIGPIPE 杀死** | 读取上限 8 KiB 盖不住落盘文件 → `CAPTURE_LIMIT + 4 KiB`；零输出任务与「不存在」分开说。泵到帽改为继续排水 | 单测（300 KiB 输出的任务正常退出、尾部可读） |
+| 11 | **权限判定：该放的硬拒、该拦的漏放** | 破坏性判定从裸子串改成按词（`git add .` / `npm run format` / `> /dev/null` / 每个 `curl` 曾命中），包装器往下找动词，`curl … \| sh` 才算；auto 模式破坏性命令两步口径（`DestructiveGate`）；拒绝原因回给模型。只读判定补 `$(...)` / 反引号 / `fd -x` / `rg --pre` / `date -s`。只读派发带 deny / ask 规则（此前空表）、不继承 allow 与宽放档（`PermissionContext.read_only` 在管线里钉死）；`tools` 白名单执行时复核 | 表驱动单测（破坏性 52 / 47 条）+ `DestructiveGate`；e2e（deny 到达子代理、allow 不继承、白名单在执行时拒）；pty **S82**（旧二进制上第一轮就弹窗） |
+| 12 | **编辑与回滚错位** | 一个批次共用一个快照 id（加进程内序号，防同毫秒撞号覆盖原始备份）、回滚点按批次列；备份挪到权限门之后；报错的编辑与快照比对、没改就不列；`history_len` 记工具结果入史之后的长度（文件与对话停在同一处） | 单测（`file_history` 往返 + `snapshotChangedSince`、按批次列点）；pty **S80**（旧二进制上对话退过了头） |
+| 13 | **被截断的工具调用当 `{}` 执行** | 三个后端把解析失败的参数悄悄换成 `{}`。改：非空却解析不出 = 截断，不发出；有被截断的调用整份按预算耗尽处理（`CompleteResponse.truncated_calls` → `reasoningAteBudget`），走现有的预算恢复梯子 | 单测（流式 + 非流式：截半的参数不发出、stop=max_tokens；空串仍按 `{}`） |
+| 14 | **FileRead ≥1 MiB 无法分页；Grep 的报错 / `-` 开头搜索词被说成「没有命中」** | 分页读改流式（边读边数行，总行数最多再扫 64 MiB，再大如实说未扫描）；整读超限的报错指路分页。Grep：`-e <pattern> -- <path>`；后端退出码 ≥ 2 带 stderr 首行如实报错；`maxResults` 截断带提示 | 单测（30,000 行 / 1.8 MiB 的文件分页读、末行无换行、越过末尾；`search` 对 `-` 模式 / 坏正则 / 不存在的路径） |
+| 15 | **MCP HTTP 取错回复；`mcp.json` 能力缺口** | SSE 回复按请求 id 找（此前拿第一条 `data:` 当回复）；通知不带 id（`HttpTransport.notify`）；mcp.json 认 `args` / `env` / `headers` / `timeout_ms`，命令切分认引号，保存改读—改—写 | 单测（SSE 选回复、mcp.json 往返保留未知键） |
+
+**没验的（如实）**
+
+- #1 的公网域名放行用例要联网，没跑（`checkHost("localhost")` 的 DNS 路径跑过）；`/etc/hosts` 解析不了的环境会跳过。
+- #4、#7、#8b、#13 没有端到端锚点（分别是压缩后的真实网关、空闲提示符下的唤醒、真实 Esc 时序、真实模型的截断形状）。
+- #8a 的真 MCP 服务器（Playwright、npx 形态）没跑，只有 sh 写的假服务器。
+- #15 的 HTTP 部分只有解析层单测，没对真实 Streamable HTTP 服务器跑过。
+- 11a 的两步口径只验了 auto 模式交互路径；无头路径（`-p`、子代理）的「恒拒」是读码。
+- mcp.json 的 `env` / `headers` 透传只有单元级覆盖（`env` 经 #8a 的假服务器、`headers` 只有配置往返）。
+
+**验证**：单测 **691 pass / 5 skip / 0 fail**（696，较 P60 新增 18 条）；pty **82/82 ALL GREEN**（S10 改契约、S64 ① 改读项目层、新增 S79–S82；S10 / S79 / S80 / S81 / S82 都在修复前的二进制上复现失败）。
+
