@@ -256,6 +256,7 @@ fn learnAlwaysRule(switcher: *ModelSwitcher, tool_name: []const u8, pattern: ?[]
         @memcpy(n[0..old.len], old);
         n[old.len] = .{
             .source = .local_settings,
+            .origin_layer = .user_settings, // 落在用户层文件（appendUserAllowRule）
             .behavior = .allow,
             .tool_name = gpa.dupe(u8, tool_name) catch {
                 if (owned_pattern) |op| gpa.free(op);
@@ -302,6 +303,20 @@ fn b_reason(v: classifier_mod.ClassifierResult) []const u8 {
     };
 }
 
+/// auto 模式破坏性命令的两步口径的状态（会话级；/clear 归零——见 dispatch 的
+/// closeConversation）。
+var destructive_gate = auth.DestructiveGate{};
+var destructive_asked = false;
+
+/// `/clear` 等对话边界：归零。
+pub fn resetDestructiveGate(alloc: std.mem.Allocator) void {
+    destructive_gate.reset(alloc);
+}
+
+/// 最近一次权限门拒绝的原因（借用 decision 里的静态文案；repl 取去写进
+/// tool_result，下次进门清空）。
+pub var last_denial_reason: ?[]const u8 = null;
+
 pub fn permissionGate(
     tool_def: *const registry.ToolDefinition,
     input: std.json.Value,
@@ -325,6 +340,8 @@ pub fn permissionGate(
         .allocator = alloc,
         .model_name = switcher.modelName(),
     };
+    last_denial_reason = null;
+    destructive_asked = false;
     var decision = auth.checkToolPermission(tool_def, input, &perm_ctx);
     // 这一问必须由用户本人答（带写权限的子代理派发、用户配的 ask 规则）：记在
     // 交给分类器之前。批准标记只认这一种——用户为别的理由答的 y，不该顺带
@@ -334,7 +351,24 @@ pub fn permissionGate(
     // Auto mode: delegate ambiguous (ask) calls to the LLM classifier.
     // 标了 must_ask_user 的（带写权限的子代理派发）不交给分类器：那是"把写权限
     // 交给子代理"的授权决定，得用户本人点头的那个 y 才会留下批准标记。
-    if (mode == .auto and decision == .ask and !decision.ask.must_ask_user) {
+    if (mode == .auto and decision == .ask and !decision.ask.must_ask_user and tool_def.isDestructive(input)) {
+        // 破坏性命令（2026-12-15，用户裁定）：不交给分类器。第一次直接拒，并在
+        // 给模型的回话里说明「用户明确要的话原样重发一次」；原样重发 → 下面
+        // 的 y/N 由用户本人答；点头过的本会话内不再问。
+        const dkey = registry.getStringField(input, "command") orelse "";
+        switch (destructive_gate.verdict(dkey)) {
+            .approved => decision = .{ .allow = {} },
+            .ask_user => {
+                decision.ask.message = "destructive command — it was refused once already; the model is asking again";
+                destructive_asked = true;
+            },
+            .deny_first_time => {
+                destructive_gate.noteDenied(alloc, dkey);
+                logger.info("destructive gate(auto): {s} refused on first sight", .{dkey});
+                decision = .{ .deny = .{ .message = "destructive operation — not run. If the user explicitly asked for exactly this command, repeat it unchanged once to request confirmation" } };
+            },
+        }
+    } else if (mode == .auto and decision == .ask and !decision.ask.must_ask_user) {
         if (switcher.getProvider() catch null) |p| {
             var lc = classifier_mod.LLMClassifier.init(alloc, p, switcher.modelName());
             lc.effort = effort_mod.auxEffort(effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max);
@@ -360,6 +394,9 @@ pub fn permissionGate(
 
     switch (decision) {
         .deny => |d| {
+            // 拒绝的原因带给模型（repl 把它写进 tool_result）：此前一律是
+            // 「denied by permission gate」，模型不知道为什么被拒、该换什么。
+            last_denial_reason = d.message;
             if (denials.recordDenial()) {
                 std.Io.Writer.print(ow, "  [{d} consecutive denials — the agent is being starved; try /mode, an allow rule, or /config]\n", .{denials.consecutive_denials}) catch {};
             }
@@ -424,6 +461,10 @@ pub fn permissionGate(
                 return false;
             }
             denials.recordApproval();
+            // 破坏性命令的第二次：用户点过头了，本会话内记住这一条。
+            if (destructive_asked) {
+                if (registry.getStringField(input, "command")) |ck| destructive_gate.noteApproved(alloc, std.mem.trim(u8, ck, " \t\r\n"));
+            }
             // 带写权限的子代理派发（2026-12-14，TODO P60 B5）：用户批准 = 这一次
             // 派发的文件编辑放行。标记给 dispatch 取用（它取走即清零）；只对
             // 真正请求了 write 的 agent 调用置位。

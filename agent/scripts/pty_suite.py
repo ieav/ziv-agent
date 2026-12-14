@@ -3868,6 +3868,81 @@ def s43_esc_stream_cancel():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s82_destructive_two_step():
+    """auto 模式下的破坏性命令（2026-12-15，用户裁定）：第一次直接拒（不问分类
+    器、不弹窗），给模型的回话说明「用户明确要的话原样重发一次」；模型原样重发
+    → 弹确认，用户点头才执行；点头过的本会话内不再问。"""
+    mock = _ScriptedGateway("script")
+    rm = ("Bash", {"command": "rm -rf ziv_s82_dir"})
+    mock.script = [rm]
+    d, z = _effort_session(mock, {"permission_mode": "auto"})
+    try:
+        try:
+            victim = os.path.join(d, "ziv_s82_dir")
+            os.makedirs(victim, exist_ok=True)
+            with open(os.path.join(victim, "keep.txt"), "w") as f:
+                f.write("still here\n")
+            z.wait_prompt()
+
+            def turn(answer):
+                """一个回合：脚本让模型发那条 rm。`answer` = 弹确认时的回答
+                （None = 断言不弹）。返回这一回合的输出。"""
+                mock.mode = "script"
+                mock.steps = 0
+                z.clear_buf()
+                z.send("clean it\r")
+                deadline = time.time() + 20
+                prompted = False
+                while time.time() < deadline:
+                    out = z.drain(0.2)
+                    if "Allow? [y/N/a]" in out:
+                        prompted = True
+                        break
+                    if "完成" in out:
+                        break
+                if answer is None:
+                    if prompted:
+                        raise Fail("the destructive command prompted on first sight (must be refused outright)")
+                else:
+                    if not prompted:
+                        raise Fail("an exact repeat did not raise the confirmation prompt")
+                    z.send(answer + "\r")
+                out = z.read_until_seen("完成", 20)
+                z.drain(0.4)
+                return out
+
+            # ① 第一次：直接拒；目录还在；给模型的回话带「原样重发」的指引。
+            out = turn(None)
+            if "Permission denied: destructive operation" not in out:
+                raise Fail("first sight was not refused as destructive")
+            if not os.path.exists(os.path.join(victim, "keep.txt")):
+                raise Fail("the refused command was executed")
+            # ② 原样重发：弹确认，答 n → 不执行。
+            turn("n")
+            if not os.path.exists(os.path.join(victim, "keep.txt")):
+                raise Fail("the command ran after the user answered n")
+            # ③ 再发：仍要确认（上次没点头）；答 y → 执行。
+            turn("y")
+            if os.path.exists(victim):
+                raise Fail("the command did not run after the user answered y")
+            # ④ 点头过的这一条：本会话内不再问，直接执行。
+            mock.script = [rm]
+            mock.mode = "script"
+            mock.steps = 0
+            z.clear_buf()
+            z.send("clean it\r")
+            out = z.read_until_seen("完成", 20)
+            if "Allow? [y/N/a]" in out:
+                raise Fail("an approved command prompted again in the same session")
+            quit_and_wait(z)
+            return "auto: destructive refused on first sight, exact repeat asks, approval remembered ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def s44_plan_mode_policy():
     """plan 模式 × auto 策略（2026-12-06 复查修复）：plan 模式下每一轮都是
     规划轮——不降到 low；调研想过头时提醒照发，但叫它通过 plan_approve 呈批
@@ -5954,6 +6029,7 @@ SCENARIOS = [
     ("S76 subagent write access is asked first (y edits, N does not)", s76_subagent_write_ask),
     ("S77 broken settings file: notice, .broken backup, read-only start", s77_broken_settings),
     ("S78 auto mode: a failed classifier asks the user instead of allowing", s78_classifier_fail_asks),
+    ("S82 auto mode: destructive commands are refused, then asked on an exact repeat", s82_destructive_two_step),
 ]
 
 

@@ -128,6 +128,13 @@ pub fn checkToolPermission(
         }
     }
 
+    // Step 1b''：只读派发的子代理（agent + write:false）——只放行只读操作，
+    // 其余按「需要确认」处理（无头 = 拒绝）。放在 allow 规则之前：用户的 allow
+    // 规则不该把一个只读子代理放开去跑命令、改文件（它的改动没有快照）。
+    if (ctx.read_only and !tool.isReadOnly(input)) {
+        return .{ .ask = .{ .message = "read-only dispatch (write:false): only read-only operations are available" } };
+    }
+
     // Step 1c: Tool-specific permission check
     const tool_decision = tool.checkPermissions(input, ctx);
     switch (tool_decision) {
@@ -298,6 +305,8 @@ pub fn synthesizeAllowRule(alloc: std.mem.Allocator, tool_name: []const u8, inpu
             alloc.print("{s}*", .{t1}) catch return null;
         return .{
             .source = .local_settings,
+            // 落在用户层文件里（appendUserAllowRule）：保存时归用户层。
+            .origin_layer = .user_settings,
             .behavior = .allow,
             .tool_name = alloc.dupe(u8, tool_name) catch return null,
             .content_pattern = pat,
@@ -307,6 +316,7 @@ pub fn synthesizeAllowRule(alloc: std.mem.Allocator, tool_name: []const u8, inpu
         if (p.len == 0) return null;
         return .{
             .source = .local_settings,
+            .origin_layer = .user_settings,
             .behavior = .allow,
             .tool_name = alloc.dupe(u8, tool_name) catch return null,
             .content_pattern = alloc.dupe(u8, p) catch return null,
@@ -922,4 +932,73 @@ test "Bash read-only: find -exec / -delete and env <command> are not reads (2026
     try std.testing.expect(!check("find . -name x -exec rm {} +"));
     try std.testing.expect(!check("find . -delete"));
     try std.testing.expect(!check("env rm -rf src"));
+}
+
+/// auto 模式下破坏性命令的两步口径（2026-12-15，用户裁定）：**第一次直接
+/// 拒**（不给分类器、不弹窗）；模型把**同一条命令原样**再发一次 → 弹确认，
+/// 用户点头才执行；点头过的这一条在本会话内不再问。换了个写法（多一个参数、
+/// 改一个路径）算新的第一次。`/clear` 归零。无头路径不走这里（没有人可问，
+/// 恒拒——见 classifyHeadless）。
+pub const DestructiveGate = struct {
+    last_denied: ?[]const u8 = null,
+    approved: std.ArrayList([]const u8) = .empty,
+    const MAX_APPROVED: usize = 64;
+
+    pub const Verdict = enum { deny_first_time, ask_user, approved };
+
+    pub fn verdict(self: *const @This(), key: []const u8) Verdict {
+        for (self.approved.items) |k| {
+            if (std.mem.eql(u8, k, key)) return .approved;
+        }
+        if (self.last_denied) |k| {
+            if (std.mem.eql(u8, k, key)) return .ask_user;
+        }
+        return .deny_first_time;
+    }
+
+    pub fn noteDenied(self: *@This(), alloc: std.mem.Allocator, key: []const u8) void {
+        const copy = alloc.dupe(u8, key) catch return;
+        if (self.last_denied) |old| alloc.free(old);
+        self.last_denied = copy;
+    }
+
+    pub fn noteApproved(self: *@This(), alloc: std.mem.Allocator, key: []const u8) void {
+        if (self.verdict(key) == .approved) return;
+        if (self.approved.items.len >= MAX_APPROVED) return; // 封顶：后面的仍走两步
+        const copy = alloc.dupe(u8, key) catch return;
+        self.approved.append(alloc, copy) catch {
+            alloc.free(copy);
+        };
+    }
+
+    pub fn reset(self: *@This(), alloc: std.mem.Allocator) void {
+        if (self.last_denied) |old| alloc.free(old);
+        self.last_denied = null;
+        for (self.approved.items) |k| alloc.free(k);
+        self.approved.clearRetainingCapacity();
+    }
+};
+
+test "DestructiveGate: deny first, ask on an exact repeat, remember approvals (2026-12-15)" {
+    const alloc = std.testing.allocator;
+    var g = DestructiveGate{};
+    defer {
+        g.reset(alloc);
+        g.approved.deinit(alloc);
+    }
+    try std.testing.expectEqual(DestructiveGate.Verdict.deny_first_time, g.verdict("rm -rf build"));
+    g.noteDenied(alloc, "rm -rf build");
+    // 原样重发 → 问用户；换了个写法 → 又是第一次。
+    try std.testing.expectEqual(DestructiveGate.Verdict.ask_user, g.verdict("rm -rf build"));
+    try std.testing.expectEqual(DestructiveGate.Verdict.deny_first_time, g.verdict("rm -rf build/"));
+    // 用户点头过 → 之后不再问。
+    g.noteApproved(alloc, "rm -rf build");
+    try std.testing.expectEqual(DestructiveGate.Verdict.approved, g.verdict("rm -rf build"));
+    // 另一条被拒之后，「上一条被拒的」换成它。
+    g.noteDenied(alloc, "git push --force");
+    try std.testing.expectEqual(DestructiveGate.Verdict.deny_first_time, g.verdict("rm -rf build/"));
+    try std.testing.expectEqual(DestructiveGate.Verdict.ask_user, g.verdict("git push --force"));
+    g.reset(alloc);
+    try std.testing.expectEqual(DestructiveGate.Verdict.deny_first_time, g.verdict("git push --force"));
+    try std.testing.expectEqual(DestructiveGate.Verdict.deny_first_time, g.verdict("rm -rf build"));
 }

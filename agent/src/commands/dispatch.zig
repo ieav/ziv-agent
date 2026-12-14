@@ -202,6 +202,8 @@ fn dropRulesRemovedWith(ctx: *ReplCtx, last_prompt_before: i64) void {
 }
 
 fn closeConversation(ctx: *ReplCtx) void {
+    // 破坏性命令的「第一次拒 / 第二次问 / 点头过的」是会话内的记忆：归零。
+    turn_ask.resetDestructiveGate(allocator);
     if (ctx.mem_sys.*) |*ms| {
         memory_ops.sessionEndExtraction(ms, if (ctx.kgraph.*) |*g| g else null, ctx.history, ctx.evbus, ctx.w, ctx.file_writer, allocator, ctx.io, memory_ops.backgroundLlmConfig(allocator, ctx.switcher), ctx.switcher.settings.max_tokens, ctx.monitor);
         ms.clearSessionRules();
