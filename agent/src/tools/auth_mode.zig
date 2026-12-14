@@ -129,9 +129,10 @@ pub fn checkToolPermission(
     }
 
     // Step 1b''：只读派发的子代理（agent + write:false）——只放行只读操作，
-    // 其余按「需要确认」处理（无头 = 拒绝）。放在 allow 规则之前：用户的 allow
-    // 规则不该把一个只读子代理放开去跑命令、改文件（它的改动没有快照）。
-    if (ctx.read_only and !tool.isReadOnly(input)) {
+    // 其余按「需要确认」处理（无头 = 拒绝）。用户的 allow 规则例外（2026-12-15
+    // 用户裁定）：显式授权跟档位是两回事，被 allow 覆盖的操作照常落到下面放行；
+    // 没覆盖到的仍 ask。会话模式（bypass 等）不在这里——派发侧已按 default 组上下文。
+    if (ctx.read_only and !tool.isReadOnly(input) and !allowRulesMatch(ctx.allow_rules, tool, input)) {
         return .{ .ask = .{ .message = "read-only dispatch (write:false): only read-only operations are available" } };
     }
 
@@ -916,6 +917,28 @@ test "the user's own ask rules must be answered by the user (auto mode does not 
     const d = checkToolPermission(&registry.bash_tool, .{ .object = input }, &ctx);
     try std.testing.expect(d == .ask);
     try std.testing.expect(d.ask.must_ask_user);
+}
+
+test "read-only dispatch: non-reads ask unless the user's allow rule covers them (2026-12-15)" {
+    const rules = [_]registry.PermissionRule{.{ .source = .user_settings, .behavior = .allow, .tool_name = "Bash", .content_pattern = "npm test*" }};
+    const check = struct {
+        fn f(rules_: []const registry.PermissionRule, cmd: []const u8) PermissionDecision {
+            const ctx = PermissionContext{ .allow_rules = rules_, .deny_rules = &.{}, .ask_rules = &.{}, .mode = .default, .read_only = true };
+            var m: std.json.ObjectMap = .empty;
+            defer m.deinit(std.testing.allocator);
+            m.put(std.testing.allocator, "command", .{ .string = cmd }) catch unreachable;
+            return checkToolPermission(&registry.bash_tool, .{ .object = m }, &ctx);
+        }
+    }.f;
+    // 只读命令：照常放行。
+    try std.testing.expect(check(&.{}, "ls") == .allow);
+    // 非只读、没有规则覆盖：ask（无头 = 拒绝）。
+    try std.testing.expect(check(&.{}, "npm test") == .ask);
+    try std.testing.expect(check(&.{}, "npm run build && rm -rf out") == .ask);
+    // 用户的 allow 规则显式授权：放行（档位不继承，授权继承）。
+    try std.testing.expect(check(&rules, "npm test") == .allow);
+    // 规则没覆盖到的命令照旧 ask。
+    try std.testing.expect(check(&rules, "npm run build") == .ask);
 }
 
 test "Bash read-only: find -exec / -delete and env <command> are not reads (2026-12-14)" {

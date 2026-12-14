@@ -316,13 +316,12 @@ pub fn executeWithCtx(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: 
         }
         // 只读派发带上用户的 deny / ask 规则（2026-12-15）：此前 write:false 不组
         // 权限上下文，子代理落回一张**空规则表**——用户配的 deny（禁止读 .env、
-        // 禁止 WebFetch）对它一概不生效。**allow 规则不继承**：「只读」得名副其实
-        // ——你允许过 `Bash(npm test*)` 甚至 `FileEdit`，也不该让一个只读子代理
-        // 去跑命令、改文件（它的改动没有快照）。只读命令（ls / cat / git status…）
-        // 本来就按只读放行；其余落 ask = 无头拒绝（不变）。
+        // 禁止 WebFetch）对它一概不生效。allow 规则照常继承（2026-12-15 用户裁定）：
+        // 用户的 allow 是显式授权，不是档位——泄漏的是会话模式（bypass），把 allow
+        // 一起砍掉是过度修正。没被 allow 覆盖的非只读操作仍落 ask = 无头拒绝。
         perm_ctx_storage = .{
             .mode = mode,
-            .allow_rules = if (write) ctx.allow_rules else &.{},
+            .allow_rules = ctx.allow_rules,
             .deny_rules = ctx.deny_rules,
             .ask_rules = ctx.ask_rules,
             .read_only = !write,

@@ -831,7 +831,7 @@ test "Esc during a dispatch cancels the subagents that are already in flight (20
     try std.testing.expectEqual(@as(usize, 2), canceled);
 }
 
-test "read-only subagents honor deny rules, never inherit allow rules; the tools whitelist is enforced at execution (2026-12-15)" {
+test "read-only subagents honor deny rules and explicit allow rules, never inherit permissive modes; the tools whitelist is enforced at execution (2026-12-15)" {
     const alloc = std.heap.smp_allocator;
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -917,13 +917,20 @@ test "read-only subagents honor deny rules, never inherit allow rules; the tools
             return error.TestUnexpectedResult;
         }
     }
-    // ③ 用户的 allow 规则（Bash(echo*)）：只读派发**不继承** allow——照旧拒绝。
-    //    （「只读」得名副其实：会话在 bypass 也一样。）
+    // ③ 用户的 allow 规则（Bash(echo*)）：显式授权照常到达只读派发——文件出现
+    //    （2026-12-15 用户裁定：泄漏的是会话模式，不是 allow；不砍 allow）。
+    //    没覆盖到的操作（allow 的是 npm test）照旧拒绝。
     {
         std.Io.Dir.cwd().deleteFile(io, target) catch {};
+        defer std.Io.Dir.cwd().deleteFile(io, target) catch {};
         const server = try spawnMockAt(.bashtouch_then_text, 18992);
         defer server.running.store(false, .release);
-        try std.testing.expect(!try run(server.port, mkRule(.allow, "Bash(echo*)"), false, io));
+        try std.testing.expect(try run(server.port, mkRule(.allow, "Bash(echo*)"), false, io));
+        // 新起一个 mock：同一个只发一次工具调用，第二次会直接给正文。
+        const server2 = try spawnMockAt(.bashtouch_then_text, 18994);
+        defer server2.running.store(false, .release);
+        std.Io.Dir.cwd().deleteFile(io, target) catch {};
+        try std.testing.expect(!try run(server2.port, mkRule(.allow, "Bash(npm test*)"), false, io));
     }
     // ④ 派发只给了 `tools: ["Grep"]`：模型报出来的 Bash 在执行时被拒（此前白名单
     //    只过滤了发给模型的声明，执行时不看）。
