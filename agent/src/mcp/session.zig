@@ -8,12 +8,17 @@ const std = @import("std");
 const wincompat = @import("../util/wincompat.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const stdio = @import("stdio.zig");
+const mcp_config = @import("config.zig");
 const http_mod = @import("http.zig");
 const mod = @import("mod.zig");
 const message_mod = @import("../llm/message.zig");
 const version_mod = @import("../util/version.zig");
 const registry = @import("../tools/registry.zig");
 const runtime_registry = @import("../tools/runtime_registry.zig");
+const cancel_mod = @import("../util/cancel.zig");
+const hooks_mod = @import("../hooks/hooks.zig");
+const util_time = @import("../util/time.zig");
+const logger = @import("../util/log.zig");
 
 pub const ServerConfig = struct {
     name: []const u8,
@@ -21,14 +26,30 @@ pub const ServerConfig = struct {
     argv: []const []const u8 = &.{},
     /// HTTP server (Streamable HTTP): exclusive with argv.
     url: ?[]const u8 = null,
+    /// stdio 子进程的环境变量覆盖（mcp.json 的 env；2026-12-15）。
+    env: []const mcp_config.KV = &.{},
+    /// HTTP 请求附带的头（mcp.json 的 headers；2026-12-15）。
+    headers: []const std.http.Header = &.{},
     enabled: bool = true,
     /// Handshake watchdog (stdio only). 0 keeps the default (20 s); a
     /// hung server is SIGKILLed and connect() fails instead of freezing
     /// the REPL forever.
     handshake_timeout_ms: u32 = 0,
+    /// 单次 tools/call 的上限。0 = 默认（见 default_call_timeout_ms）。
+    call_timeout_ms: u32 = 0,
 };
 
 const default_handshake_timeout_ms: u32 = 20_000;
+/// 单次 tools/call 的默认上限（2026-12-15）。此前只有握手有看门狗——服务器
+/// 在一次调用里挂住（Playwright 等页面、慢查询、远端卡死），这一批工具就
+/// 永远等不回来：Esc 停在「正在取消工具批次…」，也退不出会话。
+pub const default_call_timeout_ms: u32 = 120_000;
+/// 自动重连失败之后，隔多久才允许再自动试一次（其间调用快速失败并指路
+/// `/mcp connect`——不让每次调用都再卡一个握手上限）。
+pub const reconnect_backoff_ms: i64 = 60_000;
+
+/// 一次调用为什么被我们掐断。
+const CallCut = enum(u8) { none = 0, timeout = 1, cancelled = 2 };
 
 pub const CallResult = struct {
     /// Concatenated text content items.
@@ -48,6 +69,18 @@ pub const McpSession = struct {
     /// Per-tool trampoline contexts (bridge allocates; freed in deinit).
     trampolines: std.ArrayList(*TrampolineCtx) = .empty,
     connected: bool = false,
+    /// 重连要用的配置副本（2026-12-15）：stdio 的 argv 数组归本会话所有
+    /// （connectMcpServer 的那份在它返回时就被释放），字符串本身借自
+    /// mcp.json 的条目（进程级存活）；url 同理。
+    cfg_url: ?[]const u8 = null,
+    cfg_argv: []const []const u8 = &.{},
+    cfg_env: []const mcp_config.KV = &.{},
+    cfg_headers: []const std.http.Header = &.{},
+    cfg_handshake_timeout_ms: u32 = 0,
+    cfg_call_timeout_ms: u32 = 0,
+    /// 上一次被我们掐断之后自动重连失败的时刻 + 退避：在此之前不再自动试。
+    reconnect_not_before: i64 = 0,
+    cfg_name: []const u8 = "",
     /// Serializes callTool invocations: readOnly MCP tools may execute in
     /// parallel batches, but one session's pipe/HTTP conversation is a
     /// strictly sequential protocol — the lock keeps JSON-RPC frames from
@@ -79,8 +112,9 @@ pub const McpSession = struct {
     /// owned (freed in deinit).
     pub fn connect(self: *Self, io: std.Io, cfg: ServerConfig) !void {
         if (self.connected) return;
+        self.rememberConfig(cfg);
         if (cfg.url != null) return self.connectHttp(io, cfg);
-        const t = try stdio.StdioTransport.spawn(self.allocator, io, cfg.argv);
+        const t = try stdio.StdioTransport.spawn(self.allocator, io, cfg.argv, cfg.env);
 
         // Handshake watchdog: 100 ms polls; on timeout SIGKILL the child so
         // the blocked pipe read below unblocks (EOF) and connect fails.
@@ -109,10 +143,17 @@ pub const McpSession = struct {
                 if (res.object.get("serverInfo")) |si| {
                     if (si == .object) {
                         if (si.object.get("name")) |n| {
-                            if (n == .string) self.server_name = try a.dupe(u8, n.string);
+                            if (n == .string) {
+                                // 重连会再走一遍这里：先放掉上一份。
+                                if (self.server_name.len > 0) self.allocator.free(self.server_name);
+                                self.server_name = try a.dupe(u8, n.string);
+                            }
                         }
                         if (si.object.get("version")) |v| {
-                            if (v == .string) self.server_version = try a.dupe(u8, v.string);
+                            if (v == .string) {
+                                if (self.server_version.len > 0) self.allocator.free(self.server_version);
+                                self.server_version = try a.dupe(u8, v.string);
+                            }
                         }
                     }
                 }
@@ -126,10 +167,98 @@ pub const McpSession = struct {
         self.connected = true;
     }
 
+    /// 留一份重连用的配置（见字段说明）。重复调用幂等。
+    fn rememberConfig(self: *Self, cfg: ServerConfig) void {
+        self.cfg_name = cfg.name;
+        self.cfg_url = cfg.url;
+        self.cfg_handshake_timeout_ms = cfg.handshake_timeout_ms;
+        self.cfg_call_timeout_ms = cfg.call_timeout_ms;
+        if (cfg.url == null and self.cfg_argv.len == 0 and cfg.argv.len > 0) {
+            const copy = self.allocator.alloc([]const u8, cfg.argv.len) catch return;
+            @memcpy(copy, cfg.argv);
+            self.cfg_argv = copy;
+        }
+        // env / headers 的数组拷一份（键值字符串借自 mcp.json 的条目，进程级存活）。
+        if (self.cfg_env.len == 0 and cfg.env.len > 0) {
+            const copy = self.allocator.alloc(mcp_config.KV, cfg.env.len) catch return;
+            @memcpy(copy, cfg.env);
+            self.cfg_env = copy;
+        }
+        if (self.cfg_headers.len == 0 and cfg.headers.len > 0) {
+            const copy = self.allocator.alloc(std.http.Header, cfg.headers.len) catch return;
+            @memcpy(copy, cfg.headers);
+            self.cfg_headers = copy;
+        }
+    }
+
+    fn savedConfig(self: *Self) ServerConfig {
+        return .{
+            .name = self.cfg_name,
+            .argv = self.cfg_argv,
+            .url = self.cfg_url,
+            .env = self.cfg_env,
+            .headers = self.cfg_headers,
+            // 重连按需发生（用户正在等这个工具），用完整的握手预算——启动
+            // 自动连接的 3s 短预算是为「不拖慢每次冷启动」。
+            .handshake_timeout_ms = 0,
+            .call_timeout_ms = self.cfg_call_timeout_ms,
+        };
+    }
+
+    /// 清掉工具清单（重连前）：connect 会重新采集，不清就是两份。
+    fn clearTools(self: *Self) void {
+        for (self.tool_names.items) |n| self.allocator.free(n);
+        self.tool_names.clearRetainingCapacity();
+        for (self.tool_defs.items) |d| {
+            self.allocator.free(d.description);
+            self.allocator.free(d.schema);
+        }
+        self.tool_defs.clearRetainingCapacity();
+    }
+
+    /// 掉线之后（调用超时 / 被取消 / 服务器死了）在下一次调用前自动重连。
+    /// 失败：进入退避并提示用户，返回 false——调用方快速失败并指路
+    /// `/mcp connect`。工具线程上执行（调用方持有 call_mutex）；重连只恢复
+    /// 连接与工具清单，运行时注册表里的桥接沿用旧的——服务器的工具列表变
+    /// 了要 `/mcp connect` 重新桥接（变了会提示）。
+    fn tryReconnect(self: *Self, io: std.Io) bool {
+        const now = util_time.nowMillis();
+        if (now < self.reconnect_not_before) return false;
+        if (self.cfg_url == null and self.cfg_argv.len == 0) return false;
+        // 旧清单留一份名字用于比对；条目本体随重连清掉。
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var before: std.ArrayList([]const u8) = .empty;
+        for (self.tool_names.items) |n| before.append(a, a.dupe(u8, n) catch return false) catch return false;
+        self.clearTools();
+        self.transport = null; // 掉线的那条已经 disconnect 过
+        self.connect(io, self.savedConfig()) catch |err| {
+            self.reconnect_not_before = util_time.nowMillis() + reconnect_backoff_ms;
+            hooks_mod.pushNotice("MCP", "服务器 {s} 掉线后自动重连失败（{s}），已暂停——/mcp connect {s} 可恢复", .{ self.name, @errorName(err), self.name });
+            logger.warning("mcp: {s} reconnect failed: {}", .{ self.name, err });
+            return false;
+        };
+        var changed = self.tool_names.items.len != before.items.len;
+        if (!changed) {
+            for (self.tool_names.items, before.items) |x, y| {
+                if (!std.mem.eql(u8, x, y)) changed = true;
+            }
+        }
+        if (changed) {
+            hooks_mod.pushNotice("MCP", "服务器 {s} 已自动重连，但工具清单变了——/mcp connect {s} 可重新桥接新工具", .{ self.name, self.name });
+        } else {
+            hooks_mod.pushNotice("MCP", "服务器 {s} 掉线后已自动重连", .{self.name});
+        }
+        self.reconnect_not_before = 0;
+        logger.info("mcp: {s} reconnected ({d} tools)", .{ self.name, self.tool_names.items.len });
+        return true;
+    }
+
     /// Streamable HTTP connect: initialize + tools/list over POSTs.
     fn connectHttp(self: *Self, io: std.Io, cfg: ServerConfig) !void {
         _ = io;
-        const t = try http_mod.HttpTransport.spawn(self.allocator, self.allocator_io orelse return error.NoIo, cfg.url.?);
+        const t = try http_mod.HttpTransport.spawn(self.allocator, self.allocator_io orelse return error.NoIo, cfg.url.?, cfg.headers);
         // Every early return below must release the transport and its
         // pooled connections — spawn only cleans up its own allocation
         // failures, so a dead URL leaked one HttpTransport per retry.
@@ -146,18 +275,26 @@ pub const McpSession = struct {
                 if (res.object.get("serverInfo")) |si| {
                     if (si == .object) {
                         if (si.object.get("name")) |n| {
-                            if (n == .string) self.server_name = try a.dupe(u8, n.string);
+                            if (n == .string) {
+                                // 重连会再走一遍这里：先放掉上一份。
+                                if (self.server_name.len > 0) self.allocator.free(self.server_name);
+                                self.server_name = try a.dupe(u8, n.string);
+                            }
                         }
                         if (si.object.get("version")) |v| {
-                            if (v == .string) self.server_version = try a.dupe(u8, v.string);
+                            if (v == .string) {
+                                if (self.server_version.len > 0) self.allocator.free(self.server_version);
+                                self.server_version = try a.dupe(u8, v.string);
+                            }
                         }
                     }
                 }
             }
         }
         // The spec requires the initialized notification before any
-        // request; playwright rejects tools/list without it.
-        _ = try t.roundTrip(arena.allocator(), "notifications/initialized", null);
+        // request; playwright rejects tools/list without it. 通知**不带 id**
+        // （2026-12-15 修正：此前走 roundTrip 发出去的是带 id 的请求）。
+        try t.notify("notifications/initialized");
 
         try self.listToolsHttp(t, arena.allocator());
         self.transport = .{ .http = t };
@@ -242,31 +379,84 @@ pub const McpSession = struct {
         return hint == .bool and hint.bool;
     }
 
+    fn callTimeoutMs(self: *const Self) u32 {
+        return if (self.cfg_call_timeout_ms > 0) self.cfg_call_timeout_ms else default_call_timeout_ms;
+    }
+
+    /// tools/call 的看门狗线程（stdio）：完成即返回；到期或用户取消了这一批
+    /// 工具（Esc）就杀掉服务器进程组——阻塞中的管道读拿到 EOF 才能回来。
+    fn callWatchdog(t: *stdio.StdioTransport, done: *std.atomic.Value(bool), timeout_ms: u32, cut: *std.atomic.Value(u8)) void {
+        var elapsed: u32 = 0;
+        while (elapsed < timeout_ms) : (elapsed += 100) {
+            wincompat.sleepMs(100);
+            if (done.load(.acquire)) return;
+            if (cancel_mod.toolBatchCancelled()) {
+                cut.store(@backingInt(CallCut.cancelled), .release);
+                t.killPid();
+                return;
+            }
+        }
+        cut.store(@backingInt(CallCut.timeout), .release);
+        t.killPid();
+    }
+
     /// Execute one tool call. Returned text is arena-owned. Serialized per
     /// session (call_mutex): safe to invoke from parallel tool batches.
+    ///
+    /// 2026-12-15：掉线后（上一次调用超时 / 被取消 / 服务器死了）先自动重连；
+    /// 重连失败处于退避期内 → error.ServerUnavailable（调用方指路
+    /// /mcp connect）。stdio 的调用带看门狗（超时、Esc）。
     pub fn callTool(self: *Self, io: std.Io, arena: std.mem.Allocator, tool: []const u8, args_json: ?[]const u8) !CallResult {
         self.call_mutex.lockUncancelable(io);
         defer self.call_mutex.unlock(io);
+        if (!self.connected and !self.tryReconnect(io)) return error.ServerUnavailable;
         const params = if (args_json) |args|
             try arena.print("{{\"name\":\"{s}\",\"arguments\":{s}}}", .{ tool, args })
         else
             try arena.print("{{\"name\":\"{s}\"}}", .{tool});
         const reply = switch (self.transport orelse return error.NotConnected) {
-            .http => |t| (try t.roundTrip(arena, "tools/call", params)) orelse return error.CallFailed,
+            .http => |t| (try t.roundTrip(arena, "tools/call", params)) orelse {
+                // HTTP 没有常驻进程可杀；roundTrip 自带首字节 / 空闲看门狗。
+                // 这次失败不计入退避——下一次调用照常再试。
+                return error.CallFailed;
+            },
             .stdio => |t| blk: {
+                var done = std.atomic.Value(bool).init(false);
+                var cut = std.atomic.Value(u8).init(0);
+                const wd = std.Thread.spawn(.{}, callWatchdog, .{ t, &done, self.callTimeoutMs(), &cut }) catch null;
+                var joined = false;
+                defer if (wd) |th| {
+                    done.store(true, .release);
+                    if (!joined) th.join();
+                };
                 const call_id = t.sendRequest(io, "tools/call", params) catch |err| {
-                    // Pipe gone — server died. Flip connected so /mcp
-                    // connect's stale-session reaper respawns instead of
-                    // answering "already connected" to a dead process.
-                    self.connected = false;
+                    done.store(true, .release);
+                    if (wd) |th| th.join();
+                    joined = true;
+                    self.disconnect(io);
                     return err;
                 };
                 const maybe_reply = t.readReply(io, arena, call_id) catch |err| {
-                    self.connected = false;
+                    done.store(true, .release);
+                    if (wd) |th| th.join();
+                    joined = true;
+                    self.disconnect(io);
                     return err;
                 };
+                done.store(true, .release);
+                if (wd) |th| th.join();
+                joined = true;
+                if (cut.load(.acquire) != @backingInt(CallCut.none)) {
+                    // 是我们掐的：收尸、记状态、提示。下一次调用自动重连。
+                    self.disconnect(io);
+                    const why: []const u8 = if (cut.load(.acquire) == @backingInt(CallCut.timeout)) "超时" else "被用户取消";
+                    hooks_mod.pushNotice("MCP", "服务器 {s} 的一次调用{s}，服务器进程已终止；下一次调用会自动重连", .{ self.name, why });
+                    logger.warning("mcp: {s} call cut ({s})", .{ self.name, why });
+                    return if (cut.load(.acquire) == @backingInt(CallCut.timeout)) error.CallTimedOut else error.CallCancelled;
+                }
                 break :blk maybe_reply orelse {
-                    self.connected = false; // EOF mid-call: server died
+                    self.disconnect(io); // EOF mid-call: server died
+                    hooks_mod.pushNotice("MCP", "服务器 {s} 在调用中途断开；下一次调用会自动重连", .{self.name});
                     return error.CallFailed;
                 };
             },
@@ -305,6 +495,9 @@ pub const McpSession = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        if (self.cfg_argv.len > 0) self.allocator.free(self.cfg_argv);
+        if (self.cfg_env.len > 0) self.allocator.free(self.cfg_env);
+        if (self.cfg_headers.len > 0) self.allocator.free(self.cfg_headers);
         for (self.tool_names.items) |n| self.allocator.free(n);
         self.tool_names.deinit(self.allocator);
         for (self.tool_defs.items) |d| {
@@ -405,10 +598,14 @@ fn trampoline(
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const res = tc.session.callTool(io, arena.allocator(), tc.tool_name, args) catch |err| {
-        return registry.ToolResult{
-            .output = try allocator.print("MCP call failed: {s}", .{@errorName(err)}),
-            .is_error = true,
+        // 掉线 / 被掐断的几种各有各的下一步（见 callTool）。
+        const out = switch (err) {
+            error.ServerUnavailable => try allocator.print("MCP server '{s}' is paused: an earlier call timed out or was cancelled and reconnecting failed — run /mcp connect {s} to restore it", .{ tc.session.name, tc.session.name }),
+            error.CallTimedOut => try allocator.print("MCP call to '{s}' timed out and the server was stopped; the next call reconnects automatically", .{tc.session.name}),
+            error.CallCancelled => try allocator.print("MCP call to '{s}' was cancelled (Esc); the next call reconnects automatically", .{tc.session.name}),
+            else => try allocator.print("MCP call failed ({s}) on server '{s}'", .{ @errorName(err), tc.session.name }),
         };
+        return registry.ToolResult{ .output = out, .is_error = true };
     };
     // The result text is arena-owned; the registry contract expects
     // allocator-owned output.
@@ -483,4 +680,130 @@ test "encodeCursorParam JSON-escapes the cursor" {
     defer arena.deinit();
     const p = try encodeCursorParam(arena.allocator(), "a\"b");
     try std.testing.expectEqualStrings("{\"cursor\":\"a\\\"b\"}", p);
+}
+
+// ── tests ──────────────────────────────────────────────────────────────
+
+/// 不依赖 python 的假 MCP 服务器（sh）：按行读 JSON-RPC，按方法回固定结果。
+/// 环境变量 HANG_FLAG 指向的文件存在时，tools/call 挂住不回（测超时 / 取消）。
+const mock_server_sh =
+    \\#!/bin/sh
+    \\while IFS= read -r line; do
+    \\  id=`printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'`
+    \\  case "$line" in
+    \\    *notifications/*) : ;;
+    \\    *'"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"mock-sh","version":"1"},"capabilities":{}}}\n' "$id" ;;
+    \\    *'"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"d","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    \\    *'"tools/call"'*)
+    \\      if [ -f "$HANG_FLAG" ]; then sleep 600; else printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"pong"}]}}\n' "$id"; fi ;;
+    \\  esac
+    \\done
+;
+
+test "MCP call watchdog: a hung tools/call is cut, Esc cancels it, the next call reconnects (2026-12-15)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const fs_ops = @import("../util/fs_ops.zig");
+    const util_time2 = @import("../util/time.zig");
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var dbuf: [128]u8 = undefined;
+    const dir = try std.mem.print(&dbuf, "/tmp/ziv_mcpwd_{d}", .{util_time2.nowMillis()});
+    try fs_ops.ensureDir(dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var sbuf: [160]u8 = undefined;
+    const script = try std.mem.print(&sbuf, "{s}/server.sh", .{dir});
+    var hbuf: [160]u8 = undefined;
+    const hang_flag = try std.mem.print(&hbuf, "{s}/hang", .{dir});
+    try fs_ops.writeFile(script, mock_server_sh);
+    hooks_mod.clearNoticesForTest();
+    defer hooks_mod.clearNoticesForTest();
+
+    var sess = McpSession{ .allocator = alloc, .name = "mock", .allocator_io = io };
+    defer sess.deinit();
+    try sess.connect(io, .{
+        .name = "mock",
+        .argv = &.{ "/bin/sh", script },
+        // mcp.json 的 env：HANG_FLAG 就是经它传给子进程的（顺带验 env 透传）。
+        .env = &.{.{ .name = "HANG_FLAG", .value = hang_flag }},
+        .call_timeout_ms = 400,
+    });
+    try std.testing.expect(sess.connected);
+    try std.testing.expectEqual(@as(usize, 1), sess.tool_names.items.len);
+    {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const r = try sess.callTool(io, arena.allocator(), "echo", null);
+        try std.testing.expectEqualStrings("pong", r.text);
+    }
+
+    // ① 挂住的调用：看门狗到 400ms 杀掉服务器，调用带着明确的错误回来
+    //    （此前没有超时——这一批工具永远等不回来）。
+    try fs_ops.writeFile(hang_flag, "1");
+    var t0 = util_time2.nowMillis();
+    try std.testing.expectError(error.CallTimedOut, sess.callTool(io, scratchArena(io), "echo", null));
+    var elapsed = util_time2.nowMillis() - t0;
+    try std.testing.expect(elapsed < 8000);
+    try std.testing.expect(!sess.connected);
+
+    // ② 掉线之后，下一次调用自动重连并成功。
+    std.Io.Dir.cwd().deleteFile(io, hang_flag) catch {};
+    {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const r = try sess.callTool(io, arena.allocator(), "echo", null);
+        try std.testing.expectEqualStrings("pong", r.text);
+    }
+    try std.testing.expect(sess.connected);
+
+    // ③ Esc：用户取消了这一批工具，在飞的调用立刻被掐断。
+    try fs_ops.writeFile(hang_flag, "1");
+    cancel_mod.toolBatchReset();
+    defer cancel_mod.toolBatchReset();
+    const Canceller = struct {
+        fn run() void {
+            wincompat.sleepMs(300);
+            cancel_mod.toolBatchCancel();
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Canceller.run, .{});
+    t0 = util_time2.nowMillis();
+    try std.testing.expectError(error.CallCancelled, sess.callTool(io, scratchArena(io), "echo", null));
+    elapsed = util_time2.nowMillis() - t0;
+    th.join();
+    cancel_mod.toolBatchReset();
+    try std.testing.expect(elapsed < 3000); // 不是等满 400ms 的调用上限，更不是 120s
+    try std.testing.expect(!sess.connected);
+
+    // ④ 重连失败：服务器起不来（脚本删了）→ 这一次调用报 ServerUnavailable，
+    //    进入退避；紧接着再调一次**快速**失败（不再等握手），直到退避期满。
+    std.Io.Dir.cwd().deleteFile(io, script) catch {};
+    try std.testing.expectError(error.ServerUnavailable, sess.callTool(io, scratchArena(io), "echo", null));
+    try std.testing.expect(sess.reconnect_not_before > util_time2.nowMillis());
+    t0 = util_time2.nowMillis();
+    try std.testing.expectError(error.ServerUnavailable, sess.callTool(io, scratchArena(io), "echo", null));
+    elapsed = util_time2.nowMillis() - t0;
+    try std.testing.expect(elapsed < 200);
+
+    // 提示队列里有带 MCP 标签的行（主线程在提示符处打印）。
+    if (hooks_mod.takeNotices(alloc)) |lines| {
+        defer hooks_mod.freeNotices(alloc, lines);
+        var mcp_notes: usize = 0;
+        for (lines) |n| {
+            if (std.mem.eql(u8, n.tag, "MCP")) mcp_notes += 1;
+        }
+        try std.testing.expect(mcp_notes >= 3); // 超时、重连成功、取消、重连失败
+    } else {
+        return error.TestUnexpectedResult;
+    }
+}
+
+/// 上面测试里「只关心错误、不读结果」的调用用的一次性 arena（进程级分配器，
+/// 调用结束即弃——测试不审计这块）。
+var scratch_arena_state: ?std.heap.ArenaAllocator = null;
+fn scratchArena(io: std.Io) std.mem.Allocator {
+    _ = io;
+    if (scratch_arena_state == null) scratch_arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    return scratch_arena_state.?.allocator();
 }

@@ -30,7 +30,7 @@ test "MCP stdio spike: initialize, tools/list, tools/call against mock" {
     defer io_state.deinit();
     const io = io_state.io();
 
-    const t = try stdio.StdioTransport.spawn(std.testing.allocator, io, &.{ "python3", mock });
+    const t = try stdio.StdioTransport.spawn(std.testing.allocator, io, &.{ "python3", mock }, &.{});
     defer t.close(io);
 
     // 1. initialize
@@ -93,7 +93,7 @@ test "MCP real handshake: Playwright server lists browser tools" {
     defer io_state.deinit();
     const io = io_state.io();
 
-    const t = try stdio.StdioTransport.spawn(alloc, io, argv.items);
+    const t = try stdio.StdioTransport.spawn(alloc, io, argv.items, &.{});
     defer t.close(io);
 
     const init_params = "{\"protocolVersion\":\"" ++ protocol_version ++ "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ziv\",\"version\":\"" ++ version_mod.version ++ "\"}}";
@@ -132,7 +132,7 @@ test "MCP HTTP transport: initialize, tools/list, tools/call" {
     const url = try std.testing.allocator.print("http://127.0.0.1:{s}/mcp", .{port_str});
     defer std.testing.allocator.free(url);
 
-    const t = try http.HttpTransport.spawn(std.testing.allocator, io, url);
+    const t = try http.HttpTransport.spawn(std.testing.allocator, io, url, &.{});
     defer t.deinit();
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

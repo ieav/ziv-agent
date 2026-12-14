@@ -1529,12 +1529,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // 钩子异常的可见提示（2026-12-14，TODO P60 B2）：PreToolUse 超时 / 起不来 /
         // 非 2 的非零退出都是放行——语义不变，但此前只有 ziv.log 里有一行。钩子
         // 可能在工具线程上跑，所以由这里（提示符循环顶、主线程）统一打印。
+        // （2026-12-15 起队列带标签：MCP 的超时 / 自动重连结果也从这里出。）
         if (hooks_mod.takeNotices(allocator)) |lines| {
-            for (lines) |ln| {
-                std.Io.Writer.print(w, "\x1b[33m[钩子异常] {s}\x1b[0m\n", .{ln}) catch {};
-                allocator.free(ln);
+            for (lines) |n| {
+                std.Io.Writer.print(w, "\x1b[33m[{s}] {s}\x1b[0m\n", .{ n.tag, n.text }) catch {};
             }
-            allocator.free(lines);
+            hooks_mod.freeNotices(allocator, lines);
         }
 
         // Hot-reload: a settings file changed on disk since the last prompt
@@ -3915,16 +3915,26 @@ pub fn connectMcpServer(
     if (handshake_timeout_ms > 0) cfg.handshake_timeout_ms = handshake_timeout_ms;
     if (entry.url) |u| {
         cfg.url = u;
+        cfg.headers = blk: {
+            // mcp.json 的 headers（鉴权 Token 等，2026-12-15）：字符串借自配置条目。
+            const hs = alloc.alloc(std.http.Header, entry.headers.len) catch break :blk &.{};
+            for (hs, entry.headers) |*dst, kv| dst.* = .{ .name = kv.name, .value = kv.value };
+            break :blk hs;
+        };
     } else {
-        cfg.argv = mcp_mod.config.splitCommand(alloc, entry.command) catch {
+        const argv = entry.argv(alloc) catch {
             try std.Io.Writer.writeAll(w, "  Failed to parse command\n\n");
             sess.deinit();
             alloc.free(sess.name);
             alloc.destroy(sess);
             return;
         };
+        cfg.argv = argv;
+        cfg.env = entry.env;
+        defer mcp_mod.config.freeArgv(alloc, argv);
     }
-    defer if (cfg.argv.len > 0) alloc.free(cfg.argv);
+    cfg.call_timeout_ms = entry.timeout_ms;
+    defer if (cfg.headers.len > 0) alloc.free(cfg.headers);
     sess.connect(io, cfg) catch |err| {
         try std.Io.Writer.print(w, "  Connect failed: {s}\n  ({s}: {s})\n\n", .{ @errorName(err), if (entry.url != null) "url" else "command", if (entry.url) |u| u else entry.command });
         sess.deinit();

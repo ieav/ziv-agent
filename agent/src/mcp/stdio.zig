@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const wincompat = @import("../util/wincompat.zig");
 const jsonrpc = @import("jsonrpc.zig");
+const KV = @import("config.zig").KV;
 
 pub const StdioTransport = struct {
     allocator: std.mem.Allocator,
@@ -30,15 +31,16 @@ pub const StdioTransport = struct {
     /// immediate-write handshakes work, delayed writes wedge forever,
     /// python children are unaffected). Blocking pipes restore the POSIX
     /// contract for every child.
-    pub fn spawn(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) anyerror!*Self {
+    /// `env_extra`：在继承的环境之上覆盖/追加的变量（mcp.json 的 env）。
+    pub fn spawn(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, env_extra: []const KV) anyerror!*Self {
         if (builtin.os.tag == .windows) {
             return error.StdioUnsupported; // M3: CreatePipe lands here
         } else {
-            return spawnPosix(allocator, io, argv);
+            return spawnPosix(allocator, io, argv, env_extra);
         }
     }
 
-    fn spawnPosix(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8) anyerror!*Self {
+    fn spawnPosix(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, env_extra: []const KV) anyerror!*Self {
         const self = try allocator.create(Self);
         errdefer allocator.destroy(self);
         self.* = .{
@@ -55,6 +57,13 @@ pub const StdioTransport = struct {
         };
 
         self.env_map = buildEnvironMap(allocator) catch null;
+        if (self.env_map) |m| {
+            // mcp.json 的 env 覆盖继承来的同名变量（put 会拷贝键值）。
+            for (env_extra) |kv| {
+                if (kv.name.len == 0) continue;
+                m.put(kv.name, kv.value) catch {};
+            }
+        }
         self.child = std.process.spawn(io, .{
             .exe = .detect,
             .argv = argv,

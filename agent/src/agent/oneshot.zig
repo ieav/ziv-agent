@@ -74,12 +74,11 @@ pub fn run(
     // 提示符循环顶打印；不取的话它们永远没人看到——审查发现）。
     defer {
         if (hooks_mod.takeNotices(alloc)) |lines| {
-            for (lines) |ln| {
-                logger.warning("hook anomaly: {s}", .{ln});
-                std.Io.Writer.print(err_w, "ziv: [钩子异常] {s}\n", .{ln}) catch {};
-                alloc.free(ln);
+            for (lines) |n| {
+                logger.warning("{s}: {s}", .{ n.tag, n.text });
+                std.Io.Writer.print(err_w, "ziv: [{s}] {s}\n", .{ n.tag, n.text }) catch {};
             }
-            alloc.free(lines);
+            hooks_mod.freeNotices(alloc, lines);
         }
     }
 
