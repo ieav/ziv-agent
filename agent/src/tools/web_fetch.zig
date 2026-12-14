@@ -52,13 +52,19 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
         return registry.ToolResult{ .output = alloc.dupe(u8, "Invalid URL") catch "", .is_error = true };
     };
 
-    // 首跳 SSRF 闸（fail closed：解析失败即拒）。
+    // 首跳 SSRF 闸（fail closed：解析失败即拒）。三态分型报错——此前域名
+    // 根本解析不了（ssrf.zig 2026-12-15 的说明），报的却是「解析到内网地址」。
     var prev_host = uriHostText(current_uri);
-    if (!ssrf.hostAllowed(io, prev_host)) {
-        return registry.ToolResult{
+    switch (ssrf.checkHost(io, prev_host)) {
+        .allowed => {},
+        .private_address => return registry.ToolResult{
             .output = try alloc.print("blocked: {s} resolves to a private/loopback/link-local address (SSRF guard)", .{prev_host}),
             .is_error = true,
-        };
+        },
+        .lookup_failed => return registry.ToolResult{
+            .output = try alloc.print("blocked: host {s} could not be resolved (DNS lookup failed; only public http(s) hosts can be fetched)", .{prev_host}),
+            .is_error = true,
+        },
     }
 
     // Location 解析缓冲（resolveInPlace 的产物引用它，须活过整个循环）。
@@ -112,11 +118,16 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
                 return registry.ToolResult{ .output = try alloc.print("redirect to non-http scheme blocked: {s}", .{next_uri.scheme}), .is_error = true };
             }
             const next_host = uriHostText(next_uri);
-            if (!ssrf.hostAllowed(io, next_host)) {
-                return registry.ToolResult{
+            switch (ssrf.checkHost(io, next_host)) {
+                .allowed => {},
+                .private_address => return registry.ToolResult{
                     .output = try alloc.print("redirect blocked: {s} resolves to a private/loopback/link-local address (SSRF guard)", .{next_host}),
                     .is_error = true,
-                };
+                },
+                .lookup_failed => return registry.ToolResult{
+                    .output = try alloc.print("redirect blocked: host {s} could not be resolved (DNS lookup failed)", .{next_host}),
+                    .is_error = true,
+                },
             }
             if (!hostHopAllowed(prev_host, next_host)) {
                 // CC 同语义：跨源不自动跟随，返回新 URL 让模型显式重新

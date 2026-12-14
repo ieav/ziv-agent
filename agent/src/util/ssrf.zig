@@ -53,12 +53,60 @@ fn v4Allowed(b: [4]u8) bool {
     return true;
 }
 
-/// host 文本（字面 IP 或域名）→ resolve → 校验。解析失败按拒（fail
-/// closed：一个连 DNS 都查不到的 host 没有放行的理由）。
-pub fn hostAllowed(io: std.Io, host: []const u8) bool {
-    if (host.len == 0) return false;
-    const addr = std.Io.net.IpAddress.resolve(io, host, 0) catch return false;
-    return addressAllowed(addr);
+/// host 校验的三态结果（调用方据此分型报错——解析失败和内网地址不是一回事）。
+pub const HostCheck = enum { allowed, private_address, lookup_failed };
+
+/// host 文本 → 解析 → 校验。解析失败按拒（fail closed：一个连 DNS 都查不到
+/// 的 host 没有放行的理由）。
+///
+/// 2026-12-15：此前这里只有 `IpAddress.resolve(io, host, 0)`——它在 Zig 0.17
+/// 里**只解析字面量 IP**，不做 DNS（域名查询在 `net.HostName.lookup`）。
+/// 于是 `example.com`、`github.com`、`localhost` 一律 ParseFailed → 拒，
+/// WebFetch 自 2026-11-19 加这道闸起对所有正常域名都不可用，报的还是
+/// 「解析到内网地址」。现在：字面 IP 直接判；域名走 DNS，取回的地址
+/// **只要有一个在内网就拒**，一个都没取回也拒。
+pub fn checkHost(io: std.Io, host: []const u8) HostCheck {
+    if (host.len == 0) return .lookup_failed;
+    if (std.Io.net.IpAddress.resolve(io, host, 0)) |addr| {
+        return if (addressAllowed(addr)) .allowed else .private_address;
+    } else |_| {}
+    const name = std.Io.net.HostName.init(host) catch return .lookup_failed;
+    // 队列容量给足 16（std 的约定：≥16 时 lookup 保证不阻塞在放结果上）。
+    var slots: [32]std.Io.net.HostName.LookupResult = undefined;
+    var resolved = std.Io.Queue(std.Io.net.HostName.LookupResult).init(&slots);
+    std.Io.net.HostName.lookup(name, io, &resolved, .{ .port = 0 }) catch return .lookup_failed;
+    var addresses: usize = 0;
+    while (true) {
+        var one: [1]std.Io.net.HostName.LookupResult = undefined;
+        const got = resolved.getUncancelable(io, &one, 1) catch break; // closed = 没有了
+        if (got == 0) break;
+        switch (one[0]) {
+            .address => |addr| {
+                addresses += 1;
+                if (!addressAllowed(addr)) return .private_address;
+            },
+            .canonical_name => {},
+        }
+    }
+    return if (addresses > 0) .allowed else .lookup_failed;
+}
+
+test "checkHost: literal IPs keep their verdict; localhost resolves and is rejected (2026-12-15)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var io_state = std.Io.Threaded.init(arena.allocator(), .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    // 字面 IP：原先就正确的那一支不变。
+    try std.testing.expectEqual(HostCheck.private_address, checkHost(io, "127.0.0.1"));
+    try std.testing.expectEqual(HostCheck.private_address, checkHost(io, "10.0.0.1"));
+    try std.testing.expectEqual(HostCheck.allowed, checkHost(io, "8.8.8.8"));
+    try std.testing.expectEqual(HostCheck.lookup_failed, checkHost(io, ""));
+    // 域名走 DNS（不依赖外网）：localhost 经 /etc/hosts 解析到环回 → 拒。
+    // 这一条在修复前是 lookup_failed 之外的另一处错——域名根本没解析。
+    if (checkHost(io, "localhost") == .lookup_failed) return error.SkipZigTest; // 没有 /etc/hosts 的环境
+    try std.testing.expectEqual(HostCheck.private_address, checkHost(io, "localhost"));
+    // 公网域名的放行用例在 e2e（要联网）：example.com → allowed。
 }
 
 test "T6.1b addressAllowed: private/loopback/link-local all rejected, public passes" {
