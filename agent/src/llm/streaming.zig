@@ -139,6 +139,8 @@ pub const ClaudeStreamState = struct {
     /// REPL surfaces a `max_tokens` cap honestly instead of defaulting to
     /// end_turn — see provider.DoneInfo.
     stop_reason: ?provider.CompleteResponse.StopReason = null,
+    /// 参数被截断、因此没发出的调用个数（见 flushTool）。
+    truncated: u32 = 0,
 
     const ToolAcc = struct {
         index: usize,
@@ -301,11 +303,15 @@ pub const ClaudeStreamState = struct {
             var acc = self.tools.orderedRemove(i);
             defer acc.json.deinit(self.allocator);
             const a = self.arena.allocator();
-            const input: std.json.Value = if (acc.json.items.len > 0)
-                std.json.parseFromSliceLeaky(std.json.Value, a, acc.json.items, .{}) catch
-                    std.json.Value{ .object = .empty }
-            else
-                std.json.Value{ .object = .empty };
+            // partial_json 拼完仍解析不出 JSON = 被输出上限截断（见
+            // provider.parseToolArguments）：不发出这个调用。
+            const input = switch (provider.parseToolArguments(a, acc.json.items)) {
+                .ok => |v| v,
+                .truncated => {
+                    self.truncated += 1;
+                    return;
+                },
+            };
             const id = if (acc.id.len > 0) acc.id else try a.print("toolu_{d}", .{acc.index});
             try cb(ctx, .{ .tool_call = .{ .id = id, .name = acc.name, .input = input } });
             return;

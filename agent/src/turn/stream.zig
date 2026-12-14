@@ -68,6 +68,9 @@ const StreamAgg = struct {
     last_event_ms: i64 = 0,
     /// First non-tick stream event (0 = none yet) → CompleteResponse.ttft_ms.
     first_event_ms: i64 = 0,
+    /// 参数被输出上限截断、因此没发出的工具调用个数（各后端在 `.done`
+    /// 里上报，见 provider.parseToolArguments）。
+    truncated_calls: u32 = 0,
 
     fn deinit(self: *StreamAgg) void {
         self.line_buf.deinit(self.alloc);
@@ -96,6 +99,7 @@ const StreamAgg = struct {
         self.done_seen = false;
         self.saw_error = null;
         self.first_event_ms = 0;
+        self.truncated_calls = 0;
     }
 
     /// Flush one buffered output line above the live region. The buffer is
@@ -331,6 +335,19 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
             // says.
             if (u.stop_reason) |sr| {
                 if (self.stop_reason != .tool_use) self.stop_reason = sr;
+            }
+            // 有工具调用的参数被上限截断：这一份里**已经发出**的完整调用
+            // 也一并作废（执行一半再让模型重来，不如整体按预算耗尽重发）。
+            // 它们的预览行留在转写里；下面的重发会重新生成。
+            if (u.truncated_calls > 0) {
+                self.truncated_calls = u.truncated_calls;
+                for (self.tools.items) |*tu| {
+                    self.alloc.free(tu.id);
+                    self.alloc.free(tu.name);
+                    freeJsonValue(self.alloc, tu.input);
+                }
+                self.tools.clearRetainingCapacity();
+                self.stop_reason = .max_tokens;
             }
         },
         .error_occurred => |e| self.saw_error = e,
@@ -703,6 +720,7 @@ pub fn streamComplete(
         .content = try blocks.toOwnedSlice(alloc),
         .usage = agg.usage,
         .stop_reason = agg.stop_reason,
+        .truncated_calls = agg.truncated_calls,
         // Time to first token: first non-tick stream event minus request
         // start; -1 when the gateway never sent one (error/empty).
         .ttft_ms = if (agg.first_event_ms != 0) agg.first_event_ms - agg.req_t0 else -1,

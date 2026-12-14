@@ -765,6 +765,11 @@ pub fn applyHybridLayout(history: *std.ArrayList(llm.Message), alloc: std.mem.Al
     }
     // Ownership moved into history: neutralize the defer's cleanup.
     tail.clearRetainingCapacity();
+    // 最后一道配对保险（2026-12-15）：切点由 hybridSplit 保证不落在 tool_use 与
+    // 它的结果之间，但这是唯一一个改写历史后**没有**调 repairToolPairing 的
+    // 地方（/undo、/rewind、fork 都调了）。真出现孤儿就按两端裁回合法边界——
+    // 宁可少一条结果，不能让此后每次请求都 400。
+    repairToolPairing(history, alloc);
     _ = foldOldToolResults(history.items, alloc);
     return slimToolResults(history.items, alloc);
 }
@@ -2971,4 +2976,59 @@ test "compactHistoryPhi fires the PreCompact hook only when it actually compacts
 fn fileExistsAt(io: std.Io, path: []const u8) bool {
     _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return true;
+}
+
+test "applyHybridLayout: the kept tail is wire-valid — no orphan tool_result after the summary (2026-12-15)" {
+    // 真实形状（每轮 user → assistant(tool_use) → user(tool_result)），最后一轮
+    // 是一次 46 KiB 的 FileRead。token 帽在薄 assistant 上冲破时，旧切点落在
+    // 它后面的结果消息上：布局之后是 [system, user(摘要), user(tool_result)…]，
+    // 孤儿 tool_result 让此后每次请求 400、/undo 够不到。现在切点退到
+    // assistant(tool_use)，布局后历史两种线格式都合法。
+    const alloc = std.testing.allocator;
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (history.items) |m| freeMessage(m, alloc);
+        history.deinit(alloc);
+    }
+    const sysb = try alloc.alloc(llm.ContentBlock, 1);
+    sysb[0] = .{ .text = try alloc.dupe(u8, "SYSTEM") };
+    try history.append(alloc, .{ .role = .system, .content = sysb, .timestamp = 0 });
+    var r: usize = 0;
+    while (r < 7) : (r += 1) {
+        const ub = try alloc.alloc(llm.ContentBlock, 1);
+        ub[0] = .{ .text = try alloc.dupe(u8, "do the thing") };
+        try history.append(alloc, .{ .role = .user, .content = ub, .timestamp = 0, .is_prompt = true });
+        const cb = try alloc.alloc(llm.ContentBlock, 1);
+        cb[0] = .{ .tool_use = .{ .id = try alloc.dupe(u8, "call"), .name = try alloc.dupe(u8, "FileRead"), .input = .null } };
+        try history.append(alloc, .{ .role = .assistant, .content = cb, .timestamp = 0 });
+        const rb = try alloc.alloc(llm.ContentBlock, 1);
+        const big = if (r == 6) try alloc.alloc(u8, 46 * 1024) else try alloc.dupe(u8, "ok");
+        if (r == 6) @memset(big, 'x');
+        rb[0] = .{ .tool_result = .{ .tool_use_id = try alloc.dupe(u8, "call"), .content = big } };
+        try history.append(alloc, .{ .role = .user, .content = rb, .timestamp = 0 });
+    }
+    const split = compaction.hybridSplit(history.items, compaction.HYBRID_KEEP_ROUNDS);
+    _ = try applyHybridLayout(&history, alloc, split, "earlier rounds condensed");
+
+    // history[0] 是 system，history[1] 是摘要（user）。
+    try std.testing.expect(history.items[0].role == .system);
+    try std.testing.expect(history.items[1].role == .user and !isPureToolResultMessage(history.items[1]));
+    // 不变量：每条纯 tool_result 消息，前面紧邻一条带 tool_use 的 assistant；
+    // 历史不以悬空的 tool_use 收尾。
+    var i: usize = 1;
+    while (i < history.items.len) : (i += 1) {
+        if (!isPureToolResultMessage(history.items[i])) continue;
+        try std.testing.expect(i >= 2);
+        const prev = history.items[i - 1];
+        try std.testing.expect(prev.role == .assistant and messageHasToolUse(prev));
+    }
+    try std.testing.expect(!(history.items[history.items.len - 1].role == .assistant and messageHasToolUse(history.items[history.items.len - 1])));
+    // 保留窗确实带进了那次大读取（瘦身会把正文缩到头部 + 标记）。
+    var saw_big = false;
+    for (history.items[2..]) |m| {
+        for (m.content) |b| {
+            if (b == .tool_result and std.mem.indexOf(u8, b.tool_result.content, "ToolRecall") != null) saw_big = true;
+        }
+    }
+    try std.testing.expect(saw_big);
 }

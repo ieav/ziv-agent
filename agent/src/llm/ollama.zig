@@ -125,6 +125,7 @@ pub const OllamaProvider = struct {
         defer line_buf.deinit(self.allocator);
         var total_usage: ?provider.Usage = null;
         var total_stop: ?provider.CompleteResponse.StopReason = null;
+        var total_truncated: u32 = 0;
         var read_err: ?anyerror = null;
 
         while (true) {
@@ -155,8 +156,12 @@ pub const OllamaProvider = struct {
                         const res = try self.handleStreamLine(line_buf.items, ctx, cb);
                         if (res.usage) |u| total_usage = u;
                         if (res.stop_reason) |sr| total_stop = sr;
+                        if (res.truncated > 0) {
+                            total_truncated += res.truncated;
+                            total_stop = .max_tokens;
+                        }
                         if (res.finished) {
-                            try cb(ctx, .{ .done = .{ .usage = total_usage, .stop_reason = total_stop } });
+                            try cb(ctx, .{ .done = .{ .usage = total_usage, .stop_reason = total_stop, .truncated_calls = total_truncated } });
                             return;
                         }
                         line_buf.shrinkRetainingCapacity(0);
@@ -176,6 +181,10 @@ pub const OllamaProvider = struct {
             const res = try self.handleStreamLine(line_buf.items, ctx, cb);
             if (res.usage) |u| total_usage = u;
             if (res.stop_reason) |sr| total_stop = sr;
+            if (res.truncated > 0) {
+                total_truncated += res.truncated;
+                total_stop = .max_tokens;
+            }
         }
 
         if (read_err) |e| {
@@ -195,7 +204,7 @@ pub const OllamaProvider = struct {
             } });
             return;
         }
-        try cb(ctx, .{ .done = .{ .usage = total_usage, .stop_reason = total_stop } });
+        try cb(ctx, .{ .done = .{ .usage = total_usage, .stop_reason = total_stop, .truncated_calls = total_truncated } });
     }
 
     fn supportsToolUse(ptr: *anyopaque) bool {
@@ -401,6 +410,9 @@ pub const OllamaProvider = struct {
         var content_blocks: std.ArrayList(provider.ContentBlock) = .empty;
         errdefer content_blocks.deinit(self.allocator);
         var tool_count: usize = 0;
+        // 参数被截断的调用不进响应；有被截断的，这一份里的调用全部不发
+        // （与 openai.zig parseResponse 同一规则）。
+        var truncated_calls: u32 = 0;
 
         if (parsed.object.get("message")) |msg| {
             if (msg == .object) {
@@ -413,9 +425,19 @@ pub const OllamaProvider = struct {
                 if (msg.object.get("tool_calls")) |tool_calls| {
                     if (tool_calls == .array) {
                         for (tool_calls.array.items) |tc| {
-                            const tu = parseToolCall(arena.allocator(), tc, tool_count) orelse continue;
+                            const tu = parseToolCall(arena.allocator(), tc, tool_count, &truncated_calls) orelse continue;
                             tool_count += 1;
                             try content_blocks.append(self.allocator, .{ .tool_use = tu });
+                        }
+                        if (truncated_calls > 0) {
+                            var k: usize = 0;
+                            while (k < content_blocks.items.len) {
+                                if (content_blocks.items[k] == .tool_use) {
+                                    _ = content_blocks.orderedRemove(k);
+                                    continue;
+                                }
+                                k += 1;
+                            }
                         }
                     }
                 }
@@ -428,7 +450,9 @@ pub const OllamaProvider = struct {
         // 输出被 num_predict 截断时调用方不知道。提取窗靠 stop_reason 打截断
         // 标记，这里不报，截断的窗就只能靠"没有 JSON"兜住。与流式路径
         // （handleStreamLine）走同一个映射；带工具调用时仍报 tool_use。
-        if (tool_count == 0) {
+        if (truncated_calls > 0) {
+            stop_reason = .max_tokens; // 调用没发出去：按预算耗尽，让调用方的恢复梯子接管
+        } else if (tool_count == 0) {
             if (stopReasonFromDoneReason(parsed.object.get("done_reason"))) |sr| stop_reason = sr;
         }
 
@@ -449,6 +473,7 @@ pub const OllamaProvider = struct {
             .usage = usage,
             .stop_reason = stop_reason,
             .dom_arena = arena,
+            .truncated_calls = truncated_calls,
         };
     }
 
@@ -469,6 +494,8 @@ pub const OllamaProvider = struct {
         /// the REPL — a `length` cap must surface as max_tokens, not the
         /// consumer's end_turn default.
         stop_reason: ?provider.CompleteResponse.StopReason = null,
+        /// 本行里参数被截断、因此没发出的工具调用个数（见 parseToolCall）。
+        truncated: u32 = 0,
     };
 
     /// Process one line-delimited stream JSON object. Emits events through
@@ -526,8 +553,14 @@ pub const OllamaProvider = struct {
         // Ollama delivers tool_calls complete on a single line.
         if (msg.object.get("tool_calls")) |tool_calls| {
             if (tool_calls == .array) {
+                // 两遍：先数有没有被截断的，有就一个都不发（与其它后端同一规则）。
+                var truncated: u32 = 0;
                 for (tool_calls.array.items, 0..) |tc, seq| {
-                    const tu = parseToolCall(line_arena.allocator(), tc, seq) orelse continue;
+                    _ = parseToolCall(line_arena.allocator(), tc, seq, &truncated);
+                }
+                if (truncated > 0) return .{ .truncated = truncated };
+                for (tool_calls.array.items, 0..) |tc, seq| {
+                    const tu = parseToolCall(line_arena.allocator(), tc, seq, &truncated) orelse continue;
                     try cb(ctx, .{ .tool_call = tu });
                 }
             }
@@ -549,7 +582,9 @@ pub const OllamaProvider = struct {
 
     /// Parse one OpenAI-style tool_call entry into a ToolUseBlock. `seq`
     /// disambiguates synthesized ids (Ollama carries no call ids).
-    fn parseToolCall(a: std.mem.Allocator, tc: std.json.Value, seq: usize) ?provider.ToolUseBlock {
+    /// `truncated`：参数非空却解析不出 JSON 时 +1 并返回 null（被输出上限
+    /// 截断的调用不发出——见 provider.parseToolArguments）。
+    fn parseToolCall(a: std.mem.Allocator, tc: std.json.Value, seq: usize, truncated: *u32) ?provider.ToolUseBlock {
         if (tc != .object) return null;
         const func = tc.object.get("function") orelse return null;
         if (func != .object) return null;
@@ -558,8 +593,13 @@ pub const OllamaProvider = struct {
         const input: std.json.Value = blk: {
             const args = func.object.get("arguments") orelse break :blk std.json.Value{ .object = .empty };
             switch (args) {
-                .string => |s| break :blk std.json.parseFromSliceLeaky(std.json.Value, a, s, .{}) catch
-                    std.json.Value{ .object = .empty },
+                .string => |s| switch (provider.parseToolArguments(a, s)) {
+                    .ok => |v| break :blk v,
+                    .truncated => {
+                        truncated.* += 1;
+                        return null;
+                    },
+                },
                 .object => break :blk args,
                 else => break :blk std.json.Value{ .object = .empty },
             }

@@ -222,6 +222,7 @@ pub const ClaudeProvider = struct {
                         try cb(ctx, .{ .done = .{
                             .usage = agg.usageValue(),
                             .stop_reason = agg.stopReasonValue(),
+                            .truncated_calls = agg.truncated,
                         } });
                         return;
                     }
@@ -253,6 +254,7 @@ pub const ClaudeProvider = struct {
         try cb(ctx, .{ .done = .{
             .usage = agg.usageValue(),
             .stop_reason = agg.stopReasonValue(),
+            .truncated_calls = agg.truncated,
         } });
     }
 

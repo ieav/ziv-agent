@@ -120,6 +120,10 @@ pub const CompleteResponse = struct {
     /// (turn/stream.zig) from the first non-tick stream event; non-stream
     /// `complete()` callers leave the default (-1 = unknown).
     ttft_ms: i64 = -1,
+    /// 这份响应里**参数被输出上限截断**、因此没有发出的工具调用个数
+    /// （2026-12-15，见 parseToolArguments）。> 0 时按「预算吃光」处理
+    /// （reasoningAteBudget），不拿残缺的调用去执行。
+    truncated_calls: u32 = 0,
 
     /// Free the content slice and the backing DOM arena.
     /// Note: any slices copied out of `content` dangle after this call.
@@ -159,6 +163,10 @@ pub const SLIVER_BYTES: usize = 12;
 /// 正常回答收下。正常的"长回答被上限截断"正文是长的，不算。
 pub fn reasoningAteBudget(resp: CompleteResponse, cap: u32) bool {
     if (!outputBudgetExhausted(resp.stop_reason, resp.usage.output_tokens, cap)) return false;
+    // 工具调用的参数被上限截断：模型显然没做完（正文再长也不是收尾），
+    // 一律按预算耗尽重发——此前这种调用被当成 `{}` 参数执行，报一串
+    // 「缺 content 字段」，下一轮升档重来、每次都撞同一个上限。
+    if (resp.truncated_calls > 0) return true;
     if (resp.content.len == 0) return true;
     var text_bytes: usize = 0;
     for (resp.content) |b| {
@@ -186,6 +194,10 @@ test "reasoningAteBudget: empty, sliver-text and unreported-reasoning shapes; a 
     try std.testing.expect(reasoningAteBudget(mk("IS", 16384, 0, .max_tokens), 16384));
     // 真被截断的长回答：正文是长的，不算（照旧收下）。
     try std.testing.expect(!reasoningAteBudget(mk("很长的一段正文，只是被上限截断了后面还有内容没写完而已", 16384, 3000, .max_tokens), 16384));
+    // 同样长的正文 + 一个被截断的工具调用：模型没做完，算（2026-12-15）。
+    var cut_call = mk("很长的一段正文，正文之后还有一个被上限截断的工具调用没发出去", 16384, 3000, .max_tokens);
+    cut_call.truncated_calls = 1;
+    try std.testing.expect(reasoningAteBudget(cut_call, 16384));
     // 没到上限（网关把长度上限报成 end_turn、输出却没顶到 cap 的情形不在判定内）。
     try std.testing.expect(!reasoningAteBudget(mk("状态", 900, 898, .end_turn), 16384));
     // outputBudgetExhausted 的两种证据。
@@ -227,7 +239,36 @@ pub const Usage = struct {
 pub const DoneInfo = struct {
     usage: ?Usage = null,
     stop_reason: ?CompleteResponse.StopReason = null,
+    /// 见 CompleteResponse.truncated_calls。
+    truncated_calls: u32 = 0,
 };
+
+/// 工具调用参数串的解析结果（三个后端共用，2026-12-15）。
+pub const ParsedArgs = union(enum) {
+    ok: std.json.Value,
+    /// 非空但解析不出 JSON：输出到上限时参数被拦腰截断的形状。
+    truncated,
+};
+
+/// 模型给的参数串 → 参数对象。空串 = 无参工具的合法形态，按 `{}`；非空却
+/// 解析不了**不再**悄悄当成 `{}`（此前三个后端都这么写）——思考型模型先把
+/// 预算花在推理上，再发一个大 FileWrite，JSON 截在半路：ziv 拿 `{}` 去执行，
+/// 工具报「缺 content 字段」，下一轮升到 high 再写一遍、又撞同一个上限。
+/// 调用方见 `.truncated` 就不发出这个调用，整份响应按预算耗尽处理。
+pub fn parseToolArguments(a: std.mem.Allocator, args: []const u8) ParsedArgs {
+    if (args.len == 0) return .{ .ok = .{ .object = .empty } };
+    return .{ .ok = std.json.parseFromSliceLeaky(std.json.Value, a, args, .{}) catch return .{ .truncated = {} } };
+}
+
+test "parseToolArguments: empty is {}, unparsable non-empty is truncated, good JSON passes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expect(parseToolArguments(a, "") == .ok);
+    try std.testing.expect(parseToolArguments(a, "{\"path\":\"a\"}") == .ok);
+    try std.testing.expect(parseToolArguments(a, "{\"path\":\"a\"") == .truncated);
+    try std.testing.expect(parseToolArguments(a, "{\"path\":") == .truncated);
+}
 
 pub const StreamEvent = union(enum) {
     content_delta: []const u8,

@@ -113,7 +113,7 @@ pub fn hybridSplit(messages: []const provider.Message, keep_rounds: usize) usize
                 // system prompt — still summarize from 1, never drop the head.
                 const round_start = @max(i, 1);
                 // 回合锚与 token 帽取更小保留窗者（帽先到 = 肥回合截短）。
-                if (capped_start) |cs| return @max(round_start, cs);
+                if (capped_start) |cs| return @max(round_start, backOffToolResults(messages, cs));
                 return round_start;
             }
         }
@@ -121,8 +121,30 @@ pub fn hybridSplit(messages: []const provider.Message, keep_rounds: usize) usize
     // 回合数不足（单回合马拉松：几百次工具调用全在一个 round）——原先
     // 这里返回 1 = 压缩罢工。现在 token 帽兜底切窗，旧段照样进摘要；
     // 从未超帽的小历史整体保留（确实无需压缩）。
-    if (capped_start) |cs| return cs;
+    if (capped_start) |cs| return backOffToolResults(messages, cs);
     return 1;
+}
+
+/// token 帽的切点不许落在纯 tool_result 消息上（2026-12-15）。帽在一条
+/// `assistant(tool_use)` 上被冲破时 `i + 1` 正是它的结果消息，最后一条
+/// 单独超帽时切点就是它自己——切出来保留窗以孤儿 tool_result 开头，前面
+/// 接的是摘要的 user 消息，下一次请求 400（OpenAI：tool 消息前面没有
+/// tool_calls；Claude：没有对应 tool_use 的 tool_result），而且 `/undo`
+/// 够不到、直到 `/clear` 为止。往前退过结果消息和它的 `assistant(tool_use)`，
+/// 保留窗以那条 assistant 开头——摘要（user）→ assistant(tool_use) →
+/// user(tool_result)，两种线格式都合法，最新的大结果也保住了。
+fn backOffToolResults(messages: []const provider.Message, start: usize) usize {
+    var s = start;
+    while (s > 1 and isPureToolResult(messages[s])) s -= 1;
+    return s;
+}
+
+fn isPureToolResult(m: provider.Message) bool {
+    if (m.role != .user or m.content.len == 0) return false;
+    for (m.content) |b| {
+        if (b != .tool_result) return false;
+    }
+    return true;
 }
 
 /// 上一版摘要消息的开头（turn/history.zig replaceHistoryWithSummary）。
@@ -314,9 +336,14 @@ test "hybridSplit: fat single-round marathon no longer refuses to compact (2026-
     @memset(fat, 'x');
     var msgs: std.ArrayList(provider.Message) = .empty;
     try msgs.append(alloc, .{ .role = .system, .content = text_blocks, .timestamp = 0 });
-    try msgs.append(alloc, .{ .role = .user, .content = text_blocks, .timestamp = 0 });
+    try msgs.append(alloc, .{ .role = .user, .content = text_blocks, .timestamp = 0, .is_prompt = true });
+    // 真实形状：每次工具调用是 assistant(tool_use) + user(tool_result) 一对
+    // （2026-12-15 之前这里是 12 条连着的 tool_result，中间没有 assistant）。
     var i: usize = 0;
     while (i < 12) : (i += 1) {
+        const ub = try alloc.alloc(provider.ContentBlock, 1);
+        ub[0] = .{ .tool_use = .{ .id = "t", .name = "FileRead", .input = .null } };
+        try msgs.append(alloc, .{ .role = .assistant, .content = ub, .timestamp = 0 });
         const tb = try alloc.alloc(provider.ContentBlock, 1);
         tb[0] = .{ .tool_result = .{ .tool_use_id = "t", .content = fat } };
         try msgs.append(alloc, .{ .role = .user, .content = tb, .timestamp = 0 });
@@ -324,9 +351,112 @@ test "hybridSplit: fat single-round marathon no longer refuses to compact (2026-
     const split = hybridSplit(msgs.items, 5);
     try std.testing.expect(split > 1); // 不再罢工
     try std.testing.expect(split < msgs.items.len); // 保留窗非空
-    // 保留窗体量有界：帽 12K tokens × 3B/token = 36KB，12 条 6KB = 72KB
-    // 全量必超帽——锚点应切在尾部一段。
-    try std.testing.expect(msgs.items.len - split < 12);
+    // 保留窗体量有界：帽 12K tokens，12 条 6KB（每条 ~2.1K tokens）全量必超帽
+    // ——保留窗只装得下尾部几对。
+    var tail_tok: u32 = 0;
+    for (msgs.items[split..]) |m| tail_tok += messageTokens(m);
+    try std.testing.expect(tail_tok <= KEEP_TAIL_TOKEN_CAP + 200);
+}
+
+test "hybridSplit: the token cap never orphans a tool_result (2026-12-15)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = [_]provider.ContentBlock{.{ .text = "x" }};
+    const small_res = [_]provider.ContentBlock{.{ .tool_result = .{ .tool_use_id = "t", .content = "ok" } }};
+
+    const pair = struct {
+        fn call(alloc: std.mem.Allocator, input: std.json.Value) provider.Message {
+            const b = alloc.alloc(provider.ContentBlock, 1) catch unreachable;
+            b[0] = .{ .tool_use = .{ .id = "t", .name = "FileRead", .input = input } };
+            return .{ .role = .assistant, .content = b, .timestamp = 0 };
+        }
+        fn result(alloc: std.mem.Allocator, body: []const u8) provider.Message {
+            const b = alloc.alloc(provider.ContentBlock, 1) catch unreachable;
+            b[0] = .{ .tool_result = .{ .tool_use_id = "t", .content = body } };
+            return .{ .role = .user, .content = b, .timestamp = 0 };
+        }
+    };
+
+    // 形状一：6 个普通回合 + 最后一轮一次 46 KiB 的 FileRead（读上限）。
+    // 帽在倒数第三条（薄 assistant）上被冲破 → 旧切点 i+1 是倒数第二条
+    // tool_result：保留窗以孤儿开头。
+    {
+        var msgs: std.ArrayList(provider.Message) = .empty;
+        try msgs.append(a, .{ .role = .system, .content = a.dupe(provider.ContentBlock, &text) catch unreachable, .timestamp = 0 });
+        var r: usize = 0;
+        while (r < 7) : (r += 1) {
+            try msgs.append(a, .{ .role = .user, .content = a.dupe(provider.ContentBlock, &text) catch unreachable, .timestamp = 0, .is_prompt = true });
+            const big = if (r == 6) blk: {
+                const buf = a.alloc(u8, 46 * 1024) catch unreachable;
+                @memset(buf, 'x');
+                break :blk buf;
+            } else "ok";
+            try msgs.append(a, pair.call(a, .null));
+            try msgs.append(a, pair.result(a, big));
+        }
+        const split = hybridSplit(msgs.items, 5);
+        try std.testing.expect(split > 1 and split < msgs.items.len);
+        // 保留窗不以孤儿 tool_result 开头；以 assistant 开头的话必须带 tool_use
+        // （摘要 user → assistant(tool_use) → user(tool_result) 是合法线格式）。
+        try std.testing.expect(!isPureToolResult(msgs.items[split]));
+        if (msgs.items[split].role == .assistant) {
+            var has_use = false;
+            for (msgs.items[split].content) |b| {
+                if (b == .tool_use) has_use = true;
+            }
+            try std.testing.expect(has_use);
+        }
+        // 最新那条大结果在保留窗里（不是靠丢掉它换来的合法）。
+        try std.testing.expect(msgs.items[split + 1].content[0].tool_result.content.len == 46 * 1024);
+    }
+
+    // 形状二：10 个回合，每次 FileWrite 的参数 ~9 KiB（帽在 assistant 上冲破，
+    // 旧切点是它后面的结果消息）。
+    {
+        var msgs: std.ArrayList(provider.Message) = .empty;
+        try msgs.append(a, .{ .role = .system, .content = a.dupe(provider.ContentBlock, &text) catch unreachable, .timestamp = 0 });
+        const body = blk: {
+            const buf = a.alloc(u8, 9 * 1024) catch unreachable;
+            @memset(buf, 'y');
+            break :blk buf;
+        };
+        var r: usize = 0;
+        while (r < 10) : (r += 1) {
+            try msgs.append(a, .{ .role = .user, .content = a.dupe(provider.ContentBlock, &text) catch unreachable, .timestamp = 0, .is_prompt = true });
+            var input: std.json.ObjectMap = .empty;
+            input.put(a, "path", .{ .string = "f.txt" }) catch unreachable;
+            input.put(a, "content", .{ .string = body }) catch unreachable;
+            try msgs.append(a, pair.call(a, .{ .object = input }));
+            try msgs.append(a, pair.result(a, "ok"));
+        }
+        const split = hybridSplit(msgs.items, 5);
+        try std.testing.expect(split > 1 and split < msgs.items.len);
+        try std.testing.expect(!isPureToolResult(msgs.items[split]));
+        if (msgs.items[split].role == .assistant) {
+            var has_use = false;
+            for (msgs.items[split].content) |b| {
+                if (b == .tool_use) has_use = true;
+            }
+            try std.testing.expect(has_use);
+        }
+    }
+
+    // 退化形状（保留原测试之外的一个边界）：只有 system + 提问 + 一条超帽的
+    // 结果、没有 assistant——退到底也不越过 index 1。
+    {
+        var msgs: std.ArrayList(provider.Message) = .empty;
+        try msgs.append(a, .{ .role = .system, .content = a.dupe(provider.ContentBlock, &text) catch unreachable, .timestamp = 0 });
+        try msgs.append(a, .{ .role = .user, .content = a.dupe(provider.ContentBlock, &text) catch unreachable, .timestamp = 0, .is_prompt = true });
+        const big = blk: {
+            const buf = a.alloc(u8, 46 * 1024) catch unreachable;
+            @memset(buf, 'x');
+            break :blk buf;
+        };
+        try msgs.append(a, pair.result(a, big));
+        _ = small_res;
+        try std.testing.expectEqual(@as(usize, 1), hybridSplit(msgs.items, 5));
+    }
 }
 
 test "hybridSplit: only real prompts are round anchors (2026-12-10)" {
