@@ -27,9 +27,17 @@ pub fn toolBatchReset() void {
     tool_batch_cancel.store(false, .release);
 }
 
+/// 批次被取消时的监听者（2026-12-15）。子代理派发在工具线程上跑，它自己的
+/// 取消标志是派发局部的一个原子量——此前只在工作线程**领下一个任务之前**
+/// 才把这里的槽位同步过去，在飞的子代理看不到：用户按 Esc，已经开跑的子代理
+/// 会把剩下的十几轮跑完（`write:true` 的还在改文件）。派发期间注册一个钩子，
+/// 这里一置位就同步过去。同一时刻只有一个批次、最多一个派发在跑。
+pub var batch_cancel_hook: ?*const fn () void = null;
+
 /// Fire the slot — Esc/Ctrl-C during tool execution.
 pub fn toolBatchCancel() void {
     tool_batch_cancel.store(true, .release);
+    if (batch_cancel_hook) |h| h();
 }
 
 pub const CancelToken = struct {

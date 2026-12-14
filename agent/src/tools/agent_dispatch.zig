@@ -25,6 +25,7 @@ const cancel_mod = @import("../util/cancel.zig");
 const openai = @import("../llm/openai.zig");
 const claude = @import("../llm/claude.zig");
 const ollama = @import("../llm/ollama.zig");
+const ModelSwitcher = @import("../session/model_switcher.zig").ModelSwitcher;
 
 pub const MAX_SUBAGENTS: usize = 10;
 const SUMMARY_TOKEN_CAP: u32 = 500;
@@ -36,6 +37,18 @@ pub const DispatchCtx = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     tools: *runtime_registry.RuntimeRegistry,
+    /// 活的模型状态（2026-12-15）。非空时，下面这些「快照」字段在**每次派发
+    /// 入口**从它重新读一遍——此前它们是 REPL 启动时按值拷贝、此后不再更新
+    /// 的：会话中途 `/model` 换模型，子代理仍打旧后端 / 旧 Key（跨后端切换
+    /// 后 100% 失败），模型名切片的长度还冻在启动那一刻（`gpt-4o` →
+    /// `deepseek-chat` 发出去的是 `deepse`，反过来 `glm-5.4` 后面拖着旧名字
+    /// 的尾巴）；热重载与「a」学到的规则、调大的 max_tokens 也都对子代理
+    /// 不生效。线程：读在工具线程（派发入口，一次）；写在主线程，而
+    /// `/model` `/mode` `/config` `/effort` 都是 settings 类命令，只在轮间
+    /// 安全点执行——工具运行期间没有写方。null = 测试 / 非 REPL 调用，字段
+    /// 照构造时的值用。
+    source: ?*const ModelSwitcher = null,
+    model_buf: [64]u8 = undefined,
     backend: llm.BackendType,
     model: []const u8,
     api_key: ?[]const u8,
@@ -185,9 +198,36 @@ const AgentJob = struct {
     finished: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
+/// 派发入口：把快照字段从活的模型状态重新读一遍（见 DispatchCtx.source）。
+fn refreshSnapshot(ctx: *DispatchCtx, sw: *const ModelSwitcher) void {
+    const s = &sw.settings;
+    ctx.backend = sw.backend;
+    // 模型名拷进自己的缓冲：switcher 的名字就地更新，切片长度不能借用。
+    const name = sw.modelName();
+    const len = @min(name.len, ctx.model_buf.len);
+    @memcpy(ctx.model_buf[0..len], name[0..len]);
+    ctx.model = ctx.model_buf[0..len];
+    ctx.api_key = switch (sw.backend) {
+        .openai => s.api_keys.openai,
+        .claude => s.api_keys.anthropic,
+        .ollama => null,
+    };
+    ctx.base_url = switch (sw.backend) {
+        .openai => s.api_keys.openai_base_url,
+        .claude => s.api_keys.anthropic_base_url,
+        .ollama => null,
+    };
+    ctx.ollama_host = s.api_keys.ollama_host;
+    ctx.response_budget = s.max_tokens;
+    ctx.allow_rules = s.allow_rules;
+    ctx.deny_rules = s.deny_rules;
+    ctx.ask_rules = s.ask_rules;
+}
+
 pub fn executeWithCtx(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anyerror!registry.ToolResult {
     _ = io;
     const ctx: *DispatchCtx = @ptrCast(@alignCast(opaque_ctx orelse return error.NoContext));
+    if (ctx.source) |sw| refreshSnapshot(ctx, sw);
 
     // tasks: array of strings, or single "task" string. Optional aligned
     // "priorities" array (ints; default 0) orders worker claims.
@@ -256,31 +296,43 @@ pub fn executeWithCtx(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: 
     var granted = false;
     if (write and write_grants.load(.acquire) > 0) granted = write_grants.fetchSub(1, .acq_rel) > 0;
     // 这次派发的子代理是不是真的能改文件（决定结果里打不打"没有快照"的提示）。
-    var write_effective = write;
+    var write_effective = false;
     var perm_ctx_storage: ?registry.PermissionContext = null;
-    if (write) {
-        if (ctx.perm_mode) |mp| {
-            const original = mp.*;
-            var mode = original;
+    if (ctx.perm_mode) |mp| {
+        const original = mp.*;
+        var mode = original;
+        if (write) {
             if (granted and (original == .auto or original == .default)) {
                 mode = .accept_edits;
             } else if (original == .auto) {
                 mode = .default;
             }
             write_effective = granted or original == .accept_edits or original == .bypass;
-            perm_ctx_storage = .{
-                .mode = mode,
-                .allow_rules = ctx.allow_rules,
-                .deny_rules = ctx.deny_rules,
-                .ask_rules = ctx.ask_rules,
-                .provider = null,
-                .allocator = ctx.alloc,
-                .model_name = ctx.model,
-                // 用户只批准了"改文件"：accept_edits 分支放行的只有文件写 / 编辑，
-                // MCP 等其它非只读工具不跟着放行。
-                .edits_only = granted and mode == .accept_edits,
-            };
+        } else {
+            // 只读派发不继承宽放档：bypass / accept_edits / auto 一律按 default
+            // 走（auto 的灰区也没有人可问，子代理是无头的）；plan / dont_ask 本来
+            // 更严，照用。此前在 bypass 会话里带上会话模式 = 「只读」子代理也能写。
+            if (original != .plan and original != .dont_ask) mode = .default;
         }
+        // 只读派发带上用户的 deny / ask 规则（2026-12-15）：此前 write:false 不组
+        // 权限上下文，子代理落回一张**空规则表**——用户配的 deny（禁止读 .env、
+        // 禁止 WebFetch）对它一概不生效。**allow 规则不继承**：「只读」得名副其实
+        // ——你允许过 `Bash(npm test*)` 甚至 `FileEdit`，也不该让一个只读子代理
+        // 去跑命令、改文件（它的改动没有快照）。只读命令（ls / cat / git status…）
+        // 本来就按只读放行；其余落 ask = 无头拒绝（不变）。
+        perm_ctx_storage = .{
+            .mode = mode,
+            .allow_rules = if (write) ctx.allow_rules else &.{},
+            .deny_rules = ctx.deny_rules,
+            .ask_rules = ctx.ask_rules,
+            .read_only = !write,
+            .provider = null,
+            .allocator = ctx.alloc,
+            .model_name = ctx.model,
+            // 用户只批准了"改文件"：accept_edits 分支放行的只有文件写 / 编辑，
+            // MCP 等其它非只读工具不跟着放行。
+            .edits_only = write and granted and mode == .accept_edits,
+        };
     }
     var inherited: []const llm.Message = &.{};
     if (fork) {
@@ -331,9 +383,18 @@ pub fn executeWithCtx(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: 
     defer sig_guard.restore();
     active_cancel.store(&wctx.cancel, .release);
     defer active_cancel.store(null, .release);
+    // Esc / Ctrl-C 在工具阶段走的是批次取消槽位（raw 模式下没有 SIGINT）：
+    // 注册钩子，槽位一置位就同步到本次派发的标志——在飞的子代理每一轮、
+    // 每个工具调用前都看它，LLM 请求的看门狗也按它提前掐断连接。
+    // （此前只有 workerMain 在领下一个任务前才同步：没轮到的会停，开跑的
+    // 停不下来。）
+    const prev_hook = cancel_mod.batch_cancel_hook;
+    cancel_mod.batch_cancel_hook = onBatchCancel;
+    defer cancel_mod.batch_cancel_hook = prev_hook;
 
-    // 写型 dispatch 一律串行：并发只给只读研究型 fan-out。
-    const conc = if (perm_ctx_storage != null) 1 else @min(@as(usize, @max(ctx.concurrency.*, 1)), n);
+    // 写型 dispatch 一律串行：并发只给只读研究型 fan-out（只读派发现在也带
+    // 权限上下文，串行的条件看 write 而不是「有没有上下文」）。
+    const conc = if (write) 1 else @min(@as(usize, @max(ctx.concurrency.*, 1)), n);
     var threads: [MAX_SUBAGENTS - 1]?std.Thread = @splat(null);
     var spawned: usize = 0;
     while (spawned < conc - 1) : (spawned += 1) {
@@ -473,6 +534,11 @@ fn countDone(wctx: *WorkerCtx) usize {
 }
 
 fn onDispatchSigint(_: std.posix.SIG) callconv(.c) void {
+    if (active_cancel.load(.acquire)) |c| c.store(true, .release);
+}
+
+/// 工具批次被取消（Esc）→ 本次派发的协作取消标志（见 cancel.batch_cancel_hook）。
+fn onBatchCancel() void {
     if (active_cancel.load(.acquire)) |c| c.store(true, .release);
 }
 

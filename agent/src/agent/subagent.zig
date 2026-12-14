@@ -727,6 +727,12 @@ fn executeWhitelisted(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) ![]u8 
     if (!toolAllowed(tu.name)) {
         return alloc.dupe(u8, "tool not available to subagents");
     }
+    // 执行时复核派发的 `tools` 白名单（2026-12-15）：此前白名单只过滤了发给
+    // 模型的工具声明——模型（或 fork 继承来的上下文）照样能报出一个名单外的
+    // 工具名，这里不看名单就执行了。
+    if (!toolVisible(tu.name, cfg.allowed_tools)) {
+        return alloc.dupe(u8, "tool is not in this subagent's allowed tools (dispatch `tools` whitelist)");
+    }
     const def = cfg.tools.findByName(tu.name) orelse {
         return alloc.dupe(u8, "unknown tool");
     };
@@ -760,7 +766,9 @@ fn executeWhitelisted(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) ![]u8 
     switch (decision) {
         .allow => {},
         .ask => |a| {
-            const why = if (cfg.perm_ctx != null) "non-interactive" else "subagents are read-only";
+            // 只读派发（write:false，带权限上下文）与 `-p` 的区别要回给模型：
+            // 前者是「子代理是只读的」，后者是「没有人可以答」。
+            const why = if (perm_ctx.read_only or cfg.perm_ctx == null) "subagents are read-only" else "non-interactive";
             return alloc.print("permission denied ({s}): {s}", .{ why, a.message });
         },
         .deny => |d| return alloc.print("permission denied: {s}", .{d.message}),

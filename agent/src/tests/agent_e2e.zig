@@ -28,7 +28,7 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 // ── mock gateway ─────────────────────────────────────────────────────
 
-const MockMode = enum { happy, stall, fail, happy_ka, truncate_once, truncate_always, slow_ok, gzip_json, not_json, gzip_models, gzip_sse, tool_then_text, write_then_text };
+const MockMode = enum { happy, stall, fail, happy_ka, truncate_once, truncate_always, slow_ok, gzip_json, not_json, gzip_models, gzip_sse, tool_then_text, write_then_text, bashtouch_then_text };
 
 const MockServer = struct {
     mode: MockMode,
@@ -122,7 +122,7 @@ fn mockServe(server: *MockServer) void {
                 writeAll(stream, io, body);
                 stream.close(io);
             },
-            .happy, .truncate_once, .truncate_always, .tool_then_text, .write_then_text => {
+            .happy, .truncate_once, .truncate_always, .tool_then_text, .write_then_text, .bashtouch_then_text => {
                 writeResponse(stream, io, server.mode, server.served.load(.monotonic));
                 stream.close(io);
             },
@@ -239,6 +239,11 @@ const tool_call_body =
     \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"echo hi\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
 ;
 
+/// 一轮 Bash（落一个文件，好从测试里看出这次调用到底执行了没有），然后正文。
+const bashtouch_call_body =
+    \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"echo ran > ziv_subagent_rule_test.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
+;
+
 const filewrite_call_body =
     \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"FileWrite","arguments":"{\"path\":\"ziv_subagent_grant_test.txt\",\"content\":\"written by subagent\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
 ;
@@ -258,6 +263,7 @@ fn writeResponse(stream: std.Io.net.Stream, io: std.Io, mode: MockMode, served: 
         .tool_then_text => if (served <= 1) tool_call_body else happy_body,
         // 第一发回一个 FileWrite 调用（看它有没有被权限放行），之后回正文。
         .write_then_text => if (served <= 1) filewrite_call_body else happy_body,
+        .bashtouch_then_text => if (served <= 1) bashtouch_call_body else happy_body,
         else => happy_body,
     };
     var rsp: [256]u8 = undefined;
@@ -702,6 +708,236 @@ test "bounded exit extraction: the sync tier carries the session signals after t
     try std.testing.expect(sig_at > tr_at);
     try std.testing.expect(std.mem.indexOf(u8, req, "tool errors: 3") != null);
     alloc.free(settings.api_keys.openai_base_url.?);
+}
+
+test "agent dispatch reads model / backend / credentials live at dispatch time (2026-12-15)" {
+    // DispatchCtx 此前在 REPL 启动时按值拷贝 backend / model / key / base_url，
+    // 此后不再更新：会话中途 /model 换模型，子代理仍打旧后端，模型名切片的
+    // 长度还冻在启动那一刻（长名 → 短名，发出去的名字拖着旧尾巴）。
+    const alloc = std.heap.smp_allocator;
+    const server = try spawnMockAt(.happy, 18980);
+    defer server.running.store(false, .release);
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var reg = runtime_registry.RuntimeRegistry.init(alloc);
+    defer reg.deinit();
+    const config_mod = @import("../config.zig");
+    const model_switcher = @import("../session/model_switcher.zig");
+
+    var settings = config_mod.Settings{};
+    settings.default_backend = "openai";
+    settings.api_keys.openai = "test-key";
+    settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
+    defer alloc.free(settings.api_keys.openai_base_url.?);
+    var switcher = model_switcher.ModelSwitcher.init(settings, io);
+    defer switcher.deinit();
+    var conc: u32 = 1;
+    var ctx = agent_dispatch.DispatchCtx{
+        .alloc = alloc,
+        .io = io,
+        .tools = &reg,
+        .source = &switcher,
+        // 启动时的定格值故意全错——派发入口必须从 switcher 重读。
+        .backend = .claude,
+        .model = "stale",
+        .api_key = null,
+        .base_url = null,
+        .ollama_host = "stale",
+        .concurrency = &conc,
+        .bus = null,
+    };
+    // 启动之后换了一个更长的模型名。
+    try switcher.switchModel("deepseek-chat-v3-with-a-long-name");
+    switcher.settings.max_tokens = 4321;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tasks = std.json.Array.init(a);
+    try tasks.append(.{ .string = "just report" });
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "tasks", .{ .array = tasks });
+    const res = try agent_dispatch.executeWithCtx(@ptrCast(&ctx), alloc, .{ .object = obj }, io);
+    defer alloc.free(res.output);
+
+    const n = server.last_request_len.load(.acquire);
+    const req = server.last_request[0..n];
+    if (std.mem.indexOf(u8, req, "\"model\":\"deepseek-chat-v3-with-a-long-name\"") == null) {
+        std.debug.print("model on the wire: {s}\n", .{req[0..@min(n, 300)]});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expect(ctx.backend == .openai);
+    try std.testing.expect(ctx.api_key != null);
+    try std.testing.expectEqual(@as(u32, 4321), ctx.response_budget);
+}
+
+test "Esc during a dispatch cancels the subagents that are already in flight (2026-12-15)" {
+    // 两个任务打一个「接受请求、永不回答」的网关，600ms 后置位工具批次的取消
+    // 槽位（Esc 在工具阶段的效果）。旧实现只在工作线程领下一个任务前才把
+    // 槽位同步到派发自己的标志：在飞的两个子代理要等 180s 空闲看门狗。
+    const alloc = std.heap.smp_allocator;
+    const server = try spawnMockAt(.stall, 18985);
+    defer server.running.store(false, .release);
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const cancel_mod = @import("../util/cancel.zig");
+    var reg = runtime_registry.RuntimeRegistry.init(alloc);
+    defer reg.deinit();
+    const base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
+    defer alloc.free(base_url);
+    var conc: u32 = 2;
+    var ctx = agent_dispatch.DispatchCtx{
+        .alloc = alloc,
+        .io = io,
+        .tools = &reg,
+        .backend = .openai,
+        .model = "mock-model",
+        .api_key = "test-key",
+        .base_url = base_url,
+        .ollama_host = "",
+        .concurrency = &conc,
+        .bus = null,
+    };
+    defer cancel_mod.toolBatchReset();
+    const Canceller = struct {
+        fn run() void {
+            time_mod.sleepMs(600);
+            cancel_mod.toolBatchCancel();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Canceller.run, .{});
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tasks = std.json.Array.init(a);
+    try tasks.append(.{ .string = "task one" });
+    try tasks.append(.{ .string = "task two" });
+    var obj: std.json.ObjectMap = .empty;
+    try obj.put(a, "tasks", .{ .array = tasks });
+    const t0 = time_mod.nowMillis();
+    const res = try agent_dispatch.executeWithCtx(@ptrCast(&ctx), alloc, .{ .object = obj }, io);
+    const elapsed = time_mod.nowMillis() - t0;
+    defer alloc.free(res.output);
+    t.join();
+    cancel_mod.toolBatchReset();
+    if (elapsed > 8000) std.debug.print("dispatch returned after {d}ms\n", .{elapsed});
+    try std.testing.expect(elapsed < 8000);
+    var canceled: usize = 0;
+    var it = std.mem.splitScalar(u8, res.output, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, "(canceled by user)") != null) canceled += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), canceled);
+}
+
+test "read-only subagents honor deny rules, never inherit allow rules; the tools whitelist is enforced at execution (2026-12-15)" {
+    const alloc = std.heap.smp_allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const target = "ziv_subagent_rule_test.txt";
+    const rules_mod = @import("../tools/rule_parser.zig");
+
+    const run = struct {
+        /// 一次只读派发：mock 让子代理跑一条落文件的 Bash。`rule` = 用户规则
+        /// （null = 没有规则）。返回文件有没有出现。
+        fn f(port: u16, rule: ?registry.PermissionRule, whitelist_grep_only: bool, job_io: std.Io) !bool {
+            var reg = runtime_registry.RuntimeRegistry.init(std.heap.smp_allocator);
+            defer reg.deinit();
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const base_url = try a.print("http://127.0.0.1:{d}/v1", .{port});
+            // 会话在 bypass：只读派发不得继承它。
+            var mode: registry.PermissionMode = .bypass;
+            var conc: u32 = 1;
+            const one: [1]registry.PermissionRule = if (rule) |r| .{r} else undefined;
+            var ctx = agent_dispatch.DispatchCtx{
+                .alloc = std.heap.smp_allocator,
+                .io = job_io,
+                .tools = &reg,
+                .backend = .openai,
+                .model = "mock-model",
+                .api_key = "test-key",
+                .base_url = base_url,
+                .ollama_host = "",
+                .concurrency = &conc,
+                .bus = null,
+                .perm_mode = &mode,
+                .allow_rules = if (rule != null and rule.?.behavior == .allow) &one else &.{},
+                .deny_rules = if (rule != null and rule.?.behavior == .deny) &one else &.{},
+            };
+            var tasks = std.json.Array.init(a);
+            try tasks.append(.{ .string = "run the probe and report" });
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(a, "tasks", .{ .array = tasks });
+            if (whitelist_grep_only) {
+                var tools = std.json.Array.init(a);
+                try tools.append(.{ .string = "Grep" });
+                try obj.put(a, "tools", .{ .array = tools });
+            }
+            const res = try agent_dispatch.executeWithCtx(@ptrCast(&ctx), std.heap.smp_allocator, .{ .object = obj }, job_io);
+            defer std.heap.smp_allocator.free(res.output);
+            const body = std.Io.Dir.cwd().readFileAlloc(job_io, target, std.heap.smp_allocator, .limited(4096)) catch return false;
+            defer std.heap.smp_allocator.free(body);
+            return std.mem.indexOf(u8, body, "ran") != null;
+        }
+    }.f;
+    const mkRule = struct {
+        fn f(behavior: registry.RuleBehavior, text: []const u8) registry.PermissionRule {
+            const p = rules_mod.parse(text).?;
+            return .{ .source = .user_settings, .origin_layer = .user_settings, .behavior = behavior, .tool_name = p.tool_name, .content_pattern = p.pattern };
+        }
+    }.f;
+    const lastReq = struct {
+        fn f(s: *MockServer) []const u8 {
+            return s.last_request[0..s.last_request_len.load(.acquire)];
+        }
+    }.f;
+
+    // ① 没有规则、会话在 bypass：只读子代理的 Bash 落到 ask = 无头拒绝——文件不出现。
+    //    （此前也是；这一条防的是「带上会话模式」把 bypass 传给只读子代理。）
+    {
+        std.Io.Dir.cwd().deleteFile(io, target) catch {};
+        const server = try spawnMockAt(.bashtouch_then_text, 18990);
+        defer server.running.store(false, .release);
+        try std.testing.expect(!try run(server.port, null, false, io));
+    }
+    // ② 用户的 deny 规则：拒绝原因进工具结果、随子代理的历史上了线。
+    {
+        std.Io.Dir.cwd().deleteFile(io, target) catch {};
+        defer std.Io.Dir.cwd().deleteFile(io, target) catch {};
+        const server = try spawnMockAt(.bashtouch_then_text, 18991);
+        defer server.running.store(false, .release);
+        try std.testing.expect(!try run(server.port, mkRule(.deny, "Bash"), false, io));
+        const req = lastReq(server);
+        if (std.mem.indexOf(u8, req, "denied by rule") == null) {
+            std.debug.print("deny rule did not reach the subagent's tool result:\n{s}\n", .{req[0..@min(req.len, 1200)]});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // ③ 用户的 allow 规则（Bash(echo*)）：只读派发**不继承** allow——照旧拒绝。
+    //    （「只读」得名副其实：会话在 bypass 也一样。）
+    {
+        std.Io.Dir.cwd().deleteFile(io, target) catch {};
+        const server = try spawnMockAt(.bashtouch_then_text, 18992);
+        defer server.running.store(false, .release);
+        try std.testing.expect(!try run(server.port, mkRule(.allow, "Bash(echo*)"), false, io));
+    }
+    // ④ 派发只给了 `tools: ["Grep"]`：模型报出来的 Bash 在执行时被拒（此前白名单
+    //    只过滤了发给模型的声明，执行时不看）。
+    {
+        std.Io.Dir.cwd().deleteFile(io, target) catch {};
+        const server = try spawnMockAt(.bashtouch_then_text, 18993);
+        defer server.running.store(false, .release);
+        try std.testing.expect(!try run(server.port, null, true, io));
+        const req = lastReq(server);
+        if (std.mem.indexOf(u8, req, "not in this subagent's allowed tools") == null) {
+            std.debug.print("whitelist denial did not reach the subagent's tool result:\n{s}\n", .{req[0..@min(req.len, 1200)]});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "subagent.run over two rounds (tool call, then the report): the tool path still works after ownership tracking (2026-12-12)" {
