@@ -68,7 +68,13 @@ pub fn build(b: *std.Build) void {
                 "deps/utf8proc/utf8proc.c",
             },
         .flags = &.{
-            "-DSQLITE_THREADSAFE=0",
+        // THREADSAFE=2（2026-12-14，TODO P60 B3；此前是 0）：0 = sqlite 的全局
+        // 状态（内存分配器、互斥量桩）完全不耐多线程，**任何**两个线程同时调
+        // sqlite 都可能损坏——而 ziv 确实有工具线程写代码索引（自带锁）、主线程
+        // 同时跑定时任务读记忆库的情形。2 = 多线程模式：全局状态线程安全，但
+        // 一个连接同一时间仍只能一个线程用（现有约定：记忆 / 会话 / 图谱库只在
+        // 主线程；代码索引的连接由 code_index 的互斥量串行化）。
+            "-DSQLITE_THREADSAFE=2",
             "-DUTF8PROC_STATIC",
             "-DSQLITE_OMIT_LOAD_EXTENSION",
             "-DSQLITE_DEFAULT_journal_mode=WAL",
@@ -111,7 +117,13 @@ pub fn build(b: *std.Build) void {
                 "deps/utf8proc/utf8proc.c",
             },
         .flags = &.{
-            "-DSQLITE_THREADSAFE=0",
+        // THREADSAFE=2（2026-12-14，TODO P60 B3；此前是 0）：0 = sqlite 的全局
+        // 状态（内存分配器、互斥量桩）完全不耐多线程，**任何**两个线程同时调
+        // sqlite 都可能损坏——而 ziv 确实有工具线程写代码索引（自带锁）、主线程
+        // 同时跑定时任务读记忆库的情形。2 = 多线程模式：全局状态线程安全，但
+        // 一个连接同一时间仍只能一个线程用（现有约定：记忆 / 会话 / 图谱库只在
+        // 主线程；代码索引的连接由 code_index 的互斥量串行化）。
+            "-DSQLITE_THREADSAFE=2",
             "-DUTF8PROC_STATIC",
             "-DSQLITE_OMIT_LOAD_EXTENSION",
             "-DSQLITE_DEFAULT_journal_mode=WAL",

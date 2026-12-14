@@ -148,7 +148,7 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 | `.ziv/index.db` | 代码索引（FTS5，v0.8.0 起；/stats 的 Code context 指标来自此） |
 | `.ziv/checkpoints/` | 文件快照（/rewind 回滚用，首次文件编辑时创建） |
 | `.ziv/traces/*.jsonl` | 回合决策链遥测（默认开，`ZIV_TRACE=0` 关闭，`/trace` 直读；**保留最近 500 份**≈1-2MB，启动与每回合写入后自动逐出最老——T1 无界增长收口） |
-| `.ziv/tasks/<id>.log` | 后台任务输出全文（Bash `run_in_background:true` 启动的命令） |
+| `.ziv/tasks/<id>.log` | 后台任务输出全文（Bash `run_in_background:true` 启动的命令；挂在**项目根锚点**下——子目录会话的日志也落在根目录的 `.ziv/`，2026-12-13 起） |
 | `.ziv/skills/<名>/SKILL.md` | 项目级 Skill（覆盖同名全局 Skill） |
 | `.ziv/plan.md` | /plan 计划文件 |
 | `.ziv/input_history` | 输入历史（最近 500 条，跨会话 ↑ 召回） |
@@ -284,6 +284,8 @@ ziv -p "..." || echo "回合失败"
 - 子代理可用（同 REPL 的 agent 工具语义）
 - stdout 只有回答；诊断/警告全走 stderr
 
+> **`-p` 改文件不留快照**：`ziv -p` 走的是子代理的执行路径，它改过的文件没有检查点，交互会话里的 `/rewind` 回滚不了，也不进操作日志（`ToolRecall` 取不回）。脚本里用 `-p` 做写操作时请靠 git 兜底。
+
 ### `agent` 并行子代理
 
 子代理派发是注册给模型的动态工具，**默认开启**（`ZIV_AGENT_TOOL=0` 关闭），由 LLM 在对话中自主调用，也可 `/run agent {...}` 手动触发：
@@ -299,7 +301,7 @@ ziv -p "..." || echo "回合失败"
 ```
 
 - **容量**：1-10 个子代理并行（`subagent_concurrency` 控制并发 worker，默认 4，clamp 1..10；`/config` 菜单可改）；dispatch 超过 10 条任务**可见化报错**而非静默丢弃
-- **只读默认 / 全能力**：默认只读（研究/验证 fan-out）；`write:true` 经**用户真实权限规则**放行写操作（无头纪律：ask 级仍拒绝），写型 dispatch 恒串行
+- **只读默认 / 全能力**：默认只读（研究/验证 fan-out）；`write:true`：auto / default 模式下**先问你一次**（2026-12-14 起；此前是恒被拒），批准后这一次派发**只放行文件读写**——命令行、MCP 等其它需要确认的操作仍然拒绝（用户只为"改文件"点的头，不顺带放大到别的工具）；accept_edits / bypass 直接放行。**子代理改过的文件不留快照，`/rewind` 回滚不了**——写型 dispatch 的结果第一行会提示，需要回退请用 git。写型 dispatch 恒串行
 - **进度可见**（v0.9.1）：dispatch 期间状态行实时显示各 agent 状态
 - **Ctrl-C 协作取消**：未开始的 job 直接跳过，**进行中的 LLM 请求由看护狗在 250ms 内击杀 socket**（取消即时生效，不再等超时）；取消结果折叠为 `(canceled by user)` 不计失败
 - **输出预算与主会话同源**：子代理每轮输出预算跟随 `settings.max_tokens`（默认 16384）——思考型模型的思考 token 计入输出预算，固定小值会"想完就没字"
@@ -323,13 +325,13 @@ Ziv 内置 6 种授权执行模式，通过 `/mode` 命令切换：带参直切�
 | **Plan** | `ziv[plan]>` | 只读模式，所有写操作被阻止 |
 | **Bypass** | `ziv[bypass]>` | 跳过所有权限检查 |
 | **Don't Ask** | `ziv[dontask]>` | 自动拒绝所有需要确认的操作 |
-| **Auto** | `ziv[auto]>` | 分类器自动决定：只读自动允许、破坏性自动阻止、**非破坏性写操作交 LLM 分类**，判定按 (工具+入参) 缓存。⚠️ **分类器调用失败时是放行，不是降级询问**（`tools/classifier.zig:71` 的 `catch .allow`；2026-12-09 对账更正——此前写作「失败降级规则」，而 `turn/ask.zig` 里那段「Fail CLOSED」挂在不可达分支上）。deny / ask 规则仍然优先 |
+| **Auto** | `ziv[auto]>` | 分类器自动决定：只读自动允许、破坏性自动阻止、**非破坏性写操作交 LLM 分类**，判定按 (工具+入参) 缓存。**分类器调用失败时转去问你**（网关出错、回复没有正文、答非所问——交互会话弹确认；`ziv -p` 这类无头场景没有分类器可用或分类器失败即拒绝；2026-12-14 起，此前是静默放行，`turn/ask.zig` 里那句「失败就问」挂在不可达分支上）。deny / ask 规则仍然优先（ask 规则的那一问必须由你来答，auto 模式也不交给分类器）。分类模型的答复必须以 `ALLOW` 或 `BLOCK: 理由` 开头，其余（包括 `NOT ALLOWED` 这种否定句、答非所问）一律按"分类器失败"处理 |
 
 权限管道 6 步检查：
 1. **Deny rules** — 全局拒绝规则
 2. **Ask rules** — 必须确认的规则（bypass-immune）
 3. **Tool check** — 工具自身权限检查
-4. **Safety paths** — 保护路径检测（.git/、系统文件等）
+4. **Safety paths** — 保护路径检测（`.git/`、`.claude/`、ziv 自己的 `.ziv/settings*.json`、系统文件；相对路径 `.git/hooks/x` 也算——2026-12-14 补齐）
 5. **Mode behavior** — 当前模式行为
 6. **Allow rules** — 全局允许规则
 
@@ -618,7 +620,7 @@ comptime 泛型注册，零运行时开销。每个工具支持并发安全检�
 
 - `"Bash"` — 匹配所有 Bash 调用；`"Bash(git status)"` — glob 匹配命令；`"Bash(*)"` — 通配
 - **链式命令分段匹配**：`cd x && git push --force` 会被 deny `git push*` 命中（任一段命中即拒绝）；allow 则要求**每一段**都被覆盖
-- auto 模式分类器：安全白名单（FileRead/Glob/Grep/ToolSearch/TaskList）始终允许，只读自动允许，破坏性自动阻止，灰区交 LLM 分类（缓存）；**LLM 分类失败 → 放行**（fail-open，见上方权限模式表的 Auto 行）。同一决策在 `auth_mode.zig` 与 `turn/ask.zig` 各有一份实现
+- auto 模式分类器：安全白名单（FileRead/Glob/Grep/ToolSearch/TaskList）始终允许，只读自动允许，破坏性自动阻止，灰区交 LLM 分类（缓存）；**LLM 分类失败 → 问用户**（2026-12-14 起，此前放行）。裁决只在交互的权限门（`turn/ask.zig`）里做一次——`auth_mode.zig` 里那份重复实现已删；无头路径（`ziv -p`）需要裁决而没有分类器、或分类器失败时一律拒绝
 - 拒绝追踪器：连续自动拒绝超过阈值自动回退提示模式，防死循环
 
 ### 5.6 消息压缩（提炼梯子）
@@ -796,6 +798,8 @@ local_settings   → <项目根>/.ziv/settings.local.json
 
 另外两类非文件来源：API Key 与网关地址在三层文件都没给时才回落环境变量（`OPENAI_API_KEY` / `OPENAI_BASE_URL` / `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `BRAVE_API_KEY`；取自环境的字段不会写回文件）；其余字段取内置默认值。
 
+**配置文件损坏时**（2026-12-14 起）：三层里哪一份读不出来、超过 1 MiB、或不是合法的 JSON 对象，启动时会打一行黄色提示（哪份文件、什么原因），并把它挪成 `<原文件名>.broken` 备份——里面的权限规则、钩子、模型设置这次全都没有生效，此前是静默忽略。交互会话另按**只读（plan）启动**（打开 `/mode` 选择器或 `/config` 看一眼就按 Esc 不会解除它——只有真的选了一档才解除），修好配置、改回原名后重启即恢复；等不及可以 `/mode` 显式切换。不挪的两种：读不出来的（内容可能完好，只是此刻读不到）、2 秒内刚被改动的（可能正被别的工具写到一半）；已有的 `.broken` 不被盖掉，新备份带时间后缀。会话中途改坏的文件只提示、**不重新加载**（沿用之前的设置）、不挪。`-p` 没有界面：写 stderr 与 `ziv.log`，同样挪备份，不强制只读。
+
 **保存写回哪一层**（2026-12-10）：运行时改设置（`/mode` `/style` `/effort` `/model` `/config`…）照旧写用户层 `settings.json`；如果项目层或本地层文件里**已经写了**这个键，再把它同步写成当前值——否则下一次热重载会被那一层盖回去，菜单却已经说了「已保存」。只动那一层里已有的键（不往可能入库的 `.ziv/settings.json` 里加新键、更不会带进 API Key）；值没变不重写；JSON 坏的文件不碰。规则表（allow / deny / ask）与钩子不走这条——它们是整表覆盖语义，各有既定落点。
 
 （项目级两层的「项目根」= 2.3 节的锚定根——子目录启动共享上级项目的配置。）
@@ -919,7 +923,7 @@ const provider = ollama.toProvider();
 | `USAGE.md` | 本文件 |
 | `TODO.md` | 待办事项 |
 | `docs/` | 专题文档（tui-architecture / ziv-project-root / harness-efficiency-plan / config-ux-design / bug-patterns / ziv-roadmap 等） |
-| `scripts/` | 开发脚本：`pty_suite.py`（74 个场景的 pty 端到端测试，TUI 行为改动的验收标准）、`bench/`（真模型效率基准：录制代理 / pty 驱动 / 沙盒 / 分析）、`memory_baseline.zig` + `memory-baseline.json`（记忆检索的词面基线：`zig run --dep emb -Mroot=scripts/memory_baseline.zig -Memb=src/util/embedding.zig`）、`worth_check.zig`（入库前过滤在标注样本上的成绩：`zig run --dep worth -Mroot=scripts/worth_check.zig -Mworth=src/memory/worth.zig -- <样本.json>`；样本是 `{"content","label":"keep|junk"}` 数组，真实记忆行不进 git） |
+| `scripts/` | 开发脚本：`pty_suite.py`（78 个场景的 pty 端到端测试，TUI 行为改动的验收标准）、`bench/`（真模型效率基准：录制代理 / pty 驱动 / 沙盒 / 分析）、`memory_baseline.zig` + `memory-baseline.json`（记忆检索的词面基线：`zig run --dep emb -Mroot=scripts/memory_baseline.zig -Memb=src/util/embedding.zig`）、`worth_check.zig`（入库前过滤在标注样本上的成绩：`zig run --dep worth -Mroot=scripts/worth_check.zig -Mworth=src/memory/worth.zig -- <样本.json>`；样本是 `{"content","label":"keep|junk"}` 数组，真实记忆行不进 git） |
 | `release.sh` / `deps/` | 出包脚本（多目标交叉编译）与 vendored C 依赖（sqlite3 / sqlite-vec / tree-sitter / utf8proc） |
 
 完整目录导览（含 git 跟踪状态、`.ziv/` 内部布局）见 `docs/repo-layout.md`。**注意：仓库没有 CI**——单测与 pty 套件都只在本地手跑。
@@ -934,7 +938,7 @@ const provider = ollama.toProvider();
 | `turn/` | 回合子系统：stream（流式+工具头）/ tools（执行+LastTools+显示档）/ history（压缩梯子、折叠、事实块、计划块、环境块；2293 行）/ ask（权限门）/ error_recovery |
 | `commands/` | 斜杠命令：dispatch（1675 行、37 分支的 `else if` 分发链）/ config_menu / history_cmds |
 | `session/` | session_store（sessions.db）/ model_switcher / input_history / **memory_ops**（提取、cron 任务体、`/memory` `/research` `/diagnose` 命令体） |
-| `hooks/` | 外部钩子：PreToolUse / PostToolUse（三个工具执行口齐全）+ Stop / PreCompact / SessionStart 生命周期钩子（仅 REPL）。**PreCompact 只覆盖 2/4 条压缩路径**（`turn/history.zig:339` 的 `compactHistoryKeep`；自动 φ 截断与 `/compact phi` 不触发，2026-12-09 对账）。**钩子失败语义是 fail-open**：PreToolUse 超时、非 0/非 2 退出、spawn 失败都放行，只有 `exit 2` 阻断——不要把它当安全边界 |
+| `hooks/` | 外部钩子：PreToolUse / PostToolUse（三个工具执行口齐全）+ Stop / PreCompact / SessionStart 生命周期钩子（仅 REPL）。PreCompact 所有压缩路径都触发（摘要式的三条经 `compactHistoryKeep`；`/compact phi` 在 `compactHistoryPhi` 里；自动梯子的 φ+slim 兜底在 `maybeCompact` 里；上下文溢出应急在 repl 的调用点——2026-12-12 / 14 分两次补齐）；没什么可压的时候不触发。**钩子失败语义是 fail-open**：PreToolUse 超时、非 0/非 2 退出、启动失败都放行，只有 `exit 2` 阻断——不要把它当安全边界（2026-12-14 起不再静默：这几种情况会在下一个提示符打一行黄色 `[钩子异常] …已放行`，同一条只提示一次；`ziv -p` 里写 stderr 与 `ziv.log`） |
 | `mcp/` | MCP 客户端（stdio + HTTP） |
 | `skills/` | SKILL.md 加载器 + 工具门 |
 | `task/` | MPSC / 事件总线 / cron（线程池已退役，见 §5.7） |

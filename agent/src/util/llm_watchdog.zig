@@ -52,9 +52,15 @@ pub const KillReason = enum(u8) {
     cancelled = 3,
 };
 
-/// Per-request state, owned EXCLUSIVELY by the watchdog thread after arm:
-/// it frees the struct on exit. `Guard.finish()` only flips the flag and
-/// never touches the state afterwards (no use-after-free window).
+/// Per-request state, shared by TWO threads until both let go (2026-12-12,
+/// P49 A1)：请求线程（Guard.finish / firstByte）与看门狗线程各持一个引用，
+/// 最后放手的那个释放。
+///
+/// 此前的口径是"看门狗线程独占、退出时释放"——文件头写着没有释放后使用的
+/// 窗口，那只对**正常完成**这一条路成立。取消 / 超时这条路是：看门狗
+/// `shutdownFd` 之后**立刻** destroy，而请求线程的读这才失败、栈展开执行
+/// `defer wd.finish()` → 往已释放的 State 里写 `done`；`firstByte()` 同理。
+/// 每次 Esc 取消、每次空闲超时强杀都走这条路。
 ///
 /// PER-REQUEST kill reason, backing `Guard.killReason()`. Points into
 /// the arming thread's stack frame (see arm) — the kill path only runs
@@ -86,7 +92,20 @@ const State = struct {
     /// kill_reason).
     cancel_flag: ?*const std.atomic.Value(bool),
     kill_reason: *std.atomic.Value(u8),
+    /// 引用计数：arm 时为 2（请求线程 + 看门狗线程）。
+    refs: std.atomic.Value(u32),
+    /// 请求线程已经放手（Guard 按值传递、可能被拷贝，所以记在 State 上——
+    /// 两份拷贝各调一次 finish 也只放手一次）。
+    finished: std.atomic.Value(bool),
+    /// 分配它的分配器——释放必须走同一个（请求线程的 finish 手里没有别的
+    /// 分配器可拿）。
+    alloc: std.mem.Allocator,
 };
+
+/// 放手一个引用；最后一个放手的释放。
+fn release(s: *State) void {
+    if (s.refs.fetchSub(1, .acq_rel) == 1) s.alloc.destroy(s);
+}
 
 pub const Guard = struct {
     state: ?*State,
@@ -94,9 +113,16 @@ pub const Guard = struct {
     /// the Guard so the answer outlives the (thread-freed) State safely.
     kill_reason: *std.atomic.Value(u8),
 
-    /// Disarm at request end. Idempotent; never frees (thread owns that).
+    /// Disarm at request end. Idempotent. 置完成标志并放开请求线程的引用
+    /// ——看门狗线程已经退出的话，这里就是释放点；它还在轮询的话，它醒来
+    /// 看到 done 后自己放手并释放。两条路都不再有"一方释放、另一方还在写"。
+    /// 契约：一次请求调一次（调用点都是 `defer wd.finish()`）；"重复调用无害"
+    /// 只在看门狗还没放手时成立——它放手之后再调，碰的是已释放的内存。
     pub fn finish(self: Guard) void {
-        if (self.state) |s| s.done.store(true, .release);
+        const s = self.state orelse return;
+        if (s.finished.swap(true, .acq_rel)) return;
+        s.done.store(true, .release);
+        release(s);
     }
 
     /// Data observed — first byte OR any later chunk (call sites invoke
@@ -142,7 +168,9 @@ pub const Guard = struct {
 /// Arm a stall watchdog on a live request's connection. `kill_reason`
 /// must live in the caller's frame for the whole request (it backs
 /// `Guard.killReason()`; the watchdog thread writes it on a kill). Call
-/// `Guard.finish()` when the request completes normally. No-ops (null
+/// `Guard.finish()` on EVERY exit path of the request (the call sites use
+/// `defer`) — it is what lets go of the request thread's reference; without
+/// it the watchdog polls forever and the State is never freed. No-ops (null
 /// state) when there is no connection or the thread cannot spawn — a
 /// missing watchdog must never break the request itself.
 pub fn arm(req: *std.http.Client.Request, kill_reason: *std.atomic.Value(u8)) Guard {
@@ -191,9 +219,12 @@ fn armImpl(req: *std.http.Client.Request, kill_reason: *std.atomic.Value(u8), ti
         .last_activity_ms = std.atomic.Value(i64).init(time_mod.nowMillis()),
         .cancel_flag = cancel_flag,
         .kill_reason = kill_reason,
+        .refs = std.atomic.Value(u32).init(2),
+        .finished = std.atomic.Value(bool).init(false),
+        .alloc = std.heap.smp_allocator,
     };
     const t = std.Thread.spawn(.{}, watchdogThread, .{s}) catch {
-        std.heap.smp_allocator.destroy(s);
+        std.heap.smp_allocator.destroy(s); // 还没有看门狗线程：请求线程一方独占，直接释放
         return .{ .state = null, .kill_reason = kill_reason };
     };
     t.detach();
@@ -201,20 +232,19 @@ fn armImpl(req: *std.http.Client.Request, kill_reason: *std.atomic.Value(u8), ti
 }
 
 fn watchdogThread(s: *State) void {
+    defer release(s);
     while (!s.done.load(.acquire)) {
         // Cooperative cancel: flagged requests die on the next tick — the
         // shutdown fails the owning thread's blocking read and the provider
         // maps the transport error to error.EscCancelled (user cancel).
         if (s.cancel_flag) |cf| {
             if (cf.load(.acquire)) {
-                if (s.done.load(.acquire)) {
-                    std.heap.smp_allocator.destroy(s);
-                    return;
-                }
+                if (s.done.load(.acquire)) return;
                 s.kill_reason.store(@backingInt(KillReason.cancelled), .release);
                 wincompat.shutdownFd(s.fd);
                 logger.info("llm: request canceled by user — socket shut down", .{});
-                std.heap.smp_allocator.destroy(s);
+                // 不在这里释放：请求线程的读这才失败，它栈展开时的 finish()
+                // 还要碰这个 State（见 State 的注释）。
                 return;
             }
         }
@@ -227,10 +257,7 @@ fn watchdogThread(s: *State) void {
             // Re-check done right before acting — the remaining window is
             // a few instructions, only hit if the request finished within
             // ~µs of its own deadline.
-            if (s.done.load(.acquire)) {
-                std.heap.smp_allocator.destroy(s);
-                return;
-            }
+            if (s.done.load(.acquire)) return;
             // Fails the in-flight recvmsg on the owning thread; the error
             // surfaces through the provider's normal error path.
             s.kill_reason.store(@backingInt(reason), .release);
@@ -240,12 +267,10 @@ fn watchdogThread(s: *State) void {
                 .idle => logger.warning("llm: no data for {d}ms — connection killed by idle watchdog (a stream that keeps sending never hits this)", .{s.timeout_ms}),
                 .cancelled, .none => unreachable,
             }
-            std.heap.smp_allocator.destroy(s);
             return;
         }
         wincompat.sleepMs(POLL_MS);
     }
-    std.heap.smp_allocator.destroy(s);
 }
 
 /// Pure kill decision, extracted for tests. `idle_ms` is time since the
@@ -333,4 +358,40 @@ test "ttftBudgetFor scales with body size and caps at 120s" {
     try std.testing.expect(big >= base + 24_000 and big <= base + 26_000);
     // 1 MB body → capped at 120s total.
     try std.testing.expectEqual(@as(u64, 120_000), ttftBudgetFor(1024 * 1024));
+}
+
+test "watchdog state: whoever lets go last frees — a kill racing the request thread's finish (2026-12-12)" {
+    // 两种顺序各跑一遍：① 看门狗先放手（= 取消 / 超时强杀之后请求线程才
+    // 走到 defer finish）——此前这条路是看门狗直接 destroy，请求线程的
+    // finish 往已释放的内存里写；② 请求线程先完成，看门狗醒来才放手。
+    const alloc = std.testing.allocator;
+    var kr = std.atomic.Value(u8).init(@backingInt(KillReason.none));
+    for (0..300) |i| {
+        const s = try alloc.create(State);
+        s.* = .{
+            .fd = -1,
+            .done = std.atomic.Value(bool).init(false),
+            .timeout_ms = 1,
+            .ttft_ms = 1,
+            .first_byte = std.atomic.Value(bool).init(false),
+            .last_activity_ms = std.atomic.Value(i64).init(0),
+            .cancel_flag = null,
+            .kill_reason = &kr,
+            .refs = std.atomic.Value(u32).init(2),
+            .finished = std.atomic.Value(bool).init(false),
+            .alloc = alloc,
+        };
+        const guard = Guard{ .state = s, .kill_reason = &kr };
+        if (i % 2 == 0) {
+            release(s); // 看门狗线程：强杀之后放手
+            guard.firstByte(); // 请求线程：读失败了还在碰它——必须仍是有效内存
+            guard.finish();
+        } else {
+            guard.finish();
+            guard.finish(); // 看门狗还没放手：Guard 的另一份拷贝再调一次也只放手一次
+            release(s);
+        }
+    }
+    // 没有看门狗线程时（arm 的 no-op 分支）：finish 什么都不做。
+    (Guard{ .state = null, .kill_reason = &kr }).finish();
 }

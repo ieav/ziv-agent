@@ -76,6 +76,19 @@ pub const DispatchCtx = struct {
     effort_setting_text: ?*const []const u8 = null,
 };
 
+/// 用户在权限门里批准了"这一次带写权限的派发"（2026-12-14，TODO P60 B5）。
+/// 权限门（turn/ask.zig，主线程、工具执行之前）置位；executeWithCtx 取走即
+/// 清零——一次批准只管一次派发。工具批次先过门、后执行，所以不需要更复杂的
+/// 同步。
+/// 是**计数**不是布尔（审查发现）：同一轮里模型可能发几个 agent 调用，门对
+/// 每个带写权限的都问过一次、各记一份额度；布尔的话先执行的只读派发会把它
+/// 清掉，后面那个被批准的写派发拿不到。只在 `write:true` 的派发上取用。
+pub var write_grants = std.atomic.Value(u32).init(0);
+
+pub fn grantWriteOnce() void {
+    _ = write_grants.fetchAdd(1, .release);
+}
+
 /// 本次 dispatch 的强度档：读活设置的当前值（见 DispatchCtx.effort_setting_text）。
 pub fn effortSettingOf(ctx: *const DispatchCtx) effort_mod.Setting {
     const text = ctx.effort_setting_text orelse return .max;
@@ -234,13 +247,27 @@ pub fn executeWithCtx(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: 
         }
     }
 
-    // 组全能力权限上下文：auto 在子代理环境降级为 default（无头不做
-    // LLM 分类审批——每次工具调用烧一轮 LLM 不划算，规则语义足够）。
+    // 组全能力权限上下文。auto / default 下带写权限的派发会先过权限门问用户
+    // （auth_mode.checkToolPermission 的 Step 1b'）：
+    //   · 用户批准 → 这一次按 accept_edits 走（文件编辑放行；命令行等需要
+    //     确认的在无头环境仍然拒）——此前是恒拒，auto 模式下子代理建不了文件；
+    //   · 没批准（没经过权限门的调用方）→ auto 降为 default（写操作落到 ask =
+    //     拒），维持原样。
+    var granted = false;
+    if (write and write_grants.load(.acquire) > 0) granted = write_grants.fetchSub(1, .acq_rel) > 0;
+    // 这次派发的子代理是不是真的能改文件（决定结果里打不打"没有快照"的提示）。
+    var write_effective = write;
     var perm_ctx_storage: ?registry.PermissionContext = null;
     if (write) {
         if (ctx.perm_mode) |mp| {
-            var mode = mp.*;
-            if (mode == .auto) mode = .default;
+            const original = mp.*;
+            var mode = original;
+            if (granted and (original == .auto or original == .default)) {
+                mode = .accept_edits;
+            } else if (original == .auto) {
+                mode = .default;
+            }
+            write_effective = granted or original == .accept_edits or original == .bypass;
             perm_ctx_storage = .{
                 .mode = mode,
                 .allow_rules = ctx.allow_rules,
@@ -249,6 +276,9 @@ pub fn executeWithCtx(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: 
                 .provider = null,
                 .allocator = ctx.alloc,
                 .model_name = ctx.model,
+                // 用户只批准了"改文件"：accept_edits 分支放行的只有文件写 / 编辑，
+                // MCP 等其它非只读工具不跟着放行。
+                .edits_only = granted and mode == .accept_edits,
             };
         }
     }
@@ -343,7 +373,7 @@ pub fn executeWithCtx(opaque_ctx: ?*anyopaque, alloc: std.mem.Allocator, input: 
             b.emit(.{ .task_failed = .{ .ok = ok_jobs, .failed = fail_jobs } });
         }
     }
-    const tr = try mergeJobs(alloc, ctx, jobs, n, canceled);
+    const tr = try mergeJobs(alloc, ctx, jobs, n, canceled, write_effective);
     // Retire, don't destroy: the previous generation dies here (its
     // readers are long gone — a full dispatch lifetime has passed), this
     // one stays readable for any stale-snapshot livenessSummary reader.
@@ -533,10 +563,15 @@ fn finishJob(job: *AgentJob, res: subagent.SubagentResult) void {
 
 /// T6.5: merge — each summary capped at ~500 tokens with per-agent stats.
 /// Frees job payloads; the arrays themselves are freed by the caller.
-fn mergeJobs(alloc: std.mem.Allocator, ctx: *DispatchCtx, jobs: *[MAX_SUBAGENTS]AgentJob, n: usize, canceled: bool) !registry.ToolResult {
+fn mergeJobs(alloc: std.mem.Allocator, ctx: *DispatchCtx, jobs: *[MAX_SUBAGENTS]AgentJob, n: usize, canceled: bool, write: bool) !registry.ToolResult {
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
     const w = &aw.writer;
+    if (write) {
+        // 子代理的文件改动不留快照、不进操作日志（2026-12-14，TODO P60 B4：
+        // 补功能另开一批，先把这件事说在结果里——用户和模型都看得到）。
+        try w.writeAll("[注意：子代理改过的文件没有快照，/rewind 回滚不了——需要回退请用 git]\n");
+    }
     if (canceled) try w.writeAll("(已按用户中断取消：未完成的子任务被中断)\n");
     var i: usize = 0;
     while (i < n) : (i += 1) {

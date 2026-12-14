@@ -50,6 +50,18 @@ pub fn run(
     logger.initFromEnv();
 
     const settings = config_mod.loadSettings(alloc, io) catch config_mod.Settings{};
+    // 损坏的配置文件（2026-12-14，TODO P60 B6）：无头模式没有界面可提示，记
+    // 进日志并同样挪成 .broken——规则不在生效这件事不能静默。不强制只读
+    // （脚本没人可问，由调用方自己决定模式）。
+    for (config_mod.brokenSettingsFiles()) |bf| {
+        logger.warning("settings: {s} is broken ({s}) — nothing from it is in effect for this run", .{ bf.path, config_mod.brokenKindLabel(bf.kind) });
+        // 也写到 stderr：调用方（脚本 / 定时任务）看得到，不能只躺在 ziv.log 里。
+        std.Io.Writer.print(err_w, "ziv: settings file {s} is broken ({s}) — none of its settings (permission rules, hooks, model) are in effect for this run\n", .{ bf.path, config_mod.brokenKindLabel(bf.kind) }) catch {};
+    }
+    const broken_n = config_mod.quarantineBrokenSettings(alloc, io);
+    if (broken_n > 0) {
+        std.Io.Writer.print(err_w, "ziv: {d} broken settings file(s) were moved to <name>.broken — fix it and rename it back\n", .{broken_n}) catch {};
+    }
     var switcher = model_switcher.ModelSwitcher.init(settings, io);
     defer switcher.deinit();
     // M6 Hooks：oneshot 与交互会话同一套钩子（subagent 执行口读全局配置）。
@@ -57,6 +69,19 @@ pub fn run(
         .pre = switcher.settings.hooks_pre,
         .post = switcher.settings.hooks_post,
     });
+    // 钩子异常的提示（PreToolUse 超时 / 起不来 / 非 2 非零退出 = 放行）在 -p 里
+    // 没有提示符可以打印：收尾时记进 ziv.log 与 stderr（交互会话由 repl 在
+    // 提示符循环顶打印；不取的话它们永远没人看到——审查发现）。
+    defer {
+        if (hooks_mod.takeNotices(alloc)) |lines| {
+            for (lines) |ln| {
+                logger.warning("hook anomaly: {s}", .{ln});
+                std.Io.Writer.print(err_w, "ziv: [钩子异常] {s}\n", .{ln}) catch {};
+                alloc.free(ln);
+            }
+            alloc.free(lines);
+        }
+    }
 
     const provider = switcher.getProvider() catch |e| {
         try std.Io.Writer.print(err_w, "ziv -p: no usable provider ({s}) — check /config 的 api_keys 与 base_url\n", .{@errorName(e)});

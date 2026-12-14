@@ -3,8 +3,9 @@
 ///
 /// P3 threading contract: the scheduler thread NEVER runs task code —
 /// it only pushes due-task indices into `due_inbox`. The MAIN thread
-/// drains and executes (SQLite is THREADSAFE=0; all DB writes stay
-/// main-thread). Tasks that miss a drain (inbox full) simply retry on
+/// drains and executes (DB writes stay main-thread by design: memory /
+/// session / graph connections are main-thread only — see build.zig on
+/// SQLITE_THREADSAFE). Tasks that miss a drain (inbox full) simply retry on
 /// the next tick.
 const std = @import("std");
 const wincompat = @import("../util/wincompat.zig");

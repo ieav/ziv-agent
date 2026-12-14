@@ -615,6 +615,26 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
 
     // Load settings
     const settings = config_mod.loadSettings(allocator, io) catch config_mod.Settings{};
+    // 损坏的配置文件（2026-12-14，TODO P60 B6）：此前读不出来 / 解析不了的
+    // settings 文件被静默整份忽略——里面的拒绝规则、询问规则、钩子全部不生效，
+    // 没有任何提示。现在：醒目提示 + 挪成 .broken 备份（放在基线之前——挪完
+    // 指纹才不会在第一个提示符触发一次假的热重载）；交互会话另按只读启动（见
+    // current_mode 之后）。
+    var forced_readonly = false;
+    {
+        const broken = config_mod.brokenSettingsFiles();
+        if (broken.len > 0) {
+            forced_readonly = true;
+            for (broken) |bf| {
+                std.Io.Writer.print(w, "  \x1b[33m⚠ 配置文件 {s} {s}——本次启动没有应用它里面的任何设置（权限规则 / 钩子 / 模型等）。\x1b[0m\n", .{ bf.path, config_mod.brokenKindLabel(bf.kind) }) catch {};
+            }
+            if (config_mod.quarantineBrokenSettings(allocator, io) == broken.len) {
+                std.Io.Writer.print(w, "  \x1b[33m⚠ 已把它挪成 .broken 备份（同名已存在时带时间后缀）：照备份修好、改回原名后重启即恢复。\x1b[0m\n", .{}) catch {};
+            } else {
+                std.Io.Writer.print(w, "  \x1b[33m⚠ 有没能挪走的（读不出来 / 刚被改动 / 目录只读）：它们还在原地，下次启动仍会报。\x1b[0m\n", .{}) catch {};
+            }
+        }
+    }
 
     // Initialize model switcher
     var switcher = ModelSwitcher.init(settings, io);
@@ -622,6 +642,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
 
     // Session state
     var current_mode: auth.PermissionMode = switcher.settings.permission_mode;
+    // 配置损坏的会话按只读启动（TODO P60 B6）：原本该生效的规则不在了，先别让
+    // 它改东西。只动运行时（不写回设置）；用户 /mode 显式切换后不再强留。
+    if (forced_readonly) {
+        std.Io.Writer.print(w, "  \x1b[33m⚠ 本次会话按只读（plan）启动；确要写操作请 /mode 切换。\x1b[0m\n", .{}) catch {};
+        current_mode = .plan;
+    }
     settings_fp_baseline = config_mod.settingsFingerprint(allocator, io);
     var log = op_log.OperationLog.init(allocator);
     defer log.deinit();
@@ -803,7 +829,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // ──── P3: runtime layer — typed event bus + cron (main-thread exec) ────
     // Threading contract: the cron scheduler thread never runs task code, it
     // just queues due indices which the loop-top drain executes here (SQLite
-    // THREADSAFE=0 rule). emit 本身任意线程可调（2026-12-11 起环有锁：agent_dispatch
+    // THREADSAFE=2 rule). emit 本身任意线程可调（2026-12-11 起环有锁：agent_dispatch
     // 在工具线程上报子代理的成败），但碰库的处理器只会挂在主线程的 emit 上。
     var evbus = task_mod.EventBus.init(allocator);
     defer evbus.deinit();
@@ -1119,8 +1145,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // 输出预算——见 subagent.zig response_budget 注释）。
         .response_budget = switcher.settings.max_tokens,
         // 全能力素材（write:true 用）：模式指针热切换实时生效；规则切片
-        // 指向 settings（retired 不释放，生命周期安全）。auto 由 dispatch
-        // 侧降级为 default（无头不做 LLM 分类审批）。
+        // 指向 settings（retired 不释放，生命周期安全）。auto / default 下带写
+        // 权限的派发先过权限门问用户；批准后这一次按 accept_edits 走，没批准
+        // 时 auto 降为 default（2026-12-14，TODO P60 B5）。
         .perm_mode = &current_mode,
         .allow_rules = switcher.settings.allow_rules,
         .deny_rules = switcher.settings.deny_rules,
@@ -1152,8 +1179,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     };
     if (agent_tool_enabled) reg.registerDynamic(
         "agent",
-        "Run 1-10 focused subagents in parallel and get their merged reports. Default is READ-ONLY (research/verification fan-out). Set 'write':true to grant FULL permissions through the user's real rules (writes/Bash allowed; anything that would ASK is still denied — headless; write dispatches run serially). Each subagent has its own context. Optional: 'tools' narrows what each subagent may use; 'fork' makes them inherit the recent conversation tail (~16K tokens); 'max_turns' caps turns (1-16).",
-        "{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"1-10 self-contained task descriptions\"},\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional tool-name whitelist for every subagent (narrows only)\"},\"fork\":{\"type\":\"boolean\",\"description\":\"Inherit the recent conversation tail (~16K tokens) instead of starting fresh\"},\"write\":{\"type\":\"boolean\",\"description\":\"Full permissions via the user's real rules (writes allowed, ask-tier denied; forces serial execution). Default false = read-only\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Per-subagent turn cap (1-16, default 16)\"}},\"required\":[\"tasks\"]}",
+        "Run 1-10 focused subagents in parallel and get their merged reports. Default is READ-ONLY (research/verification fan-out). Set 'write':true to let them edit files: the user is asked first (auto/default modes); once granted, file reads/writes are allowed for this dispatch while shell commands and other confirm-tier operations stay denied (headless); write dispatches run serially. File changes made by write-enabled subagents are NOT snapshotted — /rewind cannot undo them, so rely on git. Each subagent has its own context. Optional: 'tools' narrows what each subagent may use; 'fork' makes them inherit the recent conversation tail (~16K tokens); 'max_turns' caps turns (1-16).",
+        "{\"type\":\"object\",\"properties\":{\"tasks\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"1-10 self-contained task descriptions\"},\"tools\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional tool-name whitelist for every subagent (narrows only)\"},\"fork\":{\"type\":\"boolean\",\"description\":\"Inherit the recent conversation tail (~16K tokens) instead of starting fresh\"},\"write\":{\"type\":\"boolean\",\"description\":\"Lets subagents edit files: the user is asked first; once granted, file writes are allowed for this dispatch (shell commands and other confirm-tier operations stay denied); forces serial execution. Changes are not snapshotted (/rewind cannot undo them). Default false = read-only\"},\"max_turns\":{\"type\":\"integer\",\"description\":\"Per-subagent turn cap (1-16, default 16)\"}},\"required\":[\"tasks\"]}",
         agent_dispatch.executeWithCtx,
         @ptrCast(&dispatch_ctx),
         false,
@@ -1277,6 +1304,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // 请求在飞，改写 system 消息只影响下一条消息的前缀缓存。每会话至多
             // 一次，与漂移重排共用名额（mem_block_rebuilt）。
             memory_ops.applyForgetRequests(ms, w);
+
             memory_ops.refreshExistingPromptIfNeeded(allocator, ms);
             // 记忆行快照：上面刚有删除 / 落库的话在这里重建（工具读的是它）。
             memory_search_tool.refreshIfNeeded(allocator, ms);
@@ -1320,6 +1348,16 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 }
             }
         }
+        // 钩子异常的可见提示（2026-12-14，TODO P60 B2）：PreToolUse 超时 / 起不来 /
+        // 非 2 的非零退出都是放行——语义不变，但此前只有 ziv.log 里有一行。钩子
+        // 可能在工具线程上跑，所以由这里（提示符循环顶、主线程）统一打印。
+        if (hooks_mod.takeNotices(allocator)) |lines| {
+            for (lines) |ln| {
+                std.Io.Writer.print(w, "\x1b[33m[钩子异常] {s}\x1b[0m\n", .{ln}) catch {};
+                allocator.free(ln);
+            }
+            allocator.free(lines);
+        }
 
         // Hot-reload: a settings file changed on disk since the last prompt
         // (external edit) → reload everything and resync the live permission
@@ -1328,9 +1366,22 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         if (settings_fp != settings_fp_baseline) {
             settings_fp_baseline = settings_fp;
             if (config_mod.loadSettings(allocator, io)) |fresh| {
+                // 会话中途改坏的配置文件（重载时才发现）：**这一轮不应用**——
+                // 应用了的话，那份文件里的规则、钩子、模型、key 当场消失（审查
+                // 发现：提示写的是"沿用之前的设置"，实际却换了）。不挪文件
+                // （可能只是编辑器写到一半）；用户修好之后文件再变，下一次重载
+                // 才应用。基线已经更新，不会反复报。
+                if (config_mod.brokenSettingsFiles().len > 0) {
+                    for (config_mod.brokenSettingsFiles()) |bf| {
+                        std.Io.Writer.print(w, "  \x1b[33m⚠ 配置文件 {s} {s}——这次没有重新加载设置，仍沿用之前的；修好它之后才会应用。下次启动它会被挪成 .broken。\x1b[0m\n", .{ bf.path, config_mod.brokenKindLabel(bf.kind) }) catch {};
+                    }
+                    try std.Io.File.Writer.flush(&file_writer);
+                } else {
                 const old_model = switcher.modelName();
                 model_switcher.applyReloadedSettings(&switcher, fresh);
-                current_mode = switcher.settings.permission_mode;
+                // 配置损坏后被迫只读的会话：用户没有显式 /mode 切走之前，热重载
+                // 不把它放出 plan（TODO P60 B6）。
+                if (!(forced_readonly and current_mode == .plan)) current_mode = switcher.settings.permission_mode;
                 // Model changed on disk: re-apply to the live name buffer,
                 // or the prompt and every request keep the OLD model while
                 // /config shows the new one (双源状态分裂).
@@ -1345,6 +1396,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 logger.info("settings reloaded: mode={s}", .{@tagName(current_mode)});
                 try std.Io.Writer.print(w, "  [settings reloaded | mode: {s}]\n\n", .{auth.modeLabel(current_mode)});
                 try std.Io.File.Writer.flush(&file_writer);
+                }
             } else |_| {}
         }
 
@@ -1530,6 +1582,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             .sessions = sess_store,
             .window_errors = &window_errors,
             .prompt = prompt,
+            .forced_readonly = &forced_readonly,
         };
         const dres = try dispatch_mod.dispatchSlash(&ctx, input);
         if (dres == .quit) break;
@@ -2140,6 +2193,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // the same oversized history and fail identically.
                 if (err == error.ContextOverflow and !overflow_compacted) {
                     overflow_compacted = true;
+                    // PreCompact 钩子（2026-12-12，P49 E19）：这是四条压缩路径里
+                    // 不经 compactHistoryKeep 的两条之一——此前只有摘要式压缩
+                    // 触发它，这里的 φ 截断 + 瘦身和 /compact phi 都不触发。
+                    hooks_mod.preCompactHook(allocator, io);
                     turn_history.applyFactsUpdate(&history, &facts_block, allocator, turn_history.compactHistoryImpl(&history, allocator, facts_block));
                     // P2: a history of FEW messages with FAT tool results
                     // has nothing for φ to cut — the retry would send the
@@ -2923,7 +2980,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             }
             // P3b（2026-12-08）：长回合中途增量落盘——SessionStore.flush 只追加
             // self.persisted..history.len，避免数小时多步回合异常中断时整轮丢失
-            // （主线程执行，遵守 SQLite THREADSAFE=0）。
+            // （主线程执行，遵守 SQLite THREADSAFE=2）。
             if (sess_store) |st| st.flush(history.items);
 
             // Esc-cancelled or internally-failed batch: the turn stops

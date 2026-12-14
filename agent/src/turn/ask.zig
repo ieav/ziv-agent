@@ -290,8 +290,18 @@ fn learnAlwaysRule(switcher: *ModelSwitcher, tool_name: []const u8, pattern: ?[]
 
 /// Shared permission gate for the agent loop and /run.
 /// deny → prints and returns false; allow → true; ask → interactive y/N,
-/// except in auto mode where a reachable LLM classifier decides (with the
-/// rule-based fallback of "allow" on classifier failure).
+/// except in auto mode where a reachable LLM classifier decides. If the
+/// classifier FAILS (gateway error, empty or off-topic reply) the call falls
+/// back to the interactive y/N — it used to be allowed silently (2026-12-14,
+/// TODO P60 B1: the "fail closed" branch below was unreachable because the
+/// classifier swallowed its own errors and returned allow).
+fn b_reason(v: classifier_mod.ClassifierResult) []const u8 {
+    return switch (v) {
+        .allow => "",
+        .block => |b| b.reason,
+    };
+}
+
 pub fn permissionGate(
     tool_def: *const registry.ToolDefinition,
     input: std.json.Value,
@@ -316,23 +326,35 @@ pub fn permissionGate(
         .model_name = switcher.modelName(),
     };
     var decision = auth.checkToolPermission(tool_def, input, &perm_ctx);
+    // 这一问必须由用户本人答（带写权限的子代理派发、用户配的 ask 规则）：记在
+    // 交给分类器之前。批准标记只认这一种——用户为别的理由答的 y，不该顺带
+    // 变成"允许子代理写文件"（审查发现）。
+    const must_answer = decision == .ask and decision.ask.must_ask_user;
 
     // Auto mode: delegate ambiguous (ask) calls to the LLM classifier.
-    if (mode == .auto and decision == .ask) {
+    // 标了 must_ask_user 的（带写权限的子代理派发）不交给分类器：那是"把写权限
+    // 交给子代理"的授权决定，得用户本人点头的那个 y 才会留下批准标记。
+    if (mode == .auto and decision == .ask and !decision.ask.must_ask_user) {
         if (switcher.getProvider() catch null) |p| {
             var lc = classifier_mod.LLMClassifier.init(alloc, p, switcher.modelName());
             lc.effort = effort_mod.auxEffort(effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max);
-            // Fail CLOSED: on classifier error fall back to asking the user
-            // (fail-open silently allowed writes when the LLM was down).
-            const cr = lc.classify(tool_def, input) catch classifier_mod.ClassifierResult{ .block = .{ .reason = "classifier unavailable — confirm manually" } };
-            decision = switch (cr) {
-                .allow => .{ .allow = {} },
-                .block => |b| .{ .deny = .{ .message = b.reason } },
+            // 分类器失败：decision 保持 .ask → 走下面的交互 y/N。不放行
+            // （旧实现的实际情况），也不直接拒（那句 unreachable 的旧注释写的是
+            // 拒绝——拒掉会让网关抖一下就整轮停摆，用户明明在场，问一句即可）。
+            const cr = lc.classify(tool_def, input) catch |e| blk: {
+                logger.warning("classifier(auto): {s} — classifier failed ({s}), asking the user instead", .{ tool_def.name, @errorName(e) });
+                break :blk null;
             };
-            logger.info("classifier(auto): {s} -> {s}", .{ tool_def.name, switch (cr) {
-                .allow => "allow",
-                .block => "block",
-            } });
+            if (cr) |v| {
+                decision = switch (v) {
+                    .allow => .{ .allow = {} },
+                    .block => .{ .deny = .{ .message = b_reason(v) } },
+                };
+                logger.info("classifier(auto): {s} -> {s}", .{ tool_def.name, switch (v) {
+                    .allow => "allow",
+                    .block => "block",
+                } });
+            }
         }
     }
 
@@ -402,6 +424,14 @@ pub fn permissionGate(
                 return false;
             }
             denials.recordApproval();
+            // 带写权限的子代理派发（2026-12-14，TODO P60 B5）：用户批准 = 这一次
+            // 派发的文件编辑放行。标记给 dispatch 取用（它取走即清零）；只对
+            // 真正请求了 write 的 agent 调用置位。
+            if (must_answer and tool_def.matchesName("agent") and input == .object) {
+                if (input.object.get("write")) |wt| {
+                    if (wt == .bool and wt.bool) @import("../tools/agent_dispatch.zig").grantWriteOnce();
+                }
+            }
             lineinput.regionBegin(w, "⚙ 执行工具 · Esc 中断");
             return true;
         },

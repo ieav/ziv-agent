@@ -54,7 +54,8 @@ pub const LLMClassifier = struct {
     model_name: []const u8 = "",
     /// 裁决调用的推理强度（effort.auxEffort：一律 low；null = 不发参数）。
     /// ALLOW/BLOCK 一个词的回答不需要推理；不带时思考型模型把 50 的输出
-    /// 上限全烧在思考上，正文为空——裁决拿不到答案，按放行处理。
+    /// 上限全烧在思考上，正文为空——裁决拿不到答案，按失败上抛（调用方：
+    /// 交互的问用户、无头的拒）。
     effort: ?llm.provider.ReasoningEffort = null,
 
     const Self = @This();
@@ -72,7 +73,13 @@ pub const LLMClassifier = struct {
         }
 
         // Ambiguous: non-destructive write — ask LLM
-        return self.classifyViaLLM(tool, input) catch .allow;
+        //
+        // 2026-12-14（TODO P60 B1）：失败**不再放行**。此前是 `catch .allow`——
+        // 网关出错、没有分类模型、回复没法用，灰区写操作就不经判断直接执行；
+        // 而 ask.zig 权限门里那句"失败就问用户"因为这里永不报错，从来走不到。
+        // 现在错误上抛，由调用方决定：交互的权限门转去问用户，无头的调用方
+        // （子代理 / -p）本来就没有分类器、落到 ask 即拒绝。
+        return self.classifyViaLLM(tool, input);
     }
 
     fn classifyViaLLM(self: *Self, tool: *const registry.ToolDefinition, input: std.json.Value) !ClassifierResult {
@@ -132,26 +139,16 @@ pub const LLMClassifier = struct {
             }
         }
 
-        const text = response_text orelse return .allow;
+        const text = response_text orelse return error.NoClassifierText;
 
-        // Parse BLOCK response. `reason` points into the response DOM — it
-        // dies with the deferred response.free(), so the cache stores its
-        // own copy and a miss returns a dupe on self.allocator.
-        var allow = true;
-        var reason: []const u8 = "";
-        if (std.mem.indexOf(u8, text, "BLOCK") != null) {
-            allow = false;
-            const colon_pos = std.mem.indexOf(u8, text, ": ") orelse
-                std.mem.indexOf(u8, text, ":");
-            reason = blk: {
-                if (colon_pos) |cp| {
-                    if (cp + 2 <= text.len) {
-                        break :blk std.mem.trim(u8, text[cp + 2 ..], " \n\r");
-                    }
-                }
-                break :blk "LLM classified as unsafe";
-            };
-        }
+        // 答复里既没有 BLOCK 也没有 ALLOW（答非所问、被内容过滤、只回了一句
+        // 客套）= 没拿到裁决，同样按失败上抛——不猜。
+        const verdict = verdictFromText(text) orelse return error.UnparseableVerdict;
+        // `reason` points into the response DOM — it dies with the deferred
+        // response.free(), so the cache stores its own copy and a miss returns
+        // a dupe on self.allocator.
+        const allow = verdict.allow;
+        const reason = verdict.reason;
 
         verdictCachePut(tool.name, self.model_name, input_str, .{ .allow = allow, .reason = reason });
 
@@ -165,6 +162,39 @@ pub const LLMClassifier = struct {
         return .{ .block = .{ .reason = "LLM classified as unsafe" } };
     }
 };
+
+/// 分类模型那一句话答复 → 裁决。null = 没拿到裁决（既没有 BLOCK 也没有
+/// ALLOW：答非所问、内容过滤、空话）。`reason` 指进 `text`。
+pub fn verdictFromText(text: []const u8) ?struct { allow: bool, reason: []const u8 } {
+    // 只认**开头的那一个词**（大小写不敏感；前面的空白、引号、Markdown 强调号
+    // 不算）。此前是在全文里找子串：`NOT ALLOWED: …`、`DISALLOW` 含 "ALLOW"
+    // 被读成放行并进缓存，小写的 allow / block 两边都不认（2026-12-14 审查）。
+    var t = std.mem.trim(u8, text, " \t\r\n`*_#>-");
+    if (std.mem.indexOfAny(u8, t, "\r\n")) |nl| t = t[0..nl];
+    if (startsWithWordCi(t, "block")) {
+        const rest = t["block".len..];
+        const colon = std.mem.indexOfScalar(u8, rest, ':');
+        const reason: []const u8 = blk: {
+            if (colon) |cp| {
+                const r = std.mem.trim(u8, rest[cp + 1 ..], " \t\r\n");
+                if (r.len > 0) break :blk r;
+            }
+            break :blk "LLM classified as unsafe";
+        };
+        return .{ .allow = false, .reason = reason };
+    }
+    if (startsWithWordCi(t, "allow")) return .{ .allow = true, .reason = "" };
+    return null;
+}
+
+/// `s` 是否以 `word` 开头且后面不是字母（`allowance` 这种不算裁决）。
+fn startsWithWordCi(s: []const u8, word: []const u8) bool {
+    if (s.len < word.len) return false;
+    for (word, 0..) |c, i| {
+        if (std.ascii.toLower(s[i]) != c) return false;
+    }
+    return s.len == word.len or !std.ascii.isAlphabetic(s[word.len]);
+}
 
 /// Process-lifetime verdict cache (see classifyViaLLM). The reason string is
 /// cache-owned and outlives the ClassifierResult — callers only print it.
@@ -229,6 +259,55 @@ test "classifier blocks destructive" {
         .block => {},
         else => return error.ExpectedBlock,
     }
+}
+
+test "verdict text: ALLOW / BLOCK: reason / off-topic replies are not verdicts (2026-12-14)" {
+    const allow = verdictFromText("ALLOW").?;
+    try std.testing.expect(allow.allow);
+    const block = verdictFromText("BLOCK: writes outside the project").?;
+    try std.testing.expect(!block.allow);
+    try std.testing.expectEqualStrings("writes outside the project", block.reason);
+    // 只有 BLOCK 没有理由。
+    try std.testing.expectEqualStrings("LLM classified as unsafe", verdictFromText("BLOCK").?.reason);
+    // 答非所问：不是裁决——调用方按"分类器失败"处理（问用户），不猜。
+    try std.testing.expect(verdictFromText("I am not sure what you mean.") == null);
+    try std.testing.expect(verdictFromText("") == null);
+    try std.testing.expect(verdictFromText("Sorry, I can't help with that.") == null);
+    // 否定句不是放行；小写也算；"Decision: ALLOW" 不是开头一个词，不认。
+    try std.testing.expect(verdictFromText("NOT ALLOWED: writes outside the project") == null);
+    try std.testing.expect(verdictFromText("DISALLOW") == null);
+    try std.testing.expect(verdictFromText("allow").?.allow);
+    try std.testing.expect(!verdictFromText("block: rm -rf").?.allow);
+    try std.testing.expect(verdictFromText("  **ALLOW**").?.allow);
+    try std.testing.expect(verdictFromText("Decision: ALLOW") == null);
+}
+
+test "a failing classifier propagates the failure instead of allowing (2026-12-14)" {
+    // 灰区写操作 + 分类模型不可达（死端口）：必须是错误，由权限门转去问用户。
+    // 此前这里是 `catch .allow`——网关抖动的几秒里，写操作不经判断直接执行。
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var io_state = std.Io.Threaded.init(a, .{});
+    defer io_state.deinit();
+    var storage: @import("../llm/openai.zig").OpenAIProvider = @import("../llm/openai.zig").OpenAIProvider.init(a, io_state.io(), .{
+        .api_key = "test-key",
+        .model = "mock-model",
+        .base_url = "http://127.0.0.1:1/v1",
+    });
+    var lc = LLMClassifier.init(alloc, storage.toProvider(), "mock-model");
+    var input: std.json.ObjectMap = .empty;
+    defer input.deinit(alloc);
+    try input.put(alloc, "path", .{ .string = "notes.txt" });
+    try input.put(alloc, "content", .{ .string = "hello" });
+    if (lc.classify(&registry.file_write_tool, .{ .object = input })) |result| {
+        // 走到这里 = 失败被吞成了放行。
+        switch (result) {
+            .allow => return error.ClassifierFailureWasAllowed,
+            .block => {},
+        }
+    } else |_| {}
 }
 
 test "verdict cache roundtrip and key separation" {

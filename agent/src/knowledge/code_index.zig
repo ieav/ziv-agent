@@ -7,9 +7,13 @@
 //! means the index cannot serve that file. Queries only answer from
 //! all-fresh hits — any stale hit forces the caller's real-scan fallback.
 //!
-//! Threading: tools run on the pool while the REPL lives on main —
-//! sqlite is compiled THREADSAFE=0, so every entry point serializes on a
-//! module Io mutex (same contract as lineinput's tty_mu).
+//! Threading: tools run on the pool while the REPL lives on main — every
+//! entry point serializes on a module Io mutex (same contract as
+//! lineinput's tty_mu): **一个连接同一时间只给一个线程用**。sqlite 本身
+//! 2026-12-14 起按 THREADSAFE=2 编译（见 build.zig 的注释）：库的全局状态
+//! 线程安全，工具线程写索引、主线程同时跑定时任务读记忆库不再有风险；
+//! 这把锁仍然要——多线程模式只保证"不同连接可并发"，同一个连接并发用
+//! 仍是未定义行为。
 
 const std = @import("std");
 const database_mod = @import("../storage/database.zig");
@@ -39,11 +43,16 @@ var global_failed: bool = false;
 var global_mu: std.Io.Mutex = .init;
 
 fn conn(alloc: std.mem.Allocator) ?*database_mod.Database {
+    _ = alloc;
+    // 连接是进程级的，它的内存（path 等）也必须是进程级的（2026-12-12）：此前
+    // 用调用方传进来的分配器——那常是一个回合 / 一个测试的 arena。arena 回收
+    // 之后这里还握着它分配的 path，下一次 closeGlobal 去释放就是野指针
+    // （单测里已经实测到 SIGSEGV）。
     if (global_failed) return null;
     if (global_conn == null) {
         const zivroot = @import("../util/zivroot.zig");
         var idx_buf: [std.fs.max_path_bytes]u8 = undefined;
-        global_conn = database_mod.Database.init(alloc, zivroot.sub(&idx_buf, "index.db")) catch {
+        global_conn = database_mod.Database.init(std.heap.smp_allocator, zivroot.sub(&idx_buf, "index.db")) catch {
             global_failed = true;
             return null;
         };

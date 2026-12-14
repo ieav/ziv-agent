@@ -137,6 +137,19 @@ const headless_system_prompt =
     \\different allowed approach or report the denial as your result.
 ;
 
+const headless_system_prompt_write =
+    \\You are a focused subagent. Complete the assigned task with the tools
+    \\available, then reply with a concise result (what you found / did,
+    \\key file paths, and anything the caller must know). You have no
+    \\access to task tracking or user questions — work autonomously and
+    \\report at the end. You may read and write files, but operations that
+    \\would need a confirmation (shell commands and the like) are denied
+    \\because nobody can answer: if a tool call is denied by permissions, do
+    \\NOT retry the same kind of operation — switch to a different allowed
+    \\approach or report the denial as your result. Your file changes are
+    \\not snapshotted, so make them small and easy to undo.
+;
+
 /// 子代理的输出预算翻倍重发时的上限（与主循环 MAX_OUTPUT_BUDGET 同值）。
 pub const ESCALATION_CAP: u32 = 32_768;
 
@@ -233,7 +246,10 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
             break :blk renderSessionRules(ba, rs) catch null;
         } else null;
         const sb = try ba.alloc(llm.ContentBlock, 1 + @as(usize, @intFromBool(env_text != null)) + @as(usize, @intFromBool(rules_text != null)));
-        sb[0] = .{ .text = cfg.system_prompt orelse headless_system_prompt };
+        // 能改文件的子代理（用户批准的派发 / 会话本身是 accept_edits / bypass）
+        // 不该还被告知"你是只读的"（审查发现）。
+        const may_write = if (cfg.perm_ctx) |pc| pc.mode == .accept_edits or pc.mode == .bypass else false;
+        sb[0] = .{ .text = cfg.system_prompt orelse (if (may_write) headless_system_prompt_write else headless_system_prompt) };
         var si: usize = 1;
         if (rules_text) |rt| {
             sb[si] = .{ .text = rt };
@@ -258,6 +274,24 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
     // 段（它们同样占窗口），但折叠绝不触碰。
     const own_start = history.items.len;
 
+    // 这一趟里模型每一轮的响应（含它的 JSON DOM）。历史里的 tool_use 块引用
+    // 着 DOM 里的字符串，所以循环中间不能释放；但 run 结束时必须释放
+    // （2026-12-12，P49 A2）：此前注释写着"子代理结束时回收"，实际上没有任何
+    // 一处回收——每轮响应的 DOM 一直活到进程结束（全局分配器没有泄漏检测，
+    // 所以一直是静默的；10 个子代理 × 20 轮 × 每轮读一个 50 KiB 文件 ≈ 每次
+    // 派发 20 MB 量级）。
+    var doms: std.ArrayList(llm.provider.CompleteResponse) = .empty;
+    defer {
+        for (doms.items) |*r| r.free(alloc);
+        doms.deinit(alloc);
+    }
+    // 工具结果的正文与折叠标记：cfg.alloc 所有，同样在 run 结束统一释放。
+    var owned: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (owned.items) |c| alloc.free(@constCast(c));
+        owned.deinit(alloc);
+    }
+
     var turn: usize = 0;
     var tool_calls: usize = 0;
     var tokens_in: u32 = 0;
@@ -281,7 +315,7 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
         // 保持。轻量、无 LLM、可重复触发（标记行低于 min_bytes 不再命中）。
         // 阈值按全量字节（借用段也占窗），折叠只落 own_start 起的自产段。
         if (historyBytes(history.items) > ctx_ceiling * 3 * 7 / 10) {
-            _ = foldStaleResults(history.items[own_start..], alloc, 3, FOLD_MIN_BYTES);
+            _ = foldStaleResults(history.items[own_start..], ba, alloc, &owned, 3, FOLD_MIN_BYTES);
         }
         // In-flight cancellation: the cancel flag rides into the request
         // (watchdog-killed socket → error.EscCancelled) so an Esc'd
@@ -328,6 +362,7 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
         //     不重发，直接把只剩几个 token 的正文（"状态"）当成回答交回去，
         //     `ziv -p` 还照样打印并退出码 0；
         //   · 重发之后还是被吃光：不交回残句，明确报"没有可用回答"（err）。
+        doms.append(alloc, resp) catch {};
         if (llm.provider.reasoningAteBudget(resp, cfg.response_budget)) {
             tokens_in += resp.usage.input_tokens;
             tokens_out += resp.usage.output_tokens;
@@ -346,7 +381,7 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
                 .cancel_flag = cfg.cancel,
                 .reasoning_effort = if (cfg.effort_setting == .auto) .low else round_effort,
             }) catch |e| return e;
-            resp.free(alloc);
+            doms.append(alloc, again) catch {};
             resp = again;
             if (llm.provider.reasoningAteBudget(resp, budget)) {
                 // 重发的那一次也是真花了钱的。
@@ -357,11 +392,8 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
         }
         tokens_in += resp.usage.input_tokens;
         tokens_out += resp.usage.output_tokens;
-        // The response (and its DOM arena) is NEVER freed inside the loop:
-        // tool_use.input slices live in it and outlive this turn inside
-        // history. The process-level leak is bounded by max_turns and is
-        // reclaimed when the subagent finishes (same trade as the other
-        // per-run arenas).
+        // 响应（连同它的 DOM）循环中间不释放：tool_use.input 的切片活在
+        // 里面、要在历史里撑过后面的轮次。全部记在 doms 里，run 结束统一释放。
         // Copy out the final text (caller-owned, survives the run).
         var final_text: ?[]u8 = null;
         var tool_uses: std.ArrayList(llm.provider.ToolUseBlock) = .empty;
@@ -396,8 +428,9 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
                 }
             }
             tool_calls += 1;
+            // OOM 兜底不再用字面量：下面的 owned 清单会在 run 结束时释放它。
             const out = executeWhitelisted(cfg, tu) catch |e| blk: {
-                break :blk alloc.print("tool error: {s}", .{@errorName(e)}) catch "tool error";
+                break :blk alloc.print("tool error: {s}", .{@errorName(e)}) catch |oom| return oom;
             };
             // fix #5（2026-11-15）：与主循环同一顶帽+截断标记。子代理的
             // 工具结果原先全文进历史——FileRead 一个大文件就让下一轮
@@ -405,7 +438,8 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
             // 一遍。帽子的 ptr 比较同时是「是否新分配」的判断：同一指
             // 针即原样借用（含 OOM 兜底字面量），新指针则旧串在此释放。
             const capped: []const u8 = try registry.capToolOutputForHistory(alloc, out, null);
-            if (capped.ptr != out.ptr) alloc.free(out);
+            if (capped.ptr != out.ptr) alloc.free(out); // 截断时旧串立刻释放
+            owned.append(alloc, capped) catch {}; // 留下的这份（截断后的 / 原样）：run 结束释放
             // Execute results become the next user turn (single block per
             // call keeps the OpenAI tool-message mapping trivial).
             const rb = try ba.alloc(llm.ContentBlock, 1);
@@ -458,17 +492,19 @@ fn isFolded(content: []const u8) bool {
 const FOLD_MIN_BYTES: usize = 384;
 
 /// F4b：超窗应急折叠——保留最近 `keep_results` 条工具结果原文，序数更
-/// 早且 ≥min_bytes 的替换为**头部 + 标记**。块数组在 block_arena（不同
-/// 分配器，不释放、随 arena 终结回收）；被替换的 content 为 cfg.alloc 所有
+/// 早且 ≥min_bytes 的替换为**头部 + 标记**。新块数组与标记文本分配在回合堆
+/// `ba` 上（随 arena 回收）；被替换的 content 为 `alloc`（cfg.alloc）所有
 /// （executeWhitelisted 的全部产出路径均如此，字面量兜底短于 min_bytes
-/// 永不命中），此处释放。返回折叠条数。消息数不变、id/name/role 不动
-/// ——OpenAI wire 的 use/result 配对天然保持。
+/// 永不命中）——此处释放，并从 `owned` 清单里划掉：调用方 run 结束时按清单
+/// 统一释放，不划掉就是双重释放（`owned` 为 null = 调用方不跟踪，只释放）。
+/// 返回折叠条数。消息数不变、id/name/role 不动——OpenAI wire 的 use/result
+/// 配对天然保持。
 ///
 /// 2026-11-27 记忆修复批次 #13：原先整条换成一行标记——子代理读了 10 个
 /// 文件、上下文一过 70% 就只剩最近 3 个文件的内容，前面的连文件名都不剩。
 /// 现在与主循环同款：前 FOLD_HEAD 字节 + 原始体量，模型保有"读过什么、
 /// 多大"的锚点。子代理没有 ToolRecall，取回只能重新调用工具。
-fn foldStaleResults(messages: []llm.Message, alloc: std.mem.Allocator, keep_results: usize, min_bytes: usize) usize {
+fn foldStaleResults(messages: []llm.Message, ba: std.mem.Allocator, alloc: std.mem.Allocator, owned: ?*std.ArrayList([]const u8), keep_results: usize, min_bytes: usize) usize {
     var total: usize = 0;
     for (messages) |m| for (m.content) |b| switch (b) {
         .tool_result => total += 1,
@@ -495,7 +531,9 @@ fn foldStaleResults(messages: []llm.Message, alloc: std.mem.Allocator, keep_resu
         if (!has_fold) continue;
 
         const old = m.content;
-        const nb = alloc.alloc(llm.ContentBlock, old.len) catch continue;
+        // 新块数组与标记文本放回合堆（ba）：随 arena 回收，不用单独释放
+        // （2026-12-12：此前用的是 cfg.alloc 且从不释放，每折一次漏一块）。
+        const nb = ba.alloc(llm.ContentBlock, old.len) catch continue;
         var bi: usize = 0;
         var rord = base;
         for (old) |b| {
@@ -507,7 +545,7 @@ fn foldStaleResults(messages: []llm.Message, alloc: std.mem.Allocator, keep_resu
                     const body = b.tool_result.content;
                     var head = @min(body.len, FOLD_HEAD);
                     while (head > 0 and head < body.len and (body[head] & 0xC0) == 0x80) head -= 1;
-                    const marker = alloc.print("{s}\n[已折叠：原 {d} B，保留前 {d} B — 需要全文请重新调用相应工具]", .{ body[0..head], body.len, head }) catch {
+                    const marker = ba.print("{s}\n[已折叠：原 {d} B，保留前 {d} B — 需要全文请重新调用相应工具]", .{ body[0..head], body.len, head }) catch {
                         nb[bi] = b;
                         bi += 1;
                         continue;
@@ -519,14 +557,24 @@ fn foldStaleResults(messages: []llm.Message, alloc: std.mem.Allocator, keep_resu
                     } };
                     bi += 1;
                     folded += 1;
-                    alloc.free(@constCast(b.tool_result.content)); // cfg.alloc 所有（见 doc 注释）
+                    // 旧正文是 cfg.alloc 所有：调用方拿 `owned` 记着它、run 结束
+                    // 会统一释放——这里释放之前先从清单里划掉，免得双重释放。
+                    if (owned) |o| {
+                        for (o.items, 0..) |c, k| {
+                            if (c.ptr == body.ptr) {
+                                _ = o.swapRemove(k);
+                                break;
+                            }
+                        }
+                    }
+                    alloc.free(@constCast(body));
                     continue;
                 }
             }
             nb[bi] = b;
             bi += 1;
         }
-        // 旧块数组为 arena 所有，不释放（见 doc 注释）。
+        // 旧块数组：种子段是 arena 的；自产段的旧数组同样在 ba 上，随 arena 回收。
         m.content = nb[0..bi];
     }
     return folded;
@@ -569,7 +617,7 @@ test "foldStaleResults never touches the borrowed seed region (F4b closure fix)"
         try history.append(std.testing.allocator, .{ .role = .user, .content = rb, .timestamp = 0 });
     }
 
-    const folded = foldStaleResults(history.items[own_start..], oa, 3, FOLD_MIN_BYTES);
+    const folded = foldStaleResults(history.items[own_start..], oa, oa, null, 3, FOLD_MIN_BYTES);
     try std.testing.expectEqual(@as(usize, 2), folded);
     // 借用区：content 仍指向父会话的 bait，字节未动，无折叠标记。
     const borrowed = history.items[1].content[0].tool_result;
@@ -615,7 +663,7 @@ test "historyBytes + foldStaleResults: stale results fold, pairing intact (F4b)"
     }
     try std.testing.expect(historyBytes(history.items) > 3 * 2048);
 
-    const folded = foldStaleResults(history.items, a, 3, FOLD_MIN_BYTES);
+    const folded = foldStaleResults(history.items, a, a, null, 3, FOLD_MIN_BYTES);
     try std.testing.expectEqual(@as(usize, 3), folded);
     try std.testing.expectEqual(@as(usize, 8), history.items.len); // 消息数不变
     var markers: usize = 0;
@@ -628,12 +676,12 @@ test "historyBytes + foldStaleResults: stale results fold, pairing intact (F4b)"
     try std.testing.expectEqual(@as(usize, 3), markers);
     try std.testing.expectEqual(@as(usize, 3), kept);
     // 幂等：标记行低于 min_bytes，再次触发不再折。
-    try std.testing.expectEqual(@as(usize, 0), foldStaleResults(history.items, a, 3, 256));
+    try std.testing.expectEqual(@as(usize, 0), foldStaleResults(history.items, a, a, null, 3, 256));
     // 结果数 ≤ keep 时零操作。
     var small: [2]llm.Message = undefined;
     small[0] = history.items[0];
     small[1] = history.items[1];
-    try std.testing.expectEqual(@as(usize, 0), foldStaleResults(&small, a, 3, 256));
+    try std.testing.expectEqual(@as(usize, 0), foldStaleResults(&small, a, a, null, 3, 256));
 }
 
 test "foldStaleResults keeps a head of each folded output and stays idempotent (2026-11-27)" {
@@ -654,7 +702,7 @@ test "foldStaleResults keeps a head of each folded output and stays idempotent (
         rb[0] = .{ .tool_result = .{ .tool_use_id = "t", .content = payload } };
         try history.append(std.testing.allocator, .{ .role = .user, .content = rb, .timestamp = 0 });
     }
-    try std.testing.expectEqual(@as(usize, 2), foldStaleResults(history.items, a, 3, 256));
+    try std.testing.expectEqual(@as(usize, 2), foldStaleResults(history.items, a, a, null, 3, 256));
     // 折叠的两条：保留头部（标签可辨）+ 标记；不再是整条换成一行标记。
     for (history.items[0..2], 0..) |m, k| {
         const c = m.content[0].tool_result.content;
@@ -670,7 +718,7 @@ test "foldStaleResults keeps a head of each folded output and stays idempotent (
         try std.testing.expect(std.mem.indexOf(u8, m.content[0].tool_result.content, "已折叠") == null);
     }
     // 幂等：头 + 标记（约 330 B）≥ min_bytes，但已折叠过的不再折。
-    try std.testing.expectEqual(@as(usize, 0), foldStaleResults(history.items, a, 3, 256));
+    try std.testing.expectEqual(@as(usize, 0), foldStaleResults(history.items, a, a, null, 3, 256));
 }
 
 /// Deny-list + the CENTRAL permission pipeline (T6.2), then execute.
@@ -703,7 +751,12 @@ fn executeWhitelisted(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) ![]u8 
     };
     const perm_ctx = cfg.perm_ctx orelse &fallback_ctx;
     const input = jsonFromToolUse(alloc, tu) catch return error.OutOfMemory;
-    const decision = auth.checkToolPermission(def, input, perm_ctx);
+    var decision = auth.checkToolPermission(def, input, perm_ctx);
+    // auto 下的灰区（ask）在无头环境没有用户可问：有分类模型就问它（`ziv -p`
+    // 的 auto 档），失败即拒（2026-12-14，TODO P60 B1）。交互会话里派出的子代理
+    // 不会带着 auto 走到这里——dispatch 已按"用户是否批准"降成 default /
+    // accept_edits。
+    if (decision == .ask and perm_ctx.mode == .auto) decision = auth.classifyHeadless(def, input, perm_ctx);
     switch (decision) {
         .allow => {},
         .ask => |a| {
@@ -719,7 +772,10 @@ fn executeWhitelisted(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) ![]u8 
     }
     const tr = try def.execute(alloc, input, cfg.io);
     hooks_mod.postToolUse(alloc, cfg.io, tu.name, input, tr.output);
-    return alloc.dupe(u8, tr.output) catch error.OutOfMemory;
+    // 直接交出工具产出的所有权（约定：ToolResult.output 由调用方的分配器
+    // 分配、归调用方释放——主循环也是这样把它放进历史再释放的）。此前先 dupe
+    // 一份、原件从不释放：子代理读一个 2 MB 的文件就净漏 2 MB（审查发现）。
+    return @constCast(tr.output);
 }
 
 fn jsonFromToolUse(alloc: std.mem.Allocator, tu: llm.provider.ToolUseBlock) !std.json.Value {

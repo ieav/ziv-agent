@@ -216,8 +216,10 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
             std.mem.print(&where_buf, "（在 {s} 执行——不是项目目录）", .{fc}) catch ""
         else
             "";
+        // 日志路径按项目根锚定后的真实位置说（子目录会话不在 cwd 下）。
+        var task_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         return registry.ToolResult{
-            .output = try alloc.print("[后台任务 #{d} 已启动] {s}{s}\n输出: .ziv/tasks/{d}.log · /bg 查看/停止", .{ id, command, where, id }),
+            .output = try alloc.print("[后台任务 #{d} 已启动] {s}{s}\n输出: {s}/{d}.log · /bg 查看/停止", .{ id, command, where, @import("../util/zivroot.zig").sub(&task_dir_buf, "tasks"), id }),
         };
     }
 

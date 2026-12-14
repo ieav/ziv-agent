@@ -219,6 +219,10 @@ pub fn maybeCompact(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocat
     const ceiling = if (ceiling_override > 0) ceiling_override else llm.provider.contextEstimate(model, backend);
     if (!compaction.needsCompaction(current_tokens, ceiling)) return .{ .tokens = current_tokens };
 
+    // PreCompact 钩子：这是自动梯子的 φ+slim 兜底（提炼不可用 / 熔断器开着 /
+    // 深压次数用尽时走它）——有损截断更是"压缩前"该让钩子知道的时刻（审查
+    // 发现：此前只有提炼式的那三条触发）。
+    hooks_mod.preCompactHook(alloc, file_writer.io);
     applyFactsUpdate(history, facts, alloc, compactHistoryImpl(history, alloc, facts.*));
     // P2 tier 3 rides the auto path too: the φ-kept window still carries
     // fat tool_results — slim them (no LLM needed; the emergency path must
@@ -337,8 +341,10 @@ pub fn compactHistoryKeep(
         return;
     }
 
-    // T5.2 PreCompact 钩子：压缩前触发（best-effort；挂在本函数单点即
-    // 覆盖自动压力梯子与 /compact 手动两条路）。
+    // T5.2 PreCompact 钩子：压缩前触发（best-effort）。自动压力梯子的三档
+    // 与 /compact 手动都经过这里；不经过这里的两条——/compact phi（dispatch）
+    // 与上下文溢出应急（repl）——在各自的调用点触发（2026-12-12，P49 E19：
+    // 此前那两条不触发，这里的注释却写着"单点即全覆盖"）。
     hooks_mod.preCompactHook(alloc, file_writer.io);
 
     const prov = switcher.getProvider() catch |err| {
@@ -791,11 +797,17 @@ fn replaceHistoryWithSummary(history: *std.ArrayList(llm.Message), alloc: std.me
 /// Force compact via phi truncation (used by /compact phi). This is the
 /// original strategy: keep the system prompt + most recent 61.8% of
 /// messages, drop the rest.
-pub fn compactHistoryPhi(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocator, w: *std.Io.Writer, log: *op_log.OperationLog, facts: *?[]u8) !void {
+/// `io`：只给 PreCompact 钩子用（钩子要起子进程）。放在函数里而不是调用点：
+/// "没什么可压就不触发"这条口径由压缩函数自己守（2026-12-14 审查：钩子在
+/// 调用点时，Nothing to compact 也会触发一次）。
+pub fn compactHistoryPhi(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, log: *op_log.OperationLog, facts: *?[]u8) !void {
     if (history.items.len <= 2) {
         try std.Io.Writer.writeAll(w, "  Nothing to compact.\n\n");
         return;
     }
+    // PreCompact 钩子：φ 截断也是压缩（2026-12-12，P49 E19——此前只有摘要式
+    // 的那条路触发）。
+    hooks_mod.preCompactHook(alloc, io);
     const before = history.items.len;
     applyFactsUpdate(history, facts, alloc, compactHistoryImpl(history, alloc, facts.*));
     log.bumpEpoch();
@@ -2905,4 +2917,58 @@ test "key-facts extraction skips harness frames but keeps the skill Task (B6)" {
     // plan 契约与 @引用不在。
     try std.testing.expect(std.mem.indexOf(u8, facts, "plan_approve instead") == null);
     try std.testing.expect(std.mem.indexOf(u8, facts, "defineComponent") == null);
+}
+
+test "compactHistoryPhi fires the PreCompact hook only when it actually compacts (2026-12-14)" {
+    // 历史与日志放 arena：φ 截断会重写历史，逐块释放的账不值得在这里算。
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var io_state = std.Io.Threaded.init(a, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var pbuf: [256]u8 = undefined;
+    const marker = try std.mem.print(&pbuf, "/tmp/ziv_precompact_phi_{d}.txt", .{util_time.nowMillis()});
+    std.Io.Dir.cwd().deleteFile(io, marker) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, marker) catch {};
+    var storage: [320]u8 = undefined;
+    const cmd = try std.mem.print(&storage, "echo ran > {s}", .{marker});
+    const hook_entries = [_]hooks_mod.HookEntry{.{ .matcher = "", .command = cmd }};
+    hooks_mod.setConfig(.{ .pre_compact = &hook_entries });
+    defer hooks_mod.setConfig(.{});
+
+    var history: std.ArrayList(llm.Message) = .empty;
+    const mk = struct {
+        fn f(al: std.mem.Allocator, role: llm.MessageRole, text: []const u8) !llm.Message {
+            const b = try al.alloc(llm.ContentBlock, 1);
+            b[0] = .{ .text = try al.dupe(u8, text) };
+            return .{ .role = role, .content = b, .timestamp = 0 };
+        }
+    }.f;
+    var aw: std.Io.Writer.Allocating = .init(a);
+    var log = op_log.OperationLog.init(a);
+    var facts: ?[]u8 = null;
+
+    // 只有 system + 一条：没什么可压 → 钩子不触发。
+    try history.append(a, try mk(a, .system, "SYSTEM"));
+    try history.append(a, try mk(a, .user, "hi"));
+    try compactHistoryPhi(&history, a, io, &aw.writer, &log, &facts);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Nothing to compact") != null);
+    util_time.sleepMs(150); // 钩子若被触发是同步执行的；这里只是给文件系统一点余量
+    try std.testing.expect(!fileExistsAt(io, marker));
+    // 够长 → 真的压缩 → 钩子触发一次。
+    for (0..12) |i| {
+        var tb: [64]u8 = undefined;
+        try history.append(a, try mk(a, if (i % 2 == 0) .user else .assistant, try std.mem.print(&tb, "turn {d} with some content", .{i})));
+    }
+    try compactHistoryPhi(&history, a, io, &aw.writer, &log, &facts);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "Compacted (phi)") != null);
+    try std.testing.expect(fileExistsAt(io, marker));
+    const body = try std.Io.Dir.cwd().readFileAlloc(io, marker, a, .limited(256));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "ran"));
+}
+
+fn fileExistsAt(io: std.Io, path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
 }

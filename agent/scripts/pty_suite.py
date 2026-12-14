@@ -982,8 +982,12 @@ def s17_hooks():
         hook_settings = _json.dumps({
             "permission_mode": "bypass",
             "hooks": {
-                "PreToolUse": [{"matcher": "Bash", "command": "echo no-bash-for-you >&2; exit 2"}],
+                "PreToolUse": [{"matcher": "Bash", "command": "echo no-bash-for-you >&2; exit 2"},
+                               # 写坏的防护钩子（非 2 的非零退出）：放行，但界面上要留痕（2026-12-14）。
+                               {"matcher": "Glob", "command": "echo broken >&2; exit 1"}],
                 "PostToolUse": [{"matcher": "FileRead", "command": "echo ran >> hook-marker.txt"}],
+                # 压缩前钩子：/compact phi 这条路也要触发（2026-12-12 补齐）。
+                "PreCompact": [{"command": "echo precompact >> hook-marker2.txt"}],
             },
         })
         with open(os.path.join(d, "target.txt"), "w") as f:
@@ -991,6 +995,11 @@ def s17_hooks():
         z = ZivSession(reuse_dir=d, settings=hook_settings)
         try:
             z.wait_prompt()
+            # 没什么可压：/compact phi 不触发 PreCompact（与摘要式压缩同一口径）。
+            z.send("/compact phi\r")
+            z.read_until("Nothing to compact", 10)
+            if os.path.exists(os.path.join(d, "hook-marker2.txt")):
+                raise Fail("PreCompact fired when there was nothing to compact")
             # PreToolUse: Bash 阻断，工具本体绝不执行。
             z.clear_buf()
             z.send('/run Bash {"command":"echo should-not-run"}\r')
@@ -1007,8 +1016,16 @@ def s17_hooks():
             if not os.path.exists(marker):
                 raise Fail("PostToolUse hook never ran (marker file missing)")
             # matcher 过滤：Bash 的 Pre 钩子不该拦 FileRead（上面已放行即证）。
+            # 写坏的钩子（Glob 上 exit 1）：工具照常执行，回到提示符时有一行
+            # 醒目的 [钩子异常]——语义仍是放行，但不再只躺在 ziv.log 里。
+            z.clear_buf()
+            z.send('/run Glob {"pattern":"*.txt"}\r')
+            out = z.read_until("钩子异常", 10)
+            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", out)
+            if "退出码 1" not in plain or "已放行" not in plain:
+                raise Fail("hook anomaly notice incomplete: " + plain[-300:])
             quit_and_wait(z)
-            return "pre-block + post-side-effect + matcher filter ✓"
+            return "pre-block + post-side-effect + matcher filter + broken-hook notice + no PreCompact when nothing to compact ✓"
         finally:
             z.close()
     finally:
@@ -1067,7 +1084,9 @@ def s19_full_subagent():
     """Full-capability subagents (write:true): (a) bypass + write → the
     subagent's FileWrite REALLY lands (file created); (b) no write param →
     read-only denial reaches the merged report; (c) default mode + write →
-    ask degrades to '(non-interactive)' denial. Mock gateway serves the
+    the permission gate ASKS the user first (2026-12-14, TODO P60 B5): n
+    denies the dispatch, y grants file edits for this dispatch (it used to
+    be denied either way). Mock gateway serves the
     subagent's own LLM rounds (detected by the headless system prompt)."""
     import threading, http.server, json as _json
     state = {"sub_round": 0}
@@ -1112,7 +1131,7 @@ def s19_full_subagent():
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-    def run_case(settings_mode, use_write, marker):
+    def run_case(settings_mode, use_write, marker, answer="y"):
         d = tempfile.mkdtemp(prefix="ziv-full-")
         try:
             hook_settings = _json.dumps({"permission_mode": settings_mode,
@@ -1123,12 +1142,16 @@ def s19_full_subagent():
                 z.clear_buf()
                 arg = ',"write":true' if use_write else ''
                 z.send(f'/run agent {{"task":"create the marker file"{arg}}}\r')
-                # default 模式下 agent 工具本身要审批（非只读工具）——替操作员答 y。
+                # default 模式下带写权限的派发先问用户——替操作员答 y / n。
                 try:
                     z.read_until("Allow?", 5)
-                    z.send("y\r")
+                    z.send(answer + "\r")
                 except Exception:
                     pass  # bypass：无审批直接跑
+                if answer == "n":
+                    out = z.read_until("Denied by user", 10)
+                    z.drain(1.0)
+                    return out, os.path.exists(os.path.join(d, "marker-write.txt"))
                 out = z.read_until_seen("子任务 1", 30)
                 z.drain(2.0)  # 回合收尾（default 模式提示符无模式标签，别匹配形态）
                 return out, os.path.exists(os.path.join(d, "marker-write.txt"))
@@ -1146,11 +1169,15 @@ def s19_full_subagent():
         out_b, wrote_b = run_case("bypass", False, "b")
         if wrote_b or "subagents are read-only" not in out_b:
             raise Fail(f"read-only semantics broken: wrote={wrote_b}; report: {out_b[-300:]!r}")
-        # (c) default 模式 + write:true → ask 降级 (non-interactive)，仍拒
-        out_c, wrote_c = run_case("default", True, "c")
-        if wrote_c or "non-interactive" not in out_c:
-            raise Fail(f"ask-degrade broken: wrote={wrote_c}; report: {out_c[-300:]!r}")
-        return "write lands (bypass), read-only default intact, ask degrades headless ✓"
+        # (c) default 模式 + write:true → 先问用户：答 n = 拒绝，不派发、不落盘。
+        out_c, wrote_c = run_case("default", True, "c", answer="n")
+        if wrote_c:
+            raise Fail(f"a denied write dispatch still created the file; report: {out_c[-300:]!r}")
+        # (d) 同一种调用答 y = 批准：这一次派发的文件编辑放行、真落盘。
+        out_d, wrote_d = run_case("default", True, "d", answer="y")
+        if not wrote_d:
+            raise Fail(f"an approved write dispatch did not create the file; report: {out_d[-300:]!r}")
+        return "write lands (bypass), read-only default intact, write dispatch asks (n denies, y grants) ✓"
     finally:
         srv.shutdown()
 
@@ -1387,6 +1414,289 @@ def s23_output_style():
                 raise Fail("concise style still on the wire after /style default")
             quit_and_wait(z)
             return "concise on/off verified on the wire ✓"
+        finally:
+            z.close()
+    finally:
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s75_style_keeps_runtime_model():
+    """/style 落盘后刷新热重载基线（2026-12-12，P49 C16）：/model <名> 只改
+    运行时、不落盘；此后切输出风格会保存 settings——基线不刷新的话，下一个
+    提示符指纹对不上，触发一次假的"settings reloaded"并把模型回卷成默认。
+    纯命令层——零网关。"""
+    z = ZivSession()
+    try:
+        z.wait_prompt()
+        z.send("/model zzz-custom\r")
+        z.read_until("Switched to zzz-custom", 10)
+        z.clear_buf()
+        z.send("/style concise\r")
+        z.read_until("已切换: concise", 10)
+        out = z.read_until("zzz-custom", 10)  # 下一个提示符：运行时模型还在
+        clean = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", out)
+        if "settings reloaded" in clean:
+            raise Fail("/style 落盘后触发了假的热重载: " + clean[-300:])
+        return "/style 之后没有假重载、运行时模型保留 ✓"
+    finally:
+        quit_and_wait(z)
+
+
+def s76_subagent_write_ask():
+    """带写权限的子代理派发先问用户（2026-12-14，TODO P60 B5）：default 模式下
+    模型派 agent(write:true) → 权限门弹 y/N；答 y → 这一次派发的文件编辑放行
+    （文件真的写出来）；答 N → 拒绝，文件不出现。此前是恒拒（auto 降 default、
+    写操作落到 ask、子代理无人可问）。有状态 mock：主回合奇数次回 agent 调用、
+    偶数次回正文；子代理首个请求回 FileWrite 调用，之后回正文。"""
+    import threading, http.server, json as _json
+    state = {"main_n": 0, "sub_n": 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            def sys_text(m):
+                c = m.get("content")
+                return c if isinstance(c, str) else _json.dumps(c)
+            is_sub = any(m.get("role") == "system" and "You are a focused subagent" in sys_text(m) for m in body.get("messages", []))
+
+            def call(name, args):
+                return {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": name, "arguments": _json.dumps(args)}}]}
+
+            def text(t):
+                return {"role": "assistant", "content": t, "tool_calls": None}
+
+            if body.get("stream"):  # 主回合（流式）
+                state["main_n"] += 1
+                if state["main_n"] % 2 == 1:
+                    task = "create granted.txt" if state["main_n"] == 1 else "create denied.txt"
+                    deltas = [{"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {
+                        "name": "agent", "arguments": _json.dumps({"tasks": [task], "write": True})}}]}]
+                else:
+                    deltas = [{"content": "dispatch finished"}]
+                self.send_response(200); self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                for d in deltas:
+                    chunk = _json.dumps({"choices": [{"index": 0, "delta": d}]})
+                    self.wfile.write(f"data: {chunk}\n\n".encode())
+                fin = _json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                   "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+                self.wfile.write(f"data: {fin}\n\ndata: [DONE]\n\n".encode())
+                return
+            # 非流式 = 子代理 / 分类器等辅助调用。
+            if is_sub:
+                state["sub_n"] += 1
+                if state["sub_n"] == 1:
+                    msg = call("FileWrite", {"path": "granted.txt", "content": "written by subagent"})
+                elif state["sub_n"] == 2:
+                    msg = text("file written")
+                elif state["sub_n"] == 3:
+                    msg = call("FileWrite", {"path": "denied.txt", "content": "should never exist"})
+                else:
+                    msg = text("file written")
+            else:
+                msg = text("ok")
+            resp = _json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 5, "completion_tokens": 1}}).encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(resp))); self.end_headers(); self.wfile.write(resp)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    d = tempfile.mkdtemp(prefix="ziv-s76-")
+    try:
+        z = ZivSession(reuse_dir=d, settings=_json.dumps({"permission_mode": "auto",
+                                                          "tool_output_display": "full",
+                                                          "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{port}/v1"}}))
+        try:
+            z.wait_prompt()
+            # ① auto 模式（此前这里恒被拒）：这一问必须由用户来答，不交给分类器
+            #    （mock 对非子代理的非流式请求只回一句 "ok"，交给分类器等于失败）。
+            #    答 y：批准 → 文件写出来。
+            z.clear_buf()
+            z.send("have a subagent create the file\r")
+            out = z.read_until("Allow? [y/N/a]", 40)
+            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", out)
+            if "WRITE access" not in plain:
+                raise Fail("write dispatch did not ask with the write-access prompt: " + plain[-300:])
+            z.clear_buf()  # 问句期间提示符行会重画：先清掉，等本轮真正收尾
+            z.send("y\r")
+            z.read_until("dispatch finished", 120)
+            z.drain(1.0)
+            granted = os.path.join(d, "granted.txt")
+            if not os.path.exists(granted) or "written by subagent" not in open(granted).read():
+                raise Fail("granted write dispatch did not create the file")
+            # ② 切到 default：答 N → 同一种调用被拒，文件不出现。
+            z.send("/mode default\n")
+            z.read_until("Permission mode: Default", 10)
+            z.clear_buf()
+            z.send("have a subagent create the other file\r")
+            z.read_until("Allow? [y/N/a]", 40)
+            z.send("N\r")
+            z.read_until("Denied by user", 20)
+            z.clear_buf()
+            z.read_until("dispatch finished", 120)
+            z.drain(1.0)
+            if os.path.exists(os.path.join(d, "denied.txt")):
+                raise Fail("a denied write dispatch still created the file")
+            quit_and_wait(z)
+            return "write dispatch asks; y edits files, N does not ✓"
+        finally:
+            z.close()
+    finally:
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s77_broken_settings():
+    """配置文件损坏（2026-12-14，TODO P60 B6）：settings.local.json 不是合法
+    JSON → 启动时醒目提示（哪份文件、什么原因）+ 挪成 .broken 备份 + 交互会话
+    按只读（plan）启动；用户显式 /mode 之后照常。此前是静默忽略——里面的
+    规则、钩子全不生效，没有任何提示。"""
+    d = tempfile.mkdtemp(prefix="ziv-s77-")
+    try:
+        z = ZivSession(reuse_dir=d)
+        local = os.path.join(d, ".ziv", "settings.local.json")
+        with open(local, "w") as f:
+            f.write('{"deny_rules": ["Bash(rm *)"] "max_tokens": 9999}')  # 少一个逗号
+        # 刚被改动过的坏文件不挪（可能正被外部工具写到一半）——把时间拨到过去。
+        old = time.time() - 3600
+        os.utime(local, (old, old))
+        # 配置是在进程启动时读的：ZivSession 构造即起进程，所以先关掉它、写坏
+        # 文件、再起一个。
+        z.close()
+        z = ZivSession(reuse_dir=d, env_extra={"ZIV_S77_RERUN": "1"})
+        try:
+            z.wait_prompt(20)
+            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78=]", "", z.buf.decode("utf-8", "replace"))
+            if "settings.local.json" not in plain or "不是合法的 JSON" not in plain:
+                raise Fail("broken settings notice missing: " + plain[-400:])
+            if "按只读（plan）启动" not in plain:
+                raise Fail("forced read-only notice missing")
+            if not os.path.exists(local + ".broken") or os.path.exists(local):
+                raise Fail("broken settings file was not moved to .broken")
+            z.clear_buf()
+            z.send('/run FileWrite {"path":"s77.txt","content":"x"}\n')
+            out = z.read_until("plan mode", 15)
+            if os.path.exists(os.path.join(d, "s77.txt")):
+                raise Fail("a write went through in the forced read-only session")
+            # 被迫只读不会被"打开菜单又按 Esc"解除（/mode 选择器、/config 各一次）。
+            z.send("/mode\n")
+            z.read_until("权限模式（当前: Plan", 10)
+            z.send("\x1b")
+            z.drain(1.0)
+            z.send("/config\n")
+            z.read_until("权限模式: Plan", 10)
+            z.send("\x1b")
+            z.drain(1.0)
+            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78=]", "", z.buf.decode("utf-8", "replace"))
+            if "ziv[plan]" not in plain:
+                raise Fail("cancelled /mode or /config released the forced read-only mode")
+            # 会话中途改坏配置：提示、不重新加载（仍沿用之前的设置）、不挪文件。
+            with open(local, "w") as f:
+                f.write('{"permission_mode": "bypass",,}')
+            z.clear_buf()
+            z.send("/version\n")
+            out = z.read_until("这次没有重新加载设置", 10)
+            if "settings reloaded" in re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", out):
+                raise Fail("a broken settings file was applied by the hot reload")
+            if not os.path.exists(local):
+                raise Fail("a file broken mid-session was moved instead of left in place")
+            os.unlink(local)
+            # 用户显式切换之后照常。
+            z.send("/mode bypass\n")
+            z.read_until("Permission mode: Bypass", 10)
+            z.send('/run FileWrite {"path":"s77.txt","content":"x"}\n')
+            z.read_until("Wrote", 15)
+            quit_and_wait(z)
+            return "broken settings: notice + .broken backup + forced plan survives cancelled menus + mid-session break is not applied + /mode still works ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s78_classifier_fail_asks():
+    """auto 模式分类器失败 → 问用户，不再放行（2026-12-14，TODO P60 B1）。
+    mock：主回合（流式）回 FileWrite 调用；非流式请求 = 分类器裁决，第一次回
+    HTTP 500，之后回 "ALLOW"。① 分类器失败 → 权限门弹 y/N，答 y 才写文件；
+    ② 分类器正常 → 照旧不问、直接写。"""
+    import threading, http.server, json as _json
+    state = {"main_n": 0, "cls_n": 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            if body.get("stream"):
+                state["main_n"] += 1
+                if state["main_n"] % 2 == 1:
+                    name = "s78_a.txt" if state["main_n"] == 1 else "s78_b.txt"
+                    deltas = [{"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {
+                        "name": "FileWrite", "arguments": _json.dumps({"path": name, "content": "x"})}}]}]
+                else:
+                    deltas = [{"content": "written"}]
+                self.send_response(200); self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                for d in deltas:
+                    self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': d}]})}\n\n".encode())
+                fin = _json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                   "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+                self.wfile.write(f"data: {fin}\n\ndata: [DONE]\n\n".encode())
+                return
+            state["cls_n"] += 1
+            if state["cls_n"] == 1:  # 分类器第一次：网关 500
+                self.send_response(500); self.send_header('Content-Length', '0'); self.end_headers()
+                return
+            resp = _json.dumps({"choices": [{"message": {"role": "assistant", "content": "ALLOW"}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 5, "completion_tokens": 1}}).encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(resp))); self.end_headers(); self.wfile.write(resp)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    d = tempfile.mkdtemp(prefix="ziv-s78-")
+    try:
+        z = ZivSession(reuse_dir=d, settings=_json.dumps({"permission_mode": "auto",
+                                                          "tool_output_display": "full",
+                                                          "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{port}/v1"}}))
+        try:
+            z.wait_prompt()
+            # ① 分类器失败 → 必须问用户。这一问出现之前文件不得存在。
+            z.clear_buf()
+            z.send("write the first file\r")
+            out = z.read_until("Allow? [y/N/a]", 40)
+            if os.path.exists(os.path.join(d, "s78_a.txt")):
+                raise Fail("the write ran before the user answered (classifier failure was allowed)")
+            z.clear_buf()
+            z.send("y\r")
+            z.read_until("written", 60)
+            if not os.path.exists(os.path.join(d, "s78_a.txt")):
+                raise Fail("the approved write did not create the file")
+            z.drain(1.0)
+            # ② 分类器正常（ALLOW）：照旧不问。
+            z.clear_buf()
+            z.send("write the second file\r")
+            z.read_until("written", 60)
+            z.drain(1.0)
+            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", z.buf.decode("utf-8", "replace"))
+            if "Allow? [y/N/a]" in plain:
+                raise Fail("a healthy classifier verdict (ALLOW) still prompted the user")
+            if not os.path.exists(os.path.join(d, "s78_b.txt")):
+                raise Fail("the classified-allowed write did not create the file")
+            quit_and_wait(z)
+            return "classifier failure asks the user; a healthy ALLOW verdict does not ✓"
         finally:
             z.close()
     finally:
@@ -5623,6 +5933,10 @@ SCENARIOS = [
     ("S72 memory search on demand", s72_memory_search),
     ("S73 session signals in exit archive", s73_session_signals),
     ("S74 supersedes on the wire", s74_supersede_on_wire),
+    ("S75 /style keeps the runtime model (no fake settings reload)", s75_style_keeps_runtime_model),
+    ("S76 subagent write access is asked first (y edits, N does not)", s76_subagent_write_ask),
+    ("S77 broken settings file: notice, .broken backup, read-only start", s77_broken_settings),
+    ("S78 auto mode: a failed classifier asks the user instead of allowing", s78_classifier_fail_asks),
 ]
 
 

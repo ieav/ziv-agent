@@ -34,7 +34,10 @@ pub fn isProtectedPath(path: []const u8) bool {
 
 /// Check if a path is within a project's .git directory.
 pub fn isGitPath(path: []const u8) bool {
+    // 2026-12-14：不带前导斜杠的相对路径（`.git/hooks/pre-commit`）也算——
+    // 原先只认 `/.git/`，相对写法漏在外面。
     return std.mem.indexOf(u8, path, "/.git/") != null or
+        std.mem.startsWith(u8, path, ".git/") or std.mem.eql(u8, path, ".git") or
         std.mem.indexOf(u8, path, "\\.git\\") != null or
         std.mem.endsWith(u8, path, "/.git") or
         std.mem.endsWith(u8, path, "\\.git");
@@ -43,7 +46,18 @@ pub fn isGitPath(path: []const u8) bool {
 /// Check if a path is within .claude directory.
 pub fn isClaudePath(path: []const u8) bool {
     return std.mem.indexOf(u8, path, "/.claude/") != null or
+        std.mem.startsWith(u8, path, ".claude/") or
         std.mem.indexOf(u8, path, "\\.claude\\") != null;
+}
+
+/// ziv 自己的配置文件（`.ziv/settings.json` / `settings.local.json`）。写它等于
+/// 改权限模式、加 allow 规则、挂钩子——下一个提示符热重载就生效，所以它必须和
+/// `.git/`、`.claude/` 一样属于"要问用户"的受保护路径（2026-12-14 审查：批准
+/// "让子代理改文件"之后，它能静默写出一条通往任意命令的路）。
+pub fn isZivSettingsPath(path: []const u8) bool {
+    return std.mem.indexOf(u8, path, "/.ziv/settings") != null or
+        std.mem.startsWith(u8, path, ".ziv/settings") or
+        std.mem.indexOf(u8, path, "\\.ziv\\settings") != null;
 }
 
 /// Sanitize a shell command — detect obvious injection patterns.

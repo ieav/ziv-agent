@@ -40,7 +40,8 @@ pub fn runConfigMenu(
     switcher: *ModelSwitcher,
     alloc: std.mem.Allocator,
     io: std.Io,
-) !void {
+    /// 实际生效的权限模式（配置损坏后被迫只读的会话 = plan）；null = 就是用设置里的那个。
+    effective: ?auth.PermissionMode) !void {
     while (true) {
         var b1: [64]u8 = undefined;
         var b2: [64]u8 = undefined;
@@ -67,7 +68,7 @@ pub fn runConfigMenu(
             try_std_fmt(&b2, "最大 tokens: {d}", .{switcher.settings.max_tokens}),
             try_std_fmt(&b6, "记忆注入预算: {d} tokens", .{switcher.settings.memory_budget_tokens}),
             try_std_fmt(&b7, "子代理并发: {d}", .{switcher.settings.subagent_concurrency}),
-            try_std_fmt(&b3, "权限模式: {s}", .{auth.modeLabel(switcher.settings.permission_mode)}),
+            try_std_fmt(&b3, "权限模式: {s}", .{auth.modeLabel(effective orelse switcher.settings.permission_mode)}),
             try_std_fmt(&b4, "检查点: {s}", .{if (switcher.settings.checkpointing_enabled) "开" else "关"}),
             try_std_fmt(&b5, "系统提示词: {s}", .{if (switcher.settings.system_prompt != null) "(自定义)" else "(默认)"}),
             try_std_fmt(&b11, "输出风格: {s}", .{switcher.settings.output_style}),
@@ -153,7 +154,7 @@ pub fn runConfigMenu(
                     autoSaveSettings(w, file_writer, switcher, alloc, io);
                 } else try std.Io.Writer.writeAll(w, "  超出范围\n");
             },
-            5 => try runModePicker(w, r, file_writer, switcher, alloc, io),
+            5 => try runModePicker(w, r, file_writer, switcher, alloc, io, effective),
             6 => {
                 switcher.settings.checkpointing_enabled = !switcher.settings.checkpointing_enabled;
                 autoSaveSettings(w, file_writer, switcher, alloc, io);
@@ -272,8 +273,8 @@ pub fn runModePicker(
     switcher: *ModelSwitcher,
     alloc: std.mem.Allocator,
     io: std.Io,
-) !void {
-    const cur = switcher.settings.permission_mode;
+    effective: ?auth.PermissionMode) !void {
+    const cur = effective orelse switcher.settings.permission_mode;
     var tb: [96]u8 = undefined;
     const title = try_std_fmt(&tb, "=== 权限模式（当前: {s}） ===", .{auth.modeLabel(cur)});
     var lb: [mode_items.len][80]u8 = undefined;

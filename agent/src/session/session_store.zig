@@ -27,6 +27,15 @@ pub const SessionStore = struct {
     persisted: usize = 0,
     exit_marked: bool = false,
     alloc: std.mem.Allocator,
+    /// /clear 要换的新会话行开不出来（库只读 / 被占）：旧行已经收尾，新对话
+    /// 不能再写进去——此前 insertSession 失败后 session_id 还是旧的，新对话的
+    /// 消息写进旧会话、触发"历史变短"把旧消息删掉再覆盖（2026-12-12，P49 C11）。
+    /// 置位后 flush 一律跳过，每次 flush 先试着把这一行补开出来。
+    needs_new_row: bool = false,
+    /// 开新会话行要用的三样（补开时用）。
+    row_cwd: []u8 = &.{},
+    row_model: []u8 = &.{},
+    row_mode: auth.PermissionMode = .default,
 
     /// Open (or create) the store and start a NEW session row.
     /// Returns null when the database cannot be opened — persistence is a
@@ -51,10 +60,15 @@ pub const SessionStore = struct {
             alloc.destroy(self);
             return null;
         };
+        self.row_cwd = alloc.dupe(u8, cwd) catch &.{};
+        self.row_model = alloc.dupe(u8, model) catch &.{};
+        self.row_mode = mode;
         return self;
     }
 
     pub fn close(self: *SessionStore) void {
+        self.alloc.free(self.row_cwd);
+        self.alloc.free(self.row_model);
         self.db.deinit();
         self.alloc.destroy(self);
     }
@@ -99,6 +113,45 @@ pub const SessionStore = struct {
         return self.db.lastInsertRowId();
     }
 
+    /// 开事务。上一次的事务没关掉（COMMIT 失败后库还握着它）时 BEGIN 会一直
+    /// 失败——此前这里是 `catch return`，不留日志：整段会话从此静默不存档。
+    /// 先 ROLLBACK 清场再试一次；还不行就记一行日志，这一次 flush 放弃、
+    /// 下一次重来（persisted 没动，重写的还是同一段）。
+    fn begin(self: *SessionStore) bool {
+        if (self.db.exec("BEGIN")) |_| {
+            return true;
+        } else |_| {}
+        self.db.exec("ROLLBACK") catch {};
+        if (self.db.exec("BEGIN")) |_| {
+            return true;
+        } else |_| {}
+        logger.warning("session store: cannot begin a transaction — this flush is skipped, the next one retries", .{});
+        return false;
+    }
+
+    /// 提交。失败就回滚并如实记一行：这一次写的都没进库，调用方**不能**推进
+    /// persisted（此前先推进再 `COMMIT catch {}`——提交失败的那几条消息再也
+    /// 不会重试，/resume 里凭空少一段）。
+    fn commit(self: *SessionStore) bool {
+        if (self.db.exec("COMMIT")) |_| {
+            return true;
+        } else |_| {}
+        self.db.exec("ROLLBACK") catch {};
+        logger.warning("session store: commit failed — nothing of this flush was written; the next flush retries from the same point", .{});
+        return false;
+    }
+
+    /// 补开 /clear 时没开出来的那行会话。成功之前 persist 一直停着。
+    fn ensureRow(self: *SessionStore) bool {
+        if (!self.needs_new_row) return true;
+        self.session_id = self.insertSession(self.row_cwd, self.row_model, self.row_mode) catch return false;
+        self.needs_new_row = false;
+        self.persisted = 0;
+        self.exit_marked = false;
+        logger.info("session store: opened the new session row — persistence resumed", .{});
+        return true;
+    }
+
     /// Persist the not-yet-written tail of `history` in one transaction;
     /// update first_line on the session's first user text. Errors are
     /// logged and swallowed — losing a persistence write must never kill
@@ -110,6 +163,7 @@ pub const SessionStore = struct {
         // "#N · 0 轮" noise in every listing).
         if (history.len == 0) return;
         if (history.len == 1 and history[0].role == .system) return;
+        if (!self.ensureRow()) return;
         // History SHRANK below the persisted baseline — compaction
         // (summarize/phi), /undo or /rewind rewrote it; the rows on disk
         // no longer match ANY prefix of the live history and the
@@ -124,16 +178,16 @@ pub const SessionStore = struct {
         if (history.len < self.persisted) {
             const del = self.alloc.print("DELETE FROM ziv_session_messages WHERE session_id={d}", .{self.session_id}) catch return;
             defer self.alloc.free(del);
-            self.db.exec("BEGIN") catch return;
+            if (!self.begin()) return;
             self.db.exec(del) catch {
                 self.db.exec("ROLLBACK") catch {};
                 return; // keep the old baseline — never write a mismatched mix
             };
-            self.db.exec("COMMIT") catch {};
+            if (!self.commit()) return; // 旧行还在：基线不动
             self.persisted = 0;
         }
         if (self.persisted >= history.len) return;
-        self.db.exec("BEGIN") catch return;
+        if (!self.begin()) return;
         var ok = true;
         var seq: usize = self.persisted;
         while (seq < history.len) : (seq += 1) {
@@ -182,9 +236,8 @@ pub const SessionStore = struct {
                 }
             }
         }
-        if (ok) {
-            self.persisted = seq;
-            self.db.exec("COMMIT") catch {};
+        if (ok and self.commit()) {
+            self.persisted = seq; // 提交成功了才推进
         } else {
             self.db.exec("ROLLBACK") catch {};
         }
@@ -206,6 +259,7 @@ pub const SessionStore = struct {
     /// marks nothing at all — that NULL ended_at IS the crash signal).
     pub fn markExit(self: *SessionStore, clean: bool) void {
         if (self.exit_marked) return;
+        if (self.needs_new_row) return; // 旧行在 rotate 里已经收尾；新行还没有
         self.exit_marked = true;
         const q = self.alloc.print(
             "UPDATE ziv_sessions SET ended_at={d}, clean_exit={d} WHERE id={d}",
@@ -237,6 +291,7 @@ pub const SessionStore = struct {
         self.session_id = session_id;
         self.persisted = persisted;
         self.exit_marked = false;
+        self.needs_new_row = false;
         const q = self.alloc.print(
             "UPDATE ziv_sessions SET ended_at=NULL, clean_exit=0 WHERE id={d}",
             .{session_id},
@@ -249,7 +304,19 @@ pub const SessionStore = struct {
     /// a new one in the same store.
     pub fn rotate(self: *SessionStore, cwd: []const u8, model: []const u8, mode: auth.PermissionMode) void {
         self.markExit(true);
-        self.session_id = self.insertSession(cwd, model, mode) catch return;
+        self.alloc.free(self.row_cwd);
+        self.alloc.free(self.row_model);
+        self.row_cwd = self.alloc.dupe(u8, cwd) catch &.{};
+        self.row_model = self.alloc.dupe(u8, model) catch &.{};
+        self.row_mode = mode;
+        self.exit_marked = true; // 旧行已收尾：退出时不再往里写结束标记
+        self.session_id = self.insertSession(cwd, model, mode) catch {
+            logger.warning("session store: cannot open a new session row after /clear — persistence is paused until it succeeds", .{});
+            self.needs_new_row = true;
+            self.persisted = 0;
+            return;
+        };
+        self.needs_new_row = false;
         self.persisted = 0;
         self.exit_marked = false;
     }
@@ -606,8 +673,7 @@ test "crash signal: unflushed exit leaves ended_at NULL for recovery" {
     }
     store.flush(history.items);
     // NO markExit — the process "died". Reopen the same file raw.
-    store.db.deinit();
-    store.alloc.destroy(store);
+    store.close();
 
     var db2 = try database_mod.Database.init(alloc, path);
     defer db2.deinit();
@@ -752,4 +818,135 @@ test "history shrink (compaction/undo): flush rebuilds, later turns persist" {
     try std.testing.expectEqualStrings("新回答", loaded[2].content[0].text);
     // The pre-compaction ghosts are gone.
     try std.testing.expect(std.mem.indexOf(u8, loaded[1].content[0].text, "原始") == null);
+}
+
+test "session store: a transaction left open no longer disables persistence; a failed /clear row never writes the new conversation into the old one (2026-12-12)" {
+    const alloc = std.testing.allocator;
+    var pbuf: [128]u8 = undefined;
+    const path = tmpDbPath(&pbuf);
+    defer _ = fs_ops.deleteFile(path);
+    const store = SessionStore.open(alloc, path, "/tmp", "m", .default) orelse return error.TestUnexpectedResult;
+    defer store.close();
+
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (history.items) |m| freeMessage(m, alloc);
+        history.deinit(alloc);
+    }
+    const mk = struct {
+        fn f(a: std.mem.Allocator, h: *std.ArrayList(llm.Message), text: []const u8) !void {
+            const b = try a.alloc(llm.ContentBlock, 1);
+            b[0] = .{ .text = try a.dupe(u8, text) };
+            try h.append(a, .{ .role = .user, .content = b, .timestamp = 1 });
+        }
+    }.f;
+
+    // ① 上一次的事务没关掉（COMMIT 失败的残留）：BEGIN 会失败。此前这里
+    //    静默 return，此后整段会话都不存档。
+    try store.db.exec("BEGIN");
+    try mk(alloc, &history, "first turn");
+    store.flush(history.items);
+    try std.testing.expectEqual(@as(usize, 1), store.persisted);
+    {
+        const msgs = try loadMessages(alloc, &store.db, store.session_id);
+        defer {
+            for (msgs) |m| freeMessage(m, alloc);
+            alloc.free(msgs);
+        }
+        try std.testing.expectEqual(@as(usize, 1), msgs.len);
+    }
+
+    // ② /clear 时新会话行开不出来（表没了 = 库不可写的等价物）：新对话的
+    //    消息不能写进旧会话。此前 session_id 还是旧的，flush 走"历史变短"
+    //    把旧消息删掉再写新的进去。
+    const first_id = store.session_id;
+    try store.db.exec("DROP TABLE ziv_sessions");
+    store.rotate("/tmp", "m", .default);
+    try std.testing.expect(store.needs_new_row);
+    for (history.items) |m| freeMessage(m, alloc);
+    history.clearRetainingCapacity();
+    try mk(alloc, &history, "new conversation");
+    store.flush(history.items);
+    store.markExit(true);
+    try std.testing.expectEqual(@as(usize, 0), store.persisted);
+    {
+        const msgs = try loadMessages(alloc, &store.db, first_id);
+        defer {
+            for (msgs) |m| freeMessage(m, alloc);
+            alloc.free(msgs);
+        }
+        try std.testing.expectEqual(@as(usize, 1), msgs.len);
+        try std.testing.expectEqualStrings("first turn", msgs[0].content[0].text);
+    }
+
+    // ③ 库恢复可写：下一次 flush 把会话行补开，存档接着走。
+    try store.db.exec("CREATE TABLE IF NOT EXISTS ziv_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, started_at INTEGER NOT NULL, ended_at INTEGER, clean_exit INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL, model TEXT NOT NULL, permission_mode TEXT NOT NULL, first_line TEXT, resumed_from INTEGER)");
+    try mk(alloc, &history, "second turn");
+    store.flush(history.items);
+    try std.testing.expect(!store.needs_new_row);
+    // （表是重建的，自增 id 从 1 重来——不拿 id 与旧会话比。）
+    try std.testing.expectEqual(@as(usize, 2), store.persisted);
+    const msgs = try loadMessages(alloc, &store.db, store.session_id);
+    defer {
+        for (msgs) |m| freeMessage(m, alloc);
+        alloc.free(msgs);
+    }
+    try std.testing.expectEqual(@as(usize, 2), msgs.len);
+    try std.testing.expectEqualStrings("second turn", msgs[1].content[0].text);
+}
+
+test "session store: a flush that cannot write keeps its baseline and the next flush writes everything (2026-12-14)" {
+    // 库被别的连接占着写锁（另一个 ziv 窗口 / 别的进程）：这一次 flush 一条都
+    // 写不进去——persisted 不能推进，下一次 flush 从同一点整段重写。另外直接
+    // 打 commit()：提交失败必须如实返回 false，且之后事务照常能开能提交。
+    const alloc = std.testing.allocator;
+    var pbuf: [128]u8 = undefined;
+    const path = tmpDbPath(&pbuf);
+    defer _ = fs_ops.deleteFile(path);
+    const store = SessionStore.open(alloc, path, "/tmp", "m", .default) orelse return error.TestUnexpectedResult;
+    defer store.close();
+    var holder = try database_mod.Database.init(alloc, path);
+    defer holder.deinit();
+    try holder.exec("BEGIN IMMEDIATE"); // 占住写锁
+
+    var history: std.ArrayList(llm.Message) = .empty;
+    defer {
+        for (history.items) |m| freeMessage(m, alloc);
+        history.deinit(alloc);
+    }
+    const mk = struct {
+        fn f(a: std.mem.Allocator, h: *std.ArrayList(llm.Message), text: []const u8) !void {
+            const b = try a.alloc(llm.ContentBlock, 1);
+            b[0] = .{ .text = try a.dupe(u8, text) };
+            try h.append(a, .{ .role = .user, .content = b, .timestamp = 1 });
+        }
+    }.f;
+    try mk(alloc, &history, "turn one");
+    store.flush(history.items);
+    try std.testing.expectEqual(@as(usize, 0), store.persisted);
+    {
+        const msgs = try loadMessages(alloc, &store.db, store.session_id);
+        defer alloc.free(msgs);
+        try std.testing.expectEqual(@as(usize, 0), msgs.len);
+    }
+
+    try holder.exec("ROLLBACK"); // 写锁放开
+    try mk(alloc, &history, "turn two");
+    store.flush(history.items);
+    try std.testing.expectEqual(@as(usize, 2), store.persisted);
+    {
+        const msgs = try loadMessages(alloc, &store.db, store.session_id);
+        defer {
+            for (msgs) |m| freeMessage(m, alloc);
+            alloc.free(msgs);
+        }
+        try std.testing.expectEqual(@as(usize, 2), msgs.len);
+        try std.testing.expectEqualStrings("turn one", msgs[0].content[0].text);
+        try std.testing.expectEqualStrings("turn two", msgs[1].content[0].text);
+    }
+
+    // commit()：没有开事务时提交失败 → false；之后 begin/commit 照常。
+    try std.testing.expect(!store.commit());
+    try std.testing.expect(store.begin());
+    try std.testing.expect(store.commit());
 }

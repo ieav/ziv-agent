@@ -13,10 +13,10 @@
 ///      dispatch STILL returns merged output in bounded time. An agent-tool
 ///      turn can no longer hang the session.
 ///
-/// Dispatch allocations use smp_allocator (production shape): the
-/// subagent loop intentionally never frees response DOMs inside the loop
-/// (bounded by max_turns, same accepted trade as the reflection worker),
-/// which the testing allocator would flag as a leak.
+/// Dispatch allocations use smp_allocator (production shape): worker /
+/// provider plumbing is process-lifetime and never released, which the
+/// testing allocator would flag as a leak. (The subagent loop itself frees
+/// what it owns when a run finishes — since 2026-12-12.)
 const std = @import("std");
 const runtime_registry = @import("../tools/runtime_registry.zig");
 const registry = @import("../tools/registry.zig");
@@ -28,7 +28,7 @@ extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 // ── mock gateway ─────────────────────────────────────────────────────
 
-const MockMode = enum { happy, stall, fail, happy_ka, truncate_once, truncate_always, slow_ok, gzip_json, not_json, gzip_models, gzip_sse };
+const MockMode = enum { happy, stall, fail, happy_ka, truncate_once, truncate_always, slow_ok, gzip_json, not_json, gzip_models, gzip_sse, tool_then_text, write_then_text };
 
 const MockServer = struct {
     mode: MockMode,
@@ -122,7 +122,7 @@ fn mockServe(server: *MockServer) void {
                 writeAll(stream, io, body);
                 stream.close(io);
             },
-            .happy, .truncate_once, .truncate_always => {
+            .happy, .truncate_once, .truncate_always, .tool_then_text, .write_then_text => {
                 writeResponse(stream, io, server.mode, server.served.load(.monotonic));
                 stream.close(io);
             },
@@ -234,6 +234,15 @@ const extraction_body =
     \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"{\"facts\":[{\"type\":\"project_context\",\"content\":\"决定采用 sqlite WAL 模式并缓存全部编译产物\"}],\"entities\":[],\"relations\":[]}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":40,"total_tokens":51}}
 ;
 
+/// 一个工具调用（OpenAI 非流式形态）：子代理两轮——先调工具，再出报告。
+const tool_call_body =
+    \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"echo hi\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
+;
+
+const filewrite_call_body =
+    \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"FileWrite","arguments":"{\"path\":\"ziv_subagent_grant_test.txt\",\"content\":\"written by subagent\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}
+;
+
 const summary_body =
     \\{"id":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"1. Goal: mock summary of the older segment. 2. Key facts: none. 3. Next steps: continue."},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":40,"total_tokens":51}}
 ;
@@ -245,6 +254,10 @@ fn writeResponse(stream: std.Io.net.Stream, io: std.Io, mode: MockMode, served: 
         .truncate_once => if (served <= 1) truncated_body else summary_body,
         .slow_ok => extraction_body,
         .truncate_always => truncated_body,
+        // 第一发回一个工具调用，之后回正文（子代理的"读结果 → 出报告"两轮）。
+        .tool_then_text => if (served <= 1) tool_call_body else happy_body,
+        // 第一发回一个 FileWrite 调用（看它有没有被权限放行），之后回正文。
+        .write_then_text => if (served <= 1) filewrite_call_body else happy_body,
         else => happy_body,
     };
     var rsp: [256]u8 = undefined;
@@ -689,6 +702,220 @@ test "bounded exit extraction: the sync tier carries the session signals after t
     try std.testing.expect(sig_at > tr_at);
     try std.testing.expect(std.mem.indexOf(u8, req, "tool errors: 3") != null);
     alloc.free(settings.api_keys.openai_base_url.?);
+}
+
+test "subagent.run over two rounds (tool call, then the report): the tool path still works after ownership tracking (2026-12-12)" {
+    const alloc = std.heap.smp_allocator;
+    const server = try spawnMockAt(.tool_then_text, 18900);
+    defer server.running.store(false, .release);
+
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const subagent = @import("../agent/subagent.zig");
+    var reg = runtime_registry.RuntimeRegistry.init(alloc);
+    defer reg.deinit();
+    const base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
+    defer alloc.free(base_url);
+    var storage: agent_dispatch.ProviderStorage = .{ .openai = @import("../llm/openai.zig").OpenAIProvider.init(alloc, io_state.io(), .{
+        .api_key = "test-key",
+        .model = "mock-model",
+        .base_url = base_url,
+    }) };
+    const res = subagent.run(.{
+        .task = "run echo and report",
+        .alloc = alloc,
+        .io = io_state.io(),
+        .provider = storage.provider(),
+        .tools = &reg,
+        .max_turns = 3,
+        .allowed_tools = &.{"Bash"},
+    });
+    defer alloc.free(res.summary);
+    try std.testing.expect(!res.err);
+    try std.testing.expectEqual(@as(usize, 2), res.turns_used);
+    try std.testing.expectEqual(@as(usize, 1), res.tool_calls);
+    try std.testing.expect(std.mem.indexOf(u8, res.summary, "MOCK_SUBAGENT_OK") != null);
+}
+
+test "a write dispatch edits files only when the user granted it at the permission gate (2026-12-14)" {
+    const alloc = std.heap.smp_allocator;
+    const target = "ziv_subagent_grant_test.txt";
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    std.Io.Dir.cwd().deleteFile(io, target) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, target) catch {};
+
+    const once = struct {
+        // 返回 true = 子代理真的写出了文件。
+        fn f(port: u16, mode_in: registry.PermissionMode, grant: bool, job_io: std.Io) !bool {
+            var reg = runtime_registry.RuntimeRegistry.init(std.heap.smp_allocator);
+            defer reg.deinit();
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const base_url = try a.print("http://127.0.0.1:{d}/v1", .{port});
+            var mode = mode_in;
+            var conc: u32 = 1;
+            var ctx = agent_dispatch.DispatchCtx{
+                .alloc = std.heap.smp_allocator,
+                .io = job_io,
+                .tools = &reg,
+                .backend = .openai,
+                .model = "mock-model",
+                .api_key = "test-key",
+                .base_url = base_url,
+                .ollama_host = "",
+                .concurrency = &conc,
+                .bus = null,
+                .perm_mode = &mode,
+            };
+            var tasks = std.json.Array.init(a);
+            try tasks.append(.{ .string = "write the file and report" });
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(a, "tasks", .{ .array = tasks });
+            try obj.put(a, "write", .{ .bool = true });
+            if (grant) agent_dispatch.grantWriteOnce();
+            const res = try agent_dispatch.executeWithCtx(@ptrCast(&ctx), std.heap.smp_allocator, .{ .object = obj }, job_io);
+            defer std.heap.smp_allocator.free(res.output);
+            // "改动无法 /rewind"的提示只在子代理真的能改文件时出现。
+            const has_hint = std.mem.indexOf(u8, res.output, "/rewind") != null;
+            try std.testing.expectEqual(grant, has_hint);
+            const body = std.Io.Dir.cwd().readFileAlloc(job_io, target, std.heap.smp_allocator, .limited(4096)) catch return false;
+            defer std.heap.smp_allocator.free(body);
+            return std.mem.indexOf(u8, body, "written by subagent") != null;
+        }
+    }.f;
+
+    // ① 没有用户批准（default：写操作落到 ask = 无头拒绝）：文件不该出现。
+    {
+        const server = try spawnMockAt(.write_then_text, 18920);
+        defer server.running.store(false, .release);
+        try std.testing.expect(!try once(server.port, .default, false, io));
+    }
+    // ② 用户在权限门里批准（grantWriteOnce = 权限门里 y 的效果）：同一个
+    //    调用，文件写出来了。
+    {
+        const server = try spawnMockAt(.write_then_text, 18940);
+        defer server.running.store(false, .release);
+        try std.testing.expect(try once(server.port, .default, true, io));
+    }
+}
+
+/// 计数分配器（2026-12-14，TODO P59 A8 的泄漏锚点）：包一层别的分配器，统计
+/// "还活着的分配次数"。只在单线程里用（计数不是原子的）。
+const CountingAllocator = struct {
+    inner: std.mem.Allocator,
+    live: usize = 0,
+
+    const vtable = std.mem.Allocator.VTable{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+    fn cast(ctx: *anyopaque) *CountingAllocator {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const s = cast(ctx);
+        const p = s.inner.vtable.alloc(s.inner.ptr, len, alignment, ret_addr) orelse return null;
+        s.live += 1;
+        return p;
+    }
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const s = cast(ctx);
+        return s.inner.vtable.resize(s.inner.ptr, memory, alignment, new_len, ret_addr);
+    }
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const s = cast(ctx);
+        return s.inner.vtable.remap(s.inner.ptr, memory, alignment, new_len, ret_addr);
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const s = cast(ctx);
+        s.live -= 1;
+        s.inner.vtable.free(s.inner.ptr, memory, alignment, ret_addr);
+    }
+};
+
+test "subagent.run leaves nothing behind from run to run: the heap does not grow (2026-12-14)" {
+    // 此前每趟子代理都留下：每轮响应的 DOM、没被折叠的工具结果正文。全局
+    // 分配器没有泄漏检测，所以一直是静默的。这里用计数分配器量"第一趟之后
+    // 再跑几趟，活着的分配数不增长"（第一趟里的一次性分配——连接池之类——
+    // 算进基数）。
+    const server = try spawnMockAt(.tool_then_text, 18960);
+    defer server.running.store(false, .release);
+    var ca = CountingAllocator{ .inner = std.heap.smp_allocator };
+    const alloc = ca.allocator();
+    const once = struct {
+        fn f(a: std.mem.Allocator, port: u16) !void {
+            var io_state = std.Io.Threaded.init(a, .{});
+            defer io_state.deinit();
+            var reg = runtime_registry.RuntimeRegistry.init(a);
+            defer reg.deinit();
+            const base_url = try a.print("http://127.0.0.1:{d}/v1", .{port});
+            defer a.free(base_url);
+            var storage: agent_dispatch.ProviderStorage = .{ .openai = @import("../llm/openai.zig").OpenAIProvider.init(a, io_state.io(), .{
+                .api_key = "test-key",
+                .model = "mock-model",
+                .base_url = base_url,
+            }) };
+            const res = subagent_mod().run(.{
+                .task = "run echo and report",
+                .alloc = a,
+                .io = io_state.io(),
+                .provider = storage.provider(),
+                .tools = &reg,
+                .max_turns = 3,
+                .allowed_tools = &.{"Bash"},
+            });
+            defer a.free(res.summary);
+            try std.testing.expect(!res.err);
+        }
+        fn subagent_mod() type {
+            return @import("../agent/subagent.zig");
+        }
+    }.f;
+    try once(alloc, server.port);
+    const after_first = ca.live;
+    for (0..4) |_| try once(alloc, server.port);
+    std.debug.print("[leak-anchor] live allocations after run 1: {d}, after run 5: {d}\n", .{ after_first, ca.live });
+    try std.testing.expect(ca.live <= after_first);
+}
+
+test "watchdog cancel path: the request thread unwinds and finishes after the watchdog let go (2026-12-14)" {
+    // 真路径（TODO P59 A1）：看门狗线程看到 cancel 标志 → shutdownFd → 放手；
+    // 请求线程的读这才失败、栈展开执行 defer finish() → 再放手并释放。.stall
+    // mock：连接建立后永不回字节。以前这条路是看门狗先释放、请求线程后写。
+    const alloc = std.heap.smp_allocator;
+    const server = try spawnMockAt(.stall, 18980);
+    defer server.running.store(false, .release);
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
+    defer alloc.free(base_url);
+    var storage: agent_dispatch.ProviderStorage = .{ .openai = @import("../llm/openai.zig").OpenAIProvider.init(alloc, io_state.io(), .{
+        .api_key = "test-key",
+        .model = "mock-model",
+        .base_url = base_url,
+    }) };
+    const SetLater = struct {
+        fn run(c: *std.atomic.Value(bool)) void {
+            time_mod.sleepMs(300);
+            c.store(true, .release);
+        }
+    };
+    const msgs = [_]@import("../llm/mod.zig").Message{.{ .role = .user, .content = &.{.{ .text = "hello" }}, .timestamp = 0 }};
+    for (0..6) |i| {
+        var cancel = std.atomic.Value(bool).init(false);
+        const th = try std.Thread.spawn(.{}, SetLater.run, .{&cancel});
+        defer th.join();
+        const t0 = time_mod.nowMillis();
+        const result = storage.provider().complete(&msgs, .{ .max_tokens = 32, .cancel_flag = &cancel });
+        const elapsed = time_mod.nowMillis() - t0;
+        try std.testing.expectError(error.EscCancelled, result);
+        try std.testing.expect(elapsed < 10_000);
+        if (i == 0) std.debug.print("[watchdog-cancel] canceled request returned in {d}ms\n", .{elapsed});
+    }
 }
 
 // ── T4.1 summary breaker E2E ─────────────────────────────────────────

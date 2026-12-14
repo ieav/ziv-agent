@@ -791,37 +791,37 @@ LLM 空闲看门狗 180s（`ZIV_LLM_TIMEOUT_MS`）+ TTFT 30s 子预算，`shutdo
 
 **A. 内存与并发**
 
-1. ✅ **`llm_watchdog` 释放后仍被请求线程写**（`util/llm_watchdog.zig:211-218`、`:230-243` 对 `:98-100`）：看门狗在 kill 路径 `shutdownFd` 之后立刻 `destroy(s)` 返回；请求线程的读随之失败、栈展开执行 `defer wd.finish()` → 对已释放的 State 写 `done`；`wd.firstByte()` 同理。**每次 Esc 取消、每次空闲超时强杀都走这条路**。文件头「no use-after-free window」只对正常完成路径成立。修法：State 改由请求线程释放（看门狗只置标志），或延迟一个 tick 再 destroy
-2. ○ **`subagent.run` 三处无界泄漏**（`agent/subagent.zig:231` 每轮响应的 DOM arena 从不释放——`:251-255` 注释说「结束时回收」，run 末尾没有；`:607-611` 工具输出 dupe 后原串不释放；`:298-304` 历史里的 tool_result content 不释放）。粗估 10 个子代理 × 20 轮 × 每轮读一个 50 KiB 文件 ≈ 每次 dispatch 泄 20 MB 量级；全局 `smp_allocator` 无泄漏检测，所以一直是静默的。注意 `:303` 的 `dupe(tu.id) catch tu.id` 兜底指向 DOM——修泄漏时会变成悬垂，要一起改
-3. ✅ **SQLite 以 `-DSQLITE_THREADSAFE=0` 编译**（`build.zig:71`、`:114`），而 `knowledge/code_index.zig:37-39` 的单连接被并行 FileRead 在工具线程上写（`tools/file_read.zig:151`）、同时主线程在工具阶段跑 cron 的 SQLite 任务（`repl.zig:2505`）——项目自己写的「DB 写永不出主线程」契约（`memory_ops.zig:3070`）被打破。实际崩溃概率未测
+1. ✅ **`llm_watchdog` 释放后仍被请求线程写** **〔2026-12-13 已修，见 P59〕**（`util/llm_watchdog.zig:211-218`、`:230-243` 对 `:98-100`）：看门狗在 kill 路径 `shutdownFd` 之后立刻 `destroy(s)` 返回；请求线程的读随之失败、栈展开执行 `defer wd.finish()` → 对已释放的 State 写 `done`；`wd.firstByte()` 同理。**每次 Esc 取消、每次空闲超时强杀都走这条路**。文件头「no use-after-free window」只对正常完成路径成立。修法：State 改由请求线程释放（看门狗只置标志），或延迟一个 tick 再 destroy
+2. ○ **`subagent.run` 三处无界泄漏** **〔2026-12-13 已修，见 P59〕**（`agent/subagent.zig:231` 每轮响应的 DOM arena 从不释放——`:251-255` 注释说「结束时回收」，run 末尾没有；`:607-611` 工具输出 dupe 后原串不释放；`:298-304` 历史里的 tool_result content 不释放）。粗估 10 个子代理 × 20 轮 × 每轮读一个 50 KiB 文件 ≈ 每次 dispatch 泄 20 MB 量级；全局 `smp_allocator` 无泄漏检测，所以一直是静默的。注意 `:303` 的 `dupe(tu.id) catch tu.id` 兜底指向 DOM——修泄漏时会变成悬垂，要一起改
+3. ✅ **SQLite 以 `-DSQLITE_THREADSAFE=0` 编译** **〔2026-12-14 已处理，见 P60〕**（`build.zig:71`、`:114`），而 `knowledge/code_index.zig:37-39` 的单连接被并行 FileRead 在工具线程上写（`tools/file_read.zig:151`）、同时主线程在工具阶段跑 cron 的 SQLite 任务（`repl.zig:2505`）——项目自己写的「DB 写永不出主线程」契约（`memory_ops.zig:3070`）被打破。实际崩溃概率未测
 4. ○ `session/memory_ops.zig:3222` 的 `reflect_inflight: bool` 被 detached 反思线程写、主线程读写，非原子（后果：单飞闸多放/少放一次）
-5. ○ `util/html_md.zig:168`、`:254` 的静态缓冲被并行的 WebFetch 共用（`registry.zig:542` 标 always-concurrency-safe）——输出会串
+5. ○ `util/html_md.zig:168`、`:254` 的静态缓冲被并行的 WebFetch 共用 **〔2026-12-13 已修，见 P59〕**（`registry.zig:542` 标 always-concurrency-safe）——输出会串
 6. ○ `llm/provider.zig:218-243` 的错误详情是**进程级单槽**（有锁但无归属）：后台提取/反思线程的报错会覆盖主线程要显示的网关原因
 
 **B. 安全 / 权限语义**
 
-7. ✅ **auto 模式分类器 fail-open**（`tools/classifier.zig:71` `catch .allow`）：LLM 分类不可达或无回复时，灰区写操作**被放行**。`turn/ask.zig:319-321` 写着「Fail CLOSED」的那段挂在不可达分支上（`classify` 永不返回错误）。同一决策还有第二份实现（`auth_mode.zig:169-189`）。修法：`catch` 改 `.ask`、删掉一份实现、加故障注入测试
-8. ✅ **钩子也是 fail-open**（`hooks/hooks.zig:90-101`、`:191`）：PreToolUse 超时按非阻断处理，非 0 / 非 2 退出与 spawn 失败都放行，只有 `exit 2` 阻断
-9. ○ ○ **`agent` 工具在 auto 模式下 `write:true` 恒等于只读**：`tools/agent_dispatch.zig:243-244` 把 auto 降级成 default，写操作落到 ask，而无头路径 ask 即拒（`subagent.zig:600-602`）；`ziv -p`（`oneshot.zig:86-94`）不降级。同一个模式在三种执行上下文里两种语义，且与工具描述（`repl.zig:992`「writes/Bash allowed」）不符
-10. ✅（零引用交叉核实）**子代理 / `-p` 路径没有检查点快照、不进 op_log**（`subagent.zig:568-614`，全文件无 `trackEdit` / `op_log` 引用）：`-p` 在 bypass / accept_edits 下真写文件，但 `/rewind` 回滚不了、ToolRecall 取不回。四条工具执行入口（REPL 回合 / `/run` / 子代理 / `-p`）的权限门、Pre/Post 钩子、快照、op_log 覆盖面各不相同
+7. ✅ **auto 模式分类器 fail-open** **〔2026-12-14 已处理，见 P60〕**（`tools/classifier.zig:71` `catch .allow`）：LLM 分类不可达或无回复时，灰区写操作**被放行**。`turn/ask.zig:319-321` 写着「Fail CLOSED」的那段挂在不可达分支上（`classify` 永不返回错误）。同一决策还有第二份实现（`auth_mode.zig:169-189`）。修法：`catch` 改 `.ask`、删掉一份实现、加故障注入测试
+8. ✅ **钩子也是 fail-open** **〔2026-12-14 已处理，见 P60〕**（`hooks/hooks.zig:90-101`、`:191`）：PreToolUse 超时按非阻断处理，非 0 / 非 2 退出与 spawn 失败都放行，只有 `exit 2` 阻断
+9. ○ ○ **`agent` 工具在 auto 模式下 `write:true` 恒等于只读** **〔2026-12-14 已处理，见 P60〕**：`tools/agent_dispatch.zig:243-244` 把 auto 降级成 default，写操作落到 ask，而无头路径 ask 即拒（`subagent.zig:600-602`）；`ziv -p`（`oneshot.zig:86-94`）不降级。同一个模式在三种执行上下文里两种语义，且与工具描述（`repl.zig:992`「writes/Bash allowed」）不符
+10. ✅（零引用交叉核实）**子代理 / `-p` 路径没有检查点快照、不进 op_log** **〔2026-12-14 已处理，见 P60〕**（`subagent.zig:568-614`，全文件无 `trackEdit` / `op_log` 引用）：`-p` 在 bypass / accept_edits 下真写文件，但 `/rewind` 回滚不了、ToolRecall 取不回。四条工具执行入口（REPL 回合 / `/run` / 子代理 / `-p`）的权限门、Pre/Post 钩子、快照、op_log 覆盖面各不相同
 
 **C. 数据丢失 / 配置**
 
-11. ✅ **会话转录静默丢失三处**（`session/session_store.zig`）：`:185-187` 先推进 `persisted = seq` 再 `COMMIT catch {}`，提交失败的消息不再重试；○ `:136` `BEGIN catch return` 无日志，上次事务没关掉时本会话后续 flush 全部静默失效；○ `:252` `/clear` 时 `insertSession` 失败直接 return，新对话走「历史变短」分支删掉旧会话消息后覆盖
-12. ○ **配置损坏静默清空安全设置**：`config.zig:132-134`、`:200-210` settings.json 损坏 / 超 1 MiB 时整文件静默丢弃——deny_rules、ask_rules、hooks 全部失效且无日志；`:569-646` 保存是全程 `catch {}` 的手写拼接（仅 OOM 会出坏文件）
+11. ✅ **会话转录静默丢失三处** **〔2026-12-13 已修，见 P59〕**（`session/session_store.zig`）：`:185-187` 先推进 `persisted = seq` 再 `COMMIT catch {}`，提交失败的消息不再重试；○ `:136` `BEGIN catch return` 无日志，上次事务没关掉时本会话后续 flush 全部静默失效；○ `:252` `/clear` 时 `insertSession` 失败直接 return，新对话走「历史变短」分支删掉旧会话消息后覆盖
+12. ○ **配置损坏静默清空安全设置** **〔2026-12-14 已处理，见 P60〕**：`config.zig:132-134`、`:200-210` settings.json 损坏 / 超 1 MiB 时整文件静默丢弃——deny_rules、ask_rules、hooks 全部失效且无日志；`:569-646` 保存是全程 `catch {}` 的手写拼接（仅 OOM 会出坏文件）
 13. ○ **权限模式「(已保存)」可能没保存**：`dispatch.zig:814/828`、`ask.zig:75` 的 `saveSettings catch {}` 之后照常打印已保存——用户收紧到 plan / default 但未落盘，下次启动回到更宽松的模式
-14. ✅ **`api_keys.ollama_host` 只写不读**：`config.zig:634` 写出，`:300-306` 的解析没有这一项——在 settings.json 里改它永远不生效（/config 菜单那条路径另算）。首稿里我写「Settings 解析/保存对称」是错的，只核对了顶层字段
+14. ✅ **`api_keys.ollama_host` 只写不读** **〔2026-12-13 已修，见 P59〕**：`config.zig:634` 写出，`:300-306` 的解析没有这一项——在 settings.json 里改它永远不生效（/config 菜单那条路径另算）。首稿里我写「Settings 解析/保存对称」是错的，只核对了顶层字段
 15. ○ `saveSettings` 整文件从 struct 重建，用户手写的未知键在下一次任何保存时被清掉；而 `appendAllowRuleAtPath`（`:685` 起）对同一文件却是「其他键原样回写」
-16. ✅（代码事实）**`/style` 与 Ctrl+T 落盘后不刷新热重载基线**（`dispatch.zig:143-157` `applyOutputStyle`）：7 个 `saveSettings` 调用点里 6 个跟了基线刷新，它没有。○ 推演后果（未实跑）：`/model X`（不落盘）后 `/style concise` → 下个提示符指纹不等 → `repl.zig:1140-1144` 把模型回卷到默认模型并打印「settings reloaded」
+16. ✅（代码事实）**`/style` 与 Ctrl+T 落盘后不刷新热重载基线** **〔2026-12-13 已修，见 P59〕**（`dispatch.zig:143-157` `applyOutputStyle`）：7 个 `saveSettings` 调用点里 6 个跟了基线刷新，它没有。○ 推演后果（未实跑）：`/model X`（不落盘）后 `/style concise` → 下个提示符指纹不等 → `repl.zig:1140-1144` 把模型回卷到默认模型并打印「settings reloaded」
 
 **D. 持久化与路径**
 
-17. ✅ **`.ziv/tasks/` 绕过项目根锚定**（`tools/bg_tasks.zig:81`、`:215` 用 cwd 相对字面量）：子目录会话会在子目录造出新的 `.ziv`，此后就近锚定、与根目录的记忆/会话/索引静默分家；○ 日志文件名只含进程内从 1 起的 id（`:46`）、覆盖写、不删除——重启后跨会话覆盖
+17. ✅ **`.ziv/tasks/` 绕过项目根锚定** **〔2026-12-13 已修，见 P59〕**（`tools/bg_tasks.zig:81`、`:215` 用 cwd 相对字面量）：子目录会话会在子目录造出新的 `.ziv`，此后就近锚定、与根目录的记忆/会话/索引静默分家；○ 日志文件名只含进程内从 1 起的 id（`:46`）、覆盖写、不删除——重启后跨会话覆盖
 18. ○ **没有 schema 版本化**：4 个库、4 个建表点（`storage/database.zig:108-216`、`session_store.zig:62-86`、`code_index.zig:62-80`、`vec_dedup.zig:23`），无 `PRAGMA user_version`、无 ALTER——「迁移」= `CREATE TABLE IF NOT EXISTS`，已有库无法演进列（DESIGN 里反复出现的「schema 未动」「复用 scope 列」是它的后果）；`database.zig:190-215` 的去重块每次启动都跑并取写锁；`:84` 出错走 `std.debug.print`，TUI 下看不见
 
 **E. 扩展点与后端**
 
-19. ✅ **PreCompact 钩子只覆盖 2/4 条压缩路径**（仅 `turn/history.zig:339` 的 `compactHistoryKeep`；自动 φ 截断与 `/compact phi` 不触发），而 `:337-338` 与 `hooks.zig:415-416` 的注释都说「挂在本函数单点即全覆盖」
+19. ✅ **PreCompact 钩子只覆盖 2/4 条压缩路径** **〔2026-12-13 已修，见 P59〕**（仅 `turn/history.zig:339` 的 `compactHistoryKeep`；自动 φ 截断与 `/compact phi` 不触发），而 `:337-338` 与 `hooks.zig:415-416` 的注释都说「挂在本函数单点即全覆盖」
 20. ○ `ToolSearch` 只查内置表（`tools/tool_search.zig:8`），搜不到 MCP 工具、ToolRecall、ScheduleWakeup；`registerDynamic` 无法声明交互性，需要 TTY 的 MCP 工具会进 worker 线程；MCP 只读工具默认 `read_only=false`，plan 模式会拒掉它并显示「write operations are blocked」；带 pattern 的权限规则只认 `command` / `path` 两个参数名
 21. ○ 三个 LLM 后端约半数代码是复制（claude 303 行非测试代码里 193 行与 openai 相同）且已漂移：Ollama 没有 cancel_fd、TTFT 映射、keep-alive 重试、「200 但零数据」检测；`reasoning_effort` 只有 openai 发；思考护栏在 claude / ollama 恒不触发；`countTokens` 三套口径。新增一个后端要改 ≥9 个文件、5 处独立的 provider 构造
 22. ○ `openai.zig:24` 的 `effort_rejected` 是进程级且换模型不复位：网关拒过一次后整进程停发该参数
@@ -1500,3 +1500,105 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 - 块外的记忆仍然只有 MemorySearch 查到才续期；模型不查、又满 30 天没被注入的，照样会被清理任务硬删（清理改成软删是个设计决定，没做；用户 2026-12-12：先不处理）。
 
 **验证**：单测 648 pass / 5 skip / 0 fail（653，两轮共新增 14 条）；pty **74/74 ALL GREEN**（对最终二进制跑了一遍全量）。S48 改契约——规划轮的提醒只要求"直接作答"、续轮（工具之后）才催"落地改动"，并锁定"回答是关闭思考后重试得到的"提示行；新增 **S74**——启动时那次补提的请求里带"已有事实"清单、带 `supersedes` 的回复把旧说法软删（去掉启动时那次刷新的二进制上复现失败："the startup extraction prompt carries no existing-rows list"）。入库前过滤在真实标注样本上复测仍是噪声拒 15/21、有用留 12/12，词面基线池 14/14 放行。
+
+## P59（2026-12-13）老缺陷 A 组：八条"事实清楚、不涉及口径"的
+
+用户裁定：先做 A（能直接修的），做完做逻辑检查；B 组（要定口径的）逐条另议。八条都是 P49 体检坐实、此前没动的。
+
+| # | 问题 | 修法 | 锚点 |
+|---|---|---|---|
+| A1 | **看门狗取消 / 超时路径释放后写**（`util/llm_watchdog.zig`）：看门狗 `shutdownFd` 之后立刻 `destroy(s)`，请求线程的读这才失败、栈展开执行 `defer wd.finish()` → 往已释放的 State 里写。每次 Esc 取消、每次空闲超时强杀都走 | State 加引用计数（请求线程 + 看门狗线程各 1），最后放手的释放；"请求线程已放手"记在 State 上（Guard 按值传递，两份拷贝各调一次 finish 也只放手一次）。契约：一次请求调一次 finish（调用点都是 `defer`） | 单测 "watchdog state: whoever lets go last frees…"（两种顺序各 150 遍，testing.allocator 盯双重释放 / 泄漏） |
+| A2 | **会话存档静默丢消息**（`session/session_store.zig`）：① 先推进 `persisted` 再 `COMMIT catch {}`；② `BEGIN catch return` 无日志，上一次事务没关掉时此后每次 flush 都静默返回；③ `/clear` 时 `insertSession` 失败，新对话的消息写进**旧会话**（触发"历史变短"删掉旧消息再覆盖） | ① 提交成功才推进，失败回滚 + 记日志，下一次 flush 从同一点重写（`INSERT OR REPLACE`，幂等）；② `begin()`：失败先 ROLLBACK 清场再试一次，还不行记日志；③ 开不出新行 → `needs_new_row`，flush 一律跳过并每次先试补开，旧行不再被写（`markExit` 也不往里写） | 单测 "session store: a transaction left open no longer disables persistence; a failed /clear row never writes the new conversation into the old one…" |
+| A3 | **`api_keys.ollama_host` 只写不读**（`config.zig`） | 加载时解析；空串不取（要拼 URL） | 单测 "api_keys.ollama_host is read back on load…" |
+| A4 | **后台任务日志绕过项目根锚定**（`tools/bg_tasks.zig`）：cwd 相对字面量 `.ziv/tasks/`，子目录会话在子目录里另造一个 `.ziv` | 两处改走 `zivroot.sub`；启动提示与 `/bg` 预览里的路径改成真实位置。**没做的另一半**：文件名只含进程内 id、覆盖写、不删除（跨会话同名覆盖） | 仅读码 + 既有 pty S13 / S20（后台任务本身）；`docs/ziv-project-root.md` 已更正 |
+| A5 | **PreCompact 钩子只覆盖两条压缩路径** | `/compact phi`（dispatch）与上下文溢出应急（repl）两个调用点各补一次；`compactHistoryKeep` 的"单点即全覆盖"注释更正 | 仅读码（钩子要外部脚本，pty S17 只测摘要那条路） |
+| A6 | **`/style` 与 Ctrl+T 落盘后不刷新热重载基线**（`commands/dispatch.zig`）——P49 记的是读码推演，这次实跑坐实 | `applyOutputStyle` 保存后刷新基线（7 个 `saveSettings` 调用点里唯一漏的） | pty **S75**（`/model zzz-custom` → `/style concise` → 不得出现 "settings reloaded"、运行时模型保留；**修复前的二进制上复现失败**） |
+| A7 | **`html_md` 的两块模块级静态缓冲**（`tag_name_buf` / `entity_buf`）被并行 WebFetch 共用——P49 标的是"读码、未复核"，这次复核属实 | 缓冲改由 `convert` 在自己栈上给 | 单测 "convert is safe to run from several threads at once…"（8 线程 × 300 遍，逐遍与单线程结果比对） |
+| A8 | **子代理循环三处泄漏**（`agent/subagent.zig`）——复核结果：三处都属实，且不止三处：① 每轮响应的 DOM 从不释放（注释写着"结束时回收"，实际没有任何一处回收）；② 工具结果正文只在被折叠时释放，没折的永久泄漏；③ 折叠产生的新块数组与标记文本用 `cfg.alloc` 分配且从不释放 | ① 每轮响应记进 `doms`，run 结束统一 `free`（历史里的 tool_use 引用着 DOM，循环中间不能放）；② 工具结果正文 / 截断后的串记进 `owned`，run 结束统一释放；③ 折叠的新块数组与标记改分配在回合堆上，被折叠的旧正文释放前先从 `owned` 划掉（免双重释放） | e2e "subagent.run over two rounds (tool call, then the report)…"（新增 mock 档 `tool_then_text`；两轮、1 次工具调用、报告带 MOCK_SUBAGENT_OK）。**没有泄漏检测的锚点**：这条路径的 worker / provider 管道是进程级不释放的，testing.allocator 会把它一并记成泄漏 |
+
+**顺带修掉（做 A7 时测试套件抓出来的）**：`knowledge/code_index.zig` 的进程级连接用的是**调用方传进来的分配器**——那常是一个回合 / 一个测试的 arena。arena 回收之后连接里还握着它分配的 `path`，下一次 `closeGlobal` 释放就是野指针（单测里 SIGSEGV，栈在 `Database.deinit → free(path)`，`path` 指向代码段）。此前一直没炸只是因为内存布局恰好；改用 `std.heap.smp_allocator`。这与 B 组第 3 条（`THREADSAFE=0` 下跨线程写库）是两个独立的隐患，那条本身没动。
+
+**逻辑检查（做完之后过了一遍每处改动的读写点）**
+
+- A1：看门狗线程放手之后不再碰 State（`defer release` 是最后一句；循环里的读都在它之前）；请求线程的引用只在 `finish` 放；`firstByte` 恒早于 `finish`。线程起不来的分支没有第二方，直接释放。
+- A2：`ensureRow` 排在"只有 system 消息"的早退之后（不为了一个空对话去补开行）；`adopt` 清 `needs_new_row`；缩表路径提交失败时基线不动。
+- A5：自动压力梯子的三档都经 `compactHistoryKeep`（钩子在里面），加上补的两处，四条路径齐了。
+- A8：`doms` / `owned` 的释放都在 `runInner` 出口，此时历史（回合堆）不再被读；重发路径里被丢弃的那次响应也记进 `doms`（此前 `resp.free(alloc)` 立刻释放，现在留到结束——量很小）；provider 用的分配器与子代理的 `cfg.alloc` 是同一个（dispatch 与 `-p` 两处入口都核过），`CompleteResponse.free` 不会跨分配器释放。
+
+**没验的（如实）**：A1 的真取消路径（看门狗线程真的 `shutdownFd` 之后请求线程才走到 `finish`）只有单测的两种顺序模拟，没有端到端——pty 里 Esc 取消走的是同一个 watchdog，S2 / S21 / S55 一直绿，但它们此前也是绿的（这个释放后写不一定会炸）。A2 的"提交失败"那一支没有故障注入（单测盖的是残留事务与 /clear 两个分支）。A8 没有泄漏计数的锚点（见上表）。
+
+**验证**：单测 **657 pass / 5 skip / 0 fail**（662，新增 5 条）；pty **75/75 ALL GREEN**（新增 S75）。
+
+## P60（2026-12-14）老缺陷 B 组：六条"要定口径"的（用户逐条裁定）
+
+| # | 问题 | 裁定 | 做法 |
+|---|---|---|---|
+| B1 | auto 模式分类器失败放行 | 按建议（失败时询问） | `classifier.classify` 不再 `catch .allow`：网关错误 / 没有正文 / 答复里既无 BLOCK 也无 ALLOW 都作为错误上抛。交互的权限门拿到错误就保持"询问"，走原来的 y/N；`auth_mode.checkToolPermission` 里自己调分类器的那份重复实现删除（裁决只在 `turn/ask.zig` 做一次）。无头路径（`ziv -p`）新增 `auth.classifyHeadless`：有分类模型就问它，**失败即拒** |
+| B2 | 钩子失败也放行 | 语义不动，补可见性 | PreToolUse 超时 / 起不来 / 非 2 的非零退出：仍然放行，但攒进 `hooks.takeNotices`，主线程在提示符循环顶打一行黄色 `[钩子异常] …已放行`（同一条只留一份）。钩子可能在工具线程上跑，所以不当场直接写终端 |
+| B3 | 数据库按单线程编译却在多线程里用 | 改编译参数，验证闭环 | `SQLITE_THREADSAFE` 0 → 2（多线程模式：全局状态线程安全；一个连接同一时间仍只能一个线程用）。现有约定不动：记忆 / 会话 / 图谱库只在主线程，代码索引的连接由它自己的互斥量串行化。源码里写 `THREADSAFE=0` 的注释一并更正 |
+| B4 | 子代理与 `-p` 改文件不留快照 | 先提示，补功能另开一批 | 写型 dispatch 的结果第一行 `[注意：子代理改过的文件没有快照，/rewind 回滚不了——需要回退请用 git]`；交互式批准那一问里也带了这句；`agent` 工具描述与 USAGE 的 `-p` 一节写明 |
+| B5 | auto 模式下子代理的写操作恒被拒 | 恒拒可以，改成"询问、得到允许后执行" | auto / default 下 `agent(write:true)` 一律过权限门问用户（`checkToolPermission` 的 Step 1b'，标 `must_ask_user`——auto 也不交给分类器）；答 y / a → `agent_dispatch.grantWriteOnce()`，这一次派发按 accept_edits 走（**只放行文件读写**，命令行、MCP 等需确认的仍拒——见下方审查 R1）。accept_edits / bypass 照旧不问；plan / dont_ask 照旧拒 |
+| B6 | 配置文件损坏被静默忽略 | ①+②+③ 叠加 | 读不出来 / 超 1 MiB / 不是合法 JSON 对象 → `config.brokenSettingsFiles()` 记下；启动时黄色提示（哪份、什么原因）+ 挪成 `<文件名>.broken`；交互会话按只读（plan）启动（只动运行时，用户 `/mode` 显式切换后不再强留，热重载也不把它放出 plan）；会话中途改坏的只提示不挪；`-p` 记日志、同样挪备份、不强制只读 |
+
+**逻辑检查**
+
+- B1：分类器的调用方只剩两处（权限门、无头裁决），失败的两条去向都明确；裁决缓存只在拿到裁决之后写，失败不会被缓存成"放行"。
+- B3：改参数后全量单测（含新增的双线程并发测试）+ pty 全量；现有的"库只在主线程、索引连接加锁"约定不变，所以不引入新的共享连接。
+- B5：批准标记由权限门（主线程、工具执行之前）置位，`executeWithCtx` 一进来就取走清零——一次批准只管一次派发；用户答 N / 取消时工具根本不执行，标记不会残留；没经过权限门的调用方（测试）拿不到批准，回到原来的"auto 降 default"（`/run agent {…write:true}` 同样过门）。复查时抓到一处：auto 模式下这一问原本会被权限门转交给分类器（权限门对一切 ask 都这么做），等于白问——加了 `must_ask_user` 把它拦住。
+- B6：挪文件排在热重载基线之前，否则第一个提示符会触发一次假的重载；三层文件不存在是常态，不算损坏；`.broken` 不参与指纹。
+
+**锚点**：单测——分类器失败上抛（死端口）、`verdictFromText`（ALLOW / BLOCK: 理由 / 答非所问不算裁决）、带写权限的派发在 auto / default 下是"必须问用户"、无分类器的无头裁决即拒、配置损坏的三种原因与挪备份、双线程各用一个连接；e2e——同一个写派发没有批准时文件不出现、批准后出现（`write_then_text` mock）；pty——S17（写坏的钩子 → `[钩子异常]`）、S19（改契约：default + write 答 n 拒绝、答 y 落盘）、**S76**（auto 模式下弹"请求写权限"那一问，y 落盘、N 不落）、**S77**（配置损坏：提示 + `.broken` + 只读启动 + `/mode` 仍可切）、**S78**（分类器第一次 500 → 弹确认、答 y 才写；之后裁决 ALLOW 不再问）。
+
+**没验的（如实）**：B3 只证明了"并发下不坏"，没有在旧参数下复现过损坏（那个隐患本来就是概率性的）；B6 的"读不出来"这一种原因没有单测（非法 JSON、非对象、超过 1 MiB 都有）。
+
+**验证**：单测 **665 pass / 5 skip / 0 fail**（670，较 P59 新增 8 条）；pty **78/78 ALL GREEN**（新增 S76 / S77 / S78；S17、S19 改契约——S19 锁的是旧口径"default + write 恒拒"，按 B5 的裁定改成"n 拒绝、y 落盘"）。
+
+### P60 的闭环审查（2026-12-14，/code-review-skill）：四路独立审查 + 补验
+
+范围 = P59（A 组）+ P60（B 组）的工作区。四路只读审查各走一条链（内存与并发 / 持久化与配置 / 权限 / 钩子与杂项），每条结论回代码核实后再动手；我自己同时把上一轮写着"没验的"逐项补验。**没有发现哪个功能整体不成立，但审出 3 个阻断、8 个重要**，全部修掉。
+
+**阻断（3）**
+
+| # | 问题 | 修法 |
+|---|---|---|
+| R1 | **用户只为"让子代理改文件"点的头，把 MCP 工具也整体给了子代理**：批准后按 accept_edits 走，而该分支放行一切"非只读、非破坏性、不叫 Bash"的工具——MCP 工具正好全中（`is_read_only=false`、`is_destructive=false`），子代理调用零确认，且用户看不到 | `PermissionContext.edits_only`：批准出来的 accept_edits 只放行文件写 / 编辑工具，其余落到 allow 规则、再落到 ask（无头 = 拒）。主会话自己选的 accept_edits 不变 |
+| R2 | **被迫只读能被"打开菜单又按 Esc"静默解除**：`/mode` 选择器与 `/config` 的出口无条件把 `settings.permission_mode`（没动过，通常是 default）同步到活权限门 | `ReplCtx.forced_readonly`：两处同步只在用户**真的改了模式**之后才做（设置里的模式变了才清零）；`/mode <名>`、管道里的轮换、`/resume` 算显式动作。选择器与 `/config` 的"当前"显示实际生效的那一档（`effective` 参数）——此前 ● 标在 default 上，想确认当前档直接回车就切过去了 |
+| R3 | **会话中途改坏配置：提示说"沿用之前的设置"，实际当场换成了新设置**（`applyReloadedSettings` 做的是整份替换）——那份文件里的规则、钩子、模型、key 立即消失 | 重载时发现有损坏文件就**这一轮不应用**，只提示；用户修好之后文件再变，下一次重载才应用（基线已更新，不会反复报） |
+
+**重要（8）**
+
+| # | 问题 | 修法 |
+|---|---|---|
+| R4 | 批准标记是单个布尔，同一轮里多个 agent 调用时：先执行的只读派发把它清掉 / 两个写派发只有一个拿到 | 改成**计数**，只在 `write:true` 的派发上取用 |
+| R5 | 用户为只读派发配了 `ask: agent` 规则 时，那一问不显示写权限警告，答 y 却留下了批准 | 只有"必须由用户答"的那一问（`must_ask_user`）答 y / a 才留批准 |
+| R6 | 批准后的子代理能写 `.ziv/settings.local.json`（加 allow 规则、改权限模式、挂钩子，下一个提示符热重载即生效）和相对路径的 `.git/hooks/…`——受保护路径清单里没有前者、后者只认带斜杠的写法 | 清单补 `.ziv/settings*`，`.git/`、`.claude/` 认相对路径 |
+| R7 | Bash 只读判定按首词：`find . -exec rm {} +`、`find -delete`、`env rm -rf src` 都被判只读而放行（plan 模式同样） | `find` 带 `-exec / -ok / -delete / -fprint*`、`env` 带参数不再算只读。**`git` 的写子命令清单仍是黑名单**（`apply`、`restore`、`switch`、`branch -D`…漏在外面）——见下面"新登记" |
+| R8 | 分类模型答复的解析是全文找子串：`NOT ALLOWED: …`、`DISALLOW` 含 ALLOW 被读成**放行并进缓存**；小写的 allow / block 两边都不认 | 只认开头那一个词（大小写不敏感），其余按"没拿到裁决"处理 |
+| R9 | 用户自己配的 ask 规则在 auto 模式下被交给分类器（既有行为，但 USAGE 写着"ask 规则优先"） | ask 规则的那一问标 `must_ask_user` |
+| R10 | 自动梯子的 φ+slim 兜底（`maybeCompact`）不触发 PreCompact；`/compact phi` 在"没什么可压"时也触发 | 前者补上；后者把钩子挪进 `compactHistoryPhi`（加了 `io` 参数），没什么可压不触发 |
+| R11 | 配置损坏的隔离策略太急：① 读不出来（权限、网络家目录、瞬时 I/O）的**好文件**也被挪走；② 外部非原子写入（`jq > file`、`>` 重定向）的截断窗口里读到半截文件，挪走之后写入方继续往已改名的 inode 写，`settings.json` 从此消失——定时 `ziv -p` 最容易撞上；③ 已有的 `.broken` 被新的盖掉；④ `-p` 只写 ziv.log | ① 读不出来的不挪；② 2 秒内刚被改动的先不挪；③ 备份已存在就带时间后缀；④ `-p` 同时写 stderr |
+| R12 | 子代理的工具输出**原件**从不释放（先 dupe 一份进清单、原件丢掉）：读一个 2 MB 文件净漏 2 MB，比上一轮修的 DOM 泄漏更大 | 直接交出工具产出的所有权（与主循环同一约定），不再 dupe |
+
+**小问题（一并修掉的）**：钩子异常提示超过 320 字节被整条丢弃（改成截断）；"没能启动"的提示把被信号打死也算进去；`-p` 里钩子异常永远没人取（收尾记日志 + stderr）；`/tasks` 预览读文件失败时**双重释放**（既有代码，`bg_tasks.zig` 的 `previewOf`）；bg_tasks 的单测在"根已被别的测试解析到真实仓库"时把日志写进真实项目的 `.ziv/tasks/`（测试里重解析锚点）；OOM 兜底字面量进了释放清单；无头裁决在调用分类器之前就记了一条"失败被拒"的误导日志；批准后的子代理还被告知"你是只读的"；结果第一行的"没有快照"提示在没批准时也打；`agent` 工具描述里的日志路径；`build.zig` 注释把多线程模式说重了。
+
+**上一轮"没验的"——这次补上的**
+
+| 项 | 怎么验的 | 结果 |
+|---|---|---|
+| A8 子代理泄漏没有泄漏计数的锚点 | e2e 用计数分配器跑 5 趟（第一趟之后比）。**把修复临时撤掉验证过它有判别力**：不释放响应时 12 → 32（每趟涨 5），修复后 0 → 0 | 修复属实；顺带量出 R12 |
+| A1 取消路径没有端到端 | e2e：真请求打到不回字节的 mock，300 ms 后置取消标志，连续 6 次 | 每次 ~500 ms 返回 `EscCancelled`（看门狗放手 → 请求线程 `finish` 的真顺序）。**只是路径覆盖**：旧代码的释放后写在这个测试里同样不会炸（smp 分配器不检测），修不了"修复前必失败"的锚点 |
+| A2 提交失败没有故障注入 | 单测：另一个连接占住写锁 → flush 一条都写不进 → `persisted` 不动 → 放锁后下一次整段重写；另直接打 `commit()`（没有事务时必须返回 false，之后事务照常） | 通过（库被占时等满 2 秒 busy_timeout） |
+| A5 PreCompact 两条路径只读码 | 单测：`compactHistoryPhi` 没什么可压不触发、真压缩触发一次；pty S17 断言启动时 `/compact phi` 不触发 | 通过 |
+| B3 没在旧参数下复现过损坏 | 临时改回 `THREADSAFE=0`，双线程各 6 万次写入压了 3 轮 | **没能复现**（0 次失败）。结论如实改为：改参数是拿到"多线程下正确"的保证，不是修一个观察到的事实上的故障 |
+| B6"读不出来"没有单测 | 用同名目录模拟；另验"刚改动不挪""备份带后缀""读不出来的不挪" | 通过 |
+| B1 分类器失败 → 弹确认的交互 | pty S78（上一轮已加）：分类器第一次回 500 → 弹确认、答 y 才写；之后 ALLOW 不问 | 通过 |
+
+**新登记（审查带出来的、这轮没动的既有问题）**
+
+- **Bash 的 `git` 只读判定是黑名单**：`apply`、`restore`、`switch`、`checkout -b`、`branch -D`、`fetch`、`tag`、`stash pop` 等写子命令不在清单里，plan 模式与只读子代理下都放行。要换成只读白名单，得配一组命令样本的测试，单独一批。
+- 看门狗在"复查 done 为假"与"写 kill_reason / shutdown"之间被调度走的窗口（几条指令）：请求恰好在此刻完成并把连接还回池子的话，会关掉别人正在用的 fd。既有问题，概率极低。
+- `code_index.closeGlobal()` 不拿锁；今天只有测试调用。全局索引连接在进程退出前不会关闭。
+- `/clear` 时库不可写 → 旧会话行停在"未正常退出"，下次启动误报；rotate 失败后本进程内 `/resume` 不回旧行。都是既有行为。
+- `-p` 里配置损坏时：`-p` 自己不强制只读（裁定如此）。
+
+**验证**：单测 **673 pass / 5 skip / 0 fail**（678，这轮审查新增 9 条：泄漏计数锚点、看门狗取消路径、被占库的 flush、`edits_only`、受保护路径、ask 规则必须问用户、Bash 只读判定、`compactHistoryPhi` 的钩子、隔离策略四道护栏）；pty **78/78 ALL GREEN**（场景数未增；S17、S77 按修正后的契约改写——S77 多了"取消的菜单不解除只读"与"会话中途改坏不应用"两段）。

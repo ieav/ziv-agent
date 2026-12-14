@@ -14,6 +14,9 @@ pub fn convert(alloc: std.mem.Allocator, html: []const u8) ![]u8 {
     defer if (pending_href) |h| alloc.free(h);
     var anchor_buf: std.ArrayList(u8) = .empty; // <a>inner</a> 的缓冲文本
     defer anchor_buf.deinit(alloc);
+    // 标签名 / 数字实体的临时缓冲：每个调用自己一份（见 tagName）。
+    var tag_buf: [16]u8 = undefined;
+    var ent_buf: [4]u8 = undefined;
     var in_pre = false;
 
     var i: usize = 0;
@@ -28,7 +31,7 @@ pub fn convert(alloc: std.mem.Allocator, html: []const u8) ![]u8 {
             const tag = html[i + 1 .. close];
             i = close + 1;
             const closing = tag.len > 0 and tag[0] == '/';
-            const name = tagName(tag);
+            const name = tagName(tag, &tag_buf);
 
             if (eqAny(name, "script", "style")) {
                 if (!closing) { // 跳到配对闭合（大小写不敏感）
@@ -99,7 +102,7 @@ pub fn convert(alloc: std.mem.Allocator, html: []const u8) ![]u8 {
             continue;
         }
         if (c == '&') {
-            if (decodeEntity(html[i..])) |pair| {
+            if (decodeEntity(html[i..], &ent_buf)) |pair| {
                 const dst = if (pending_href != null) &anchor_buf else &out;
                 try dst.appendSlice(alloc, pair.decoded);
                 i += pair.consumed;
@@ -164,14 +167,16 @@ fn isHeading(name: []const u8) bool {
     return name[1] >= '1' and name[1] <= '6';
 }
 
-/// 标签名（小写、去 '/' 与属性），缓冲区由调用方提供。
-var tag_name_buf: [16]u8 = undefined;
-fn tagName(tag: []const u8) []const u8 {
+/// 标签名（小写、去 '/' 与属性）。缓冲区由调用方在**自己的栈上**给
+/// （2026-12-12，P49 A5）：此前是模块级的 `tag_name_buf`——WebFetch 是
+/// 并发安全的工具，两个请求在各自的工作线程上同时转网页时共用这一块，
+/// 一个线程会读到另一个线程的标签名（script 当成别的、标题级别串掉）。
+fn tagName(tag: []const u8, buf: *[16]u8) []const u8 {
     var t = tag;
     if (t.len > 0 and (t[0] == '/' or t[0] == '!')) t = t[1..];
     var n: usize = 0;
-    while (n < t.len and n < tag_name_buf.len and (std.ascii.isAlphanumeric(t[n]) or t[n] == '-')) : (n += 1) {}
-    const out = tag_name_buf[0..n];
+    while (n < t.len and n < buf.len and (std.ascii.isAlphanumeric(t[n]) or t[n] == '-')) : (n += 1) {}
+    const out = buf[0..n];
     for (out, 0..) |*ch, k| ch.* = std.ascii.toLower(t[k]);
     return out;
 }
@@ -220,7 +225,8 @@ fn findAttr(tag: []const u8, attr: []const u8) ?[]const u8 {
 
 const Entity = struct { decoded: []const u8, consumed: usize };
 
-fn decodeEntity(src: []const u8) ?Entity {
+/// `buf`：数字实体解码出的 UTF-8 放这里（调用方栈上，理由同 tagName）。
+fn decodeEntity(src: []const u8, buf: *[4]u8) ?Entity {
     const semi = std.mem.indexOfScalarPos(u8, src, 0, ';') orelse return null;
     if (semi == 0 or semi > 10) return null;
     const name = src[1..semi];
@@ -231,10 +237,8 @@ fn decodeEntity(src: []const u8) ?Entity {
             }
             break :blk std.fmt.parseInt(u21, name[1..], 10) catch return null;
         };
-        var buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &buf) catch return null;
-        entity_buf = buf; // 单线程工具路径；立刻被拷贝
-        return .{ .decoded = entity_buf[0..n], .consumed = semi + 1 };
+        const n = std.unicode.utf8Encode(cp, buf) catch return null;
+        return .{ .decoded = buf[0..n], .consumed = semi + 1 };
     }
     const table = [_]struct { n: []const u8, r: []const u8 }{
         .{ .n = "amp", .r = "&" },   .{ .n = "lt", .r = "<" },
@@ -250,8 +254,6 @@ fn decodeEntity(src: []const u8) ?Entity {
     }
     return null;
 }
-
-var entity_buf: [4]u8 = undefined;
 
 fn collapseNewlines(alloc: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
     var n: usize = 0;
@@ -331,4 +333,33 @@ test "convert: empty and tag-only input" {
     const md2 = try convert(a, "<br><br>");
     defer a.free(md2);
     try std.testing.expectEqualStrings("", md2);
+}
+
+test "convert is safe to run from several threads at once (2026-12-12)" {
+    // WebFetch 是并发安全的工具：这份转换会在多个工作线程上同时跑。此前
+    // 标签名与数字实体共用模块级的两块缓冲，线程之间会串。8 个线程各转
+    // 300 遍，每一遍都必须与单线程的结果逐字节相同。
+    const alloc = std.testing.allocator;
+    const doc = "<h2>Title&#20013;</h2><script>var x = '<p>no</p>';</script><p>A &amp; B &#169; &#x4e2d;</p><blockquote>q</blockquote><H3>x</H3>";
+    const want = try convert(alloc, doc);
+    defer alloc.free(want);
+    try std.testing.expect(std.mem.indexOf(u8, want, "中") != null);
+    try std.testing.expect(std.mem.indexOf(u8, want, "no</p>") == null); // script 整段跳过
+    const Worker = struct {
+        fn run(want_text: []const u8, html: []const u8, bad: *std.atomic.Value(u32)) void {
+            for (0..300) |_| {
+                const got = convert(alloc, html) catch {
+                    _ = bad.fetchAdd(1, .monotonic);
+                    return;
+                };
+                if (!std.mem.eql(u8, got, want_text)) _ = bad.fetchAdd(1, .monotonic);
+                alloc.free(got);
+            }
+        }
+    };
+    var bad = std.atomic.Value(u32).init(0);
+    var threads: [8]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ want, doc, &bad });
+    for (threads) |t| t.join();
+    try std.testing.expectEqual(@as(u32, 0), bad.load(.monotonic));
 }

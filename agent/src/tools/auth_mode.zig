@@ -3,8 +3,8 @@
 const std = @import("std");
 const registry = @import("registry.zig");
 const sanitization = @import("../util/sanitization.zig");
-const classifier = @import("classifier.zig");
 const glob_match = @import("../util/glob_match.zig");
+const logger = @import("../util/log.zig");
 
 // Re-export from registry
 pub const PermissionMode = registry.PermissionMode;
@@ -65,6 +65,8 @@ pub fn parseModeName(name: []const u8) ?PermissionMode {
     return null;
 }
 
+const classifier = @import("classifier.zig");
+
 /// Core permission pipeline — six-step check.
 /// Mirrors TS hasPermissionsToUseToolInner flow.
 pub fn checkToolPermission(
@@ -99,10 +101,29 @@ pub fn checkToolPermission(
         if (tool.matchesName(rule.tool_name)) {
             if (rule.content_pattern) |pattern| {
                 if (inputMatchesPatternAny(input, pattern)) {
-                    return .{ .ask = .{ .message = "asked by rule (pattern match)" } };
+                    // 用户显式配的 ask 规则：必须由用户答，auto 模式也不交给分类器。
+                    return .{ .ask = .{ .must_ask_user = true, .message = "asked by rule (pattern match)" } };
                 }
             } else {
-                return .{ .ask = .{ .message = "asked by rule" } };
+                return .{ .ask = .{ .must_ask_user = true, .message = "asked by rule" } };
+            }
+        }
+    }
+
+    // Step 1b'：带写权限的子代理派发（agent + write:true）——auto / default 下
+    // 一律问用户（2026-12-14，TODO P60 B5）。此前的行为是 auto 在 dispatch 侧
+    // 被降成 default、写操作落到 ask，而子代理没人可问 → 恒被拒：auto 模式下让
+    // 子代理建文件，它只会报告"权限不足"，主会话做同一件事却可以。现在：问
+    // 一次，用户批准（权限门里 y / a）后这一次派发的文件编辑放行（见
+    // agent_dispatch 的 write_granted）。accept_edits / bypass 本来就放行文件
+    // 编辑，不在这里问；plan 在下面按"写操作"拒绝；dont_ask 按"需要确认的
+    // 一律自动拒"。
+    if (ctx.mode == .auto or ctx.mode == .default) {
+        if (tool.matchesName("agent") and input == .object) {
+            if (input.object.get("write")) |wt| {
+                if (wt == .bool and wt.bool) {
+                    return .{ .ask = .{ .must_ask_user = true, .message = "subagent requests WRITE access — if you allow it, it can read and write files in this project for this dispatch (shell commands and other confirm-tier operations stay denied). Its file changes are NOT snapshotted: /rewind cannot undo them" } };
+                }
             }
         }
     }
@@ -146,7 +167,11 @@ pub fn checkToolPermission(
             // commands always fall through: "non-destructive" Bash cannot
             // be audited by substring heuristics (P28).
             if (tool.isReadOnly(input)) return .allow;
-            if (!tool.isDestructive(input) and !tool.matchesName("Bash")) return .allow;
+            if (!tool.isDestructive(input) and !tool.matchesName("Bash")) {
+                // edits_only（用户只批准了"让子代理改文件"）：只放行文件写 / 编辑，
+                // MCP 等其它非只读工具不跟着放行。
+                if (!ctx.edits_only or registry.isFileModifyingToolName(tool.name)) return .allow;
+            }
             // Everything else still needs approval (or an explicit allow rule)
         },
         .dont_ask => {
@@ -173,19 +198,12 @@ pub fn checkToolPermission(
             // (Same matching semantics as Step 2b, chain-segment fail-closed.)
             if (allowRulesMatch(ctx.allow_rules, tool, input)) return .allow;
 
-            // LLM-augmented classifier for auto mode
-            if (ctx.provider) |prov| {
-                if (ctx.allocator) |alloc| {
-                    var llm_classifier = classifier.LLMClassifier.init(alloc, prov, ctx.model_name);
-                    const result = llm_classifier.classify(tool, input) catch
-                        return .{ .ask = .{ .message = "classification failed" } };
-                    switch (result) {
-                        .allow => return .allow,
-                        .block => |b| return .{ .deny = .{ .message = b.reason } },
-                    }
-                }
-            }
-            // No LLM available, fall through to rule-based default
+            // 灰区（非破坏性写）在 auto 下的裁决由**交互的权限门**做
+            // （turn/ask.zig：交给 LLM 分类器，分类器失败就问用户）。
+            // 这里不调模型（2026-12-14，TODO P60 B1）：checkToolPermission 也在
+            // 工具线程 / 无头路径上被调用，那里没有分类器可问；而此前这里
+            // 自己调一次、失败放行（fail-open），是同一个决策的第二份实现。
+            // 落到下面的 allow 规则，再落到 ask（无头 = 拒绝）。
         },
     }
 
@@ -199,6 +217,26 @@ pub fn checkToolPermission(
 
     // Step 3: Default to ask
     return .{ .ask = .{ .message = "permission required" } };
+}
+
+/// 无头环境的 auto 裁决（`ziv -p`）：checkToolPermission 给出 ask、而现场没有
+/// 用户可问时调用。有分类模型就问它；**分类器失败即拒**（此前是放行：
+/// 2026-12-14，TODO P60 B1）——没人能在场兜底的时候，"没拿到裁决"不等于"安全"。
+pub fn classifyHeadless(tool: *const registry.ToolDefinition, input: std.json.Value, ctx: *const PermissionContext) PermissionDecision {
+    const prov = ctx.provider orelse return .{ .deny = .{ .message = "auto mode: this call needs confirmation and nobody can answer in a non-interactive run; add an allow rule, or run ziv interactively" } };
+    const alloc = ctx.allocator orelse return .{ .deny = .{ .message = "auto mode: classifier unavailable (non-interactive)" } };
+    var lc = classifier.LLMClassifier.init(alloc, prov, ctx.model_name);
+    // 裁决只要一个词：按辅助调用口径一律 low（思考型模型不带它会把 50 的
+    // 输出上限全烧在思考上、正文为空——那就成了"分类器失败"）。
+    lc.effort = .low;
+    const result = lc.classify(tool, input) catch |e| {
+        logger.warning("classifier(auto, headless): {s} — classifier failed ({s}), denied (nobody can confirm)", .{ tool.name, @errorName(e) });
+        return .{ .deny = .{ .message = "auto mode: the safety classifier failed and nobody can confirm in a non-interactive run" } };
+    };
+    return switch (result) {
+        .allow => .allow,
+        .block => |b| .{ .deny = .{ .message = b.reason } },
+    };
 }
 
 /// Allow-rule matching shared by Step 2a (auto, explicit grants outrank the
@@ -386,6 +424,7 @@ fn hasProtectedPathInput(input: std.json.Value) bool {
 
     if (sanitization.isGitPath(path_str)) return true;
     if (sanitization.isClaudePath(path_str)) return true;
+    if (sanitization.isZivSettingsPath(path_str)) return true;
     if (sanitization.isProtectedPath(path_str)) return true;
     return false;
 }
@@ -784,4 +823,103 @@ test "parseModeName: full names, hyphen/slash variants, case-insensitive; junk r
     try std.testing.expect(parseModeName("--help") == null);
     try std.testing.expect(parseModeName("") == null);
     try std.testing.expect(parseModeName("yolo") == null);
+}
+
+test "a write-enabled subagent dispatch asks the user in auto/default and is granted per dispatch (2026-12-14)" {
+    var agent_tool = registry.bash_tool;
+    agent_tool.name = "agent";
+    var input: std.json.ObjectMap = .empty;
+    defer input.deinit(std.testing.allocator);
+    try input.put(std.testing.allocator, "write", .{ .bool = true });
+    const ctx = PermissionContext{ .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{}, .mode = .default };
+    const d = checkToolPermission(&agent_tool, .{ .object = input }, &ctx);
+    try std.testing.expect(d == .ask);
+    try std.testing.expect(std.mem.indexOf(u8, d.ask.message, "WRITE access") != null);
+    try std.testing.expect(d.ask.must_ask_user); // auto 的权限门不把它交给分类器
+    // auto 同样问；accept_edits / bypass 本来就放行文件编辑，不问。
+    const auto_ctx = PermissionContext{ .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{}, .mode = .auto };
+    try std.testing.expect(checkToolPermission(&agent_tool, .{ .object = input }, &auto_ctx) == .ask);
+    const edits_ctx = PermissionContext{ .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{}, .mode = .accept_edits };
+    try std.testing.expect(checkToolPermission(&agent_tool, .{ .object = input }, &edits_ctx) == .allow);
+    // 只读派发（没有 write）不走这条规则。
+    var ro: std.json.ObjectMap = .empty;
+    defer ro.deinit(std.testing.allocator);
+    try ro.put(std.testing.allocator, "write", .{ .bool = false });
+    const ro_ctx = PermissionContext{ .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{}, .mode = .accept_edits };
+    try std.testing.expect(checkToolPermission(&agent_tool, .{ .object = ro }, &ro_ctx) == .allow);
+}
+
+test "headless auto: no classifier available means deny, not allow (2026-12-14)" {
+    const ctx = PermissionContext{ .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{}, .mode = .auto }; // 没有 provider / allocator
+    var input: std.json.ObjectMap = .empty;
+    defer input.deinit(std.testing.allocator);
+    try input.put(std.testing.allocator, "path", .{ .string = "notes.txt" });
+    const d = classifyHeadless(&registry.file_write_tool, .{ .object = input }, &ctx);
+    try std.testing.expect(d == .deny);
+    try std.testing.expect(std.mem.indexOf(u8, d.deny.message, "non-interactive") != null);
+}
+
+test "a granted write dispatch lets the subagent edit files only — not every non-read-only tool (2026-12-14)" {
+    var other = registry.file_write_tool;
+    other.name = "mcp__tapd__send_message"; // 非只读、非破坏性、不叫 Bash：MCP 工具的形态
+    var input: std.json.ObjectMap = .empty;
+    defer input.deinit(std.testing.allocator);
+    try input.put(std.testing.allocator, "path", .{ .string = "notes.txt" });
+    // 主会话自己选的 accept_edits：照旧放行。
+    const plain = PermissionContext{ .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{}, .mode = .accept_edits };
+    try std.testing.expect(checkToolPermission(&other, .{ .object = input }, &plain) == .allow);
+    // 用户只批准了"让子代理改文件"（edits_only）：MCP 工具落到 ask（无头 = 拒）……
+    const granted = PermissionContext{ .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{}, .mode = .accept_edits, .edits_only = true };
+    try std.testing.expect(checkToolPermission(&other, .{ .object = input }, &granted) == .ask);
+    // ……文件写 / 编辑放行。
+    try std.testing.expect(checkToolPermission(&registry.file_write_tool, .{ .object = input }, &granted) == .allow);
+    try std.testing.expect(checkToolPermission(&registry.file_edit_tool, .{ .object = input }, &granted) == .allow);
+}
+
+test "ziv's own settings files and relative .git paths are protected: writing them asks (2026-12-14)" {
+    const ctx = PermissionContext{ .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{}, .mode = .accept_edits };
+    for ([_][]const u8{ ".ziv/settings.local.json", ".ziv/settings.json", "/home/u/proj/.ziv/settings.json", ".git/hooks/pre-commit", ".claude/settings.json" }) |path| {
+        var input: std.json.ObjectMap = .empty;
+        defer input.deinit(std.testing.allocator);
+        try input.put(std.testing.allocator, "path", .{ .string = path });
+        try input.put(std.testing.allocator, "content", .{ .string = "x" });
+        const d = checkToolPermission(&registry.file_write_tool, .{ .object = input }, &ctx);
+        if (d != .ask) {
+            std.debug.print("not protected: {s} -> {s}\n", .{ path, @tagName(d) });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // 普通文件照常放行。
+    var ok_input: std.json.ObjectMap = .empty;
+    defer ok_input.deinit(std.testing.allocator);
+    try ok_input.put(std.testing.allocator, "path", .{ .string = "src/main.zig" });
+    try ok_input.put(std.testing.allocator, "content", .{ .string = "x" });
+    try std.testing.expect(checkToolPermission(&registry.file_write_tool, .{ .object = ok_input }, &ctx) == .allow);
+}
+
+test "the user's own ask rules must be answered by the user (auto mode does not hand them to the classifier) (2026-12-14)" {
+    const rules = [_]registry.PermissionRule{.{ .source = .user_settings, .behavior = .ask, .tool_name = "Bash", .content_pattern = "git push*" }};
+    const ctx = PermissionContext{ .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &rules, .mode = .auto };
+    var input: std.json.ObjectMap = .empty;
+    defer input.deinit(std.testing.allocator);
+    try input.put(std.testing.allocator, "command", .{ .string = "git push origin main" });
+    const d = checkToolPermission(&registry.bash_tool, .{ .object = input }, &ctx);
+    try std.testing.expect(d == .ask);
+    try std.testing.expect(d.ask.must_ask_user);
+}
+
+test "Bash read-only: find -exec / -delete and env <command> are not reads (2026-12-14)" {
+    const check = struct {
+        fn f(cmd: []const u8) bool {
+            var m: std.json.ObjectMap = .empty;
+            defer m.deinit(std.testing.allocator);
+            m.put(std.testing.allocator, "command", .{ .string = cmd }) catch unreachable;
+            return registry.bash_tool.isReadOnly(.{ .object = m });
+        }
+    }.f;
+    try std.testing.expect(check("find . -name '*.zig'"));
+    try std.testing.expect(check("env"));
+    try std.testing.expect(!check("find . -name x -exec rm {} +"));
+    try std.testing.expect(!check("find . -delete"));
+    try std.testing.expect(!check("env rm -rf src"));
 }

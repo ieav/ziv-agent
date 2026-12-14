@@ -40,6 +40,9 @@ pub const PermissionDecision = union(enum) {
     },
     ask: struct {
         message: []const u8,
+        /// 这一问必须由**用户**来答：auto 模式的权限门不把它交给 LLM 分类器
+        /// （2026-12-14，TODO P60 B5——带写权限的子代理派发）。
+        must_ask_user: bool = false,
     },
 };
 
@@ -76,6 +79,12 @@ pub const PermissionContext = struct {
     /// so switching models re-judges instead of replaying the old model's
     /// decisions.
     model_name: []const u8 = "",
+    /// 用户只为"让子代理改文件"点过头（agent(write:true) 的批准，2026-12-14）：
+    /// accept_edits 分支放行的**只有文件写 / 编辑工具**，别的非只读工具（MCP
+    /// 等）照常落到 allow 规则、再落到 ask（无头 = 拒）。主会话自己选的
+    /// accept_edits 不受影响（审查发现：批准"改文件"却把 MCP 工具整体给了
+    /// 子代理，与承诺文案不符）。
+    edits_only: bool = false,
 };
 
 // ──── Enhanced ToolDefinition ────
@@ -370,6 +379,15 @@ fn bashIsReadOnly(input: std.json.Value) bool {
             }
         }
         if (!ok) return false;
+        // `find -exec / -ok / -delete / -fprint*` 会执行命令、删文件、写文件；
+        // `env` 带参数就是"运行另一条命令"（`env rm -rf src`）。只读的是不带
+        // 这些的形态（2026-12-14 审查：按首词判只读的漏洞）。
+        if (std.mem.eql(u8, verb, "find")) {
+            for ([_][]const u8{ "-exec", "-ok", "-delete", "-fprint", "-fprintf" }) |flag| {
+                if (std.mem.indexOf(u8, seg, flag) != null) return false;
+            }
+        }
+        if (std.mem.eql(u8, verb, "env") and seg.len > verb_end) return false;
         if (std.mem.eql(u8, verb, "git")) {
             // git write subcommands are not read-only
             const git_write_subs = [_][]const u8{ "push", "pull", "commit", "reset", "checkout", "merge", "rebase", "clean", "add", "rm", "mv", "stash" };
@@ -414,7 +432,7 @@ pub const bash_tool: ToolDefinition = .{
     .name = "Bash",
     .description = "Execute a shell command and return its output. To wait for a long process or poll, use run_in_background and short checks instead of idling — bare foreground sleeps over 20s are rejected",
     .input_schema =
-    \\{"type":"object","properties":{"command":{"type":"string","description":"The command to execute"},"timeout":{"type":"integer","description":"Timeout in seconds (default 30, max 300; 0 = unlimited; ignored when run_in_background)"},"run_in_background":{"type":"boolean","description":"Run detached and return immediately with a task id (watch/dev-server/long builds). View or stop via /tasks; output lands in .ziv/tasks/<id>.log"},"working_directory":{"type":"string","description":"Directory to run the command in, as a real path. Omit it to run in the current project directory (do not pass the literal word cwd)"}},"required":["command"]}
+    \\{"type":"object","properties":{"command":{"type":"string","description":"The command to execute"},"timeout":{"type":"integer","description":"Timeout in seconds (default 30, max 300; 0 = unlimited; ignored when run_in_background)"},"run_in_background":{"type":"boolean","description":"Run detached and return immediately with a task id (watch/dev-server/long builds). View or stop via /tasks; output lands in .ziv/tasks/<id>.log under the project root"},"working_directory":{"type":"string","description":"Directory to run the command in, as a real path. Omit it to run in the current project directory (do not pass the literal word cwd)"}},"required":["command"]}
     ,
     .execute_fn = @import("bash.zig").execute,
     .is_read_only = false,

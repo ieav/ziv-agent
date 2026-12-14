@@ -14,6 +14,7 @@ const wincompat = @import("../util/wincompat.zig");
 const util_time = @import("../util/time.zig");
 const cleanup = @import("../util/cleanup.zig");
 const system_dirs = @import("../util/system_dirs.zig");
+const zivroot = @import("../util/zivroot.zig");
 
 pub const N: usize = 8;
 /// 与前台 Bash OUTPUT_LIMIT 同口径：跑飞的生产者（yes）不能 OOM 我们。
@@ -78,7 +79,12 @@ pub fn start(
 ) !u32 {
     ensureCleanup();
     const id = next_id.fetchAdd(1, .monotonic);
-    const path = try alloc.print(".ziv/tasks/{d}.log", .{id});
+    // 项目根锚定（2026-12-12，P49 D17）：此前是 cwd 相对的字面量
+    // ".ziv/tasks/<id>.log"——子目录会话把日志落在 sub/.ziv/tasks/，并因此在
+    // 子目录里造出一个新的 .ziv；此后就近锚定，与项目根的记忆 / 会话 / 索引
+    // 静默分家。现在和别的存储一样走 zivroot。
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try alloc.print("{s}/{d}.log", .{ zivroot.sub(&dir_buf, "tasks"), id });
     errdefer alloc.free(path);
 
     const t = try alloc.create(Task);
@@ -212,7 +218,8 @@ fn waiter(ctx: WaiterCtx) void {
         if (captured.len > 0) body.appendSlice(t.alloc, captured) catch {};
         if (t.truncated) body.appendSlice(t.alloc, "\n[ziv] 输出超过 256 KiB 捕获上限，已截断\n") catch {};
         if (body.items.len > 0) {
-            system_dirs.ensureDir(".ziv/tasks", t.io) catch {};
+            var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            system_dirs.ensureDir(zivroot.sub(&dir_buf, "tasks"), t.io) catch {};
             std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = t.output_path, .data = body.items }) catch {};
         }
         t.exit_code = status;
@@ -316,10 +323,9 @@ pub fn previewOf(alloc: std.mem.Allocator, io: std.Io, id: u32) ?[]u8 {
     if (!done) return tail_copy;
     const p = path_copy orelse return null;
     defer alloc.free(p);
-    const full = std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(TAIL_CAP * 2)) catch {
-        alloc.free(p);
-        return null;
-    };
+    // 读不出来：`p` 由上面的 defer 释放——这里不能再释放一次（审查发现的
+    // 双重释放：任务已完成但日志文件不在时，/tasks 的预览读文件失败即崩）。
+    const full = std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(TAIL_CAP * 2)) catch return null;
     const from = if (full.len > TAIL_CAP * 2) full.len - TAIL_CAP * 2 else 0;
     if (from == 0) return full;
     const out = alloc.dupe(u8, full[from..]) catch {
@@ -387,7 +393,10 @@ test "a finished background task completes without the 1s pump grace" {
     defer io_state.deinit();
     const io = io_state.io();
 
-    // Run in a scratch cwd: the task log lands in .ziv/tasks/ relative to it.
+    // Run in a scratch cwd: the task log lands in <scratch>/.ziv/tasks/. 锚点要
+    // 重新解析一次——日志路径走 zivroot（项目根锚定），而同一个测试进程里先前
+    // 的测试可能已经把根解析到了真实仓库：不重解析的话这份测试日志会落进
+    // 真实项目的 .ziv/tasks/，且不随 scratch 一起清理（审查发现）。
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const saved_len = std.process.currentPath(io, &cwd_buf) catch return error.TestUnexpectedResult;
     const saved = try a.dupe(u8, cwd_buf[0..saved_len]);
@@ -395,6 +404,7 @@ test "a finished background task completes without the 1s pump grace" {
     const scratch = std.mem.print(&cwd_buf, "/tmp/ziv_bgtest_{d}", .{util_time.nowMillis()}) catch return error.TestUnexpectedResult;
     std.Io.Dir.cwd().createDirPath(io, scratch) catch return error.TestUnexpectedResult;
     std.process.setCurrentPath(io, scratch) catch return error.TestUnexpectedResult;
+    zivroot.init(io);
     var restored = false;
     defer if (!restored) {
         std.process.setCurrentPath(io, saved) catch {};
@@ -445,5 +455,6 @@ test "a finished background task completes without the 1s pump grace" {
     // completed slot; its log file lives in scratch — remove the dir last).
     std.process.setCurrentPath(io, saved) catch {};
     restored = true;
+    zivroot.init(io); // 锚点跟着 cwd 回来，不给后面的测试留一个已删除的根
     std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
 }

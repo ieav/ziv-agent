@@ -131,6 +131,11 @@ pub const ReplCtx = struct {
     sessions: ?*session_store_mod.SessionStore,
     window_errors: *u32,
     prompt: []const u8,
+    /// 配置损坏后被迫只读（TODO P60 B6）：为真时活权限门停在 plan，/mode 与
+    /// /config 的"把设置同步到活变量"不做——除非用户真的改了模式（那时清零）。
+    /// 审查发现：此前打开 /config 或 /mode 选择器后按 Esc、什么都没改，也会
+    /// 把只读解除。
+    forced_readonly: *bool,
 };
 
 /// 输出风格切换的单一实现（/style 命令与 Ctrl+T 快捷键共用）：写
@@ -150,6 +155,11 @@ pub fn applyOutputStyle(
 ) !void {
     switcher.settings.output_style = try alloc.dupe(u8, next_style);
     config_mod.saveSettings(&switcher.settings, alloc, io) catch {};
+    // 保存之后刷新热重载基线（2026-12-12，P49 C16）：7 处 saveSettings 调用点
+    // 里只有这里漏了。不刷新的话，下一个提示符指纹对不上 → 一次假的
+    // "settings reloaded"，顺带把 /model <名>（只改运行时、不落盘）切过去的
+    // 模型回卷成默认。pty S75 锁定。
+    repl_mod.settings_fp_baseline = config_mod.settingsFingerprint(alloc, io);
     repl_mod.reapplySystemPromptIfNeeded(applied_prompt_setting, applied_output_style, sys_prompt_owned, sys_prompt, history, alloc, switcher.settings.system_prompt, next_style);
 }
 
@@ -859,6 +869,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             if (arg.len == 0) {
                 try std.Io.Writer.writeAll(ctx.w, "  用法：/mode <模式名>（不带参数：打开选择器）\n  可选：default | plan | auto | accept_edits | dont_ask | bypass\n\n");
             } else if (auth.parseModeName(arg)) |m| {
+                ctx.forced_readonly.* = false; // 用户显式选择
                 ctx.current_mode.* = m;
                 ctx.switcher.settings.permission_mode = m;
                 config_mod.saveSettings(&ctx.switcher.settings, allocator, ctx.io) catch {};
@@ -875,14 +886,19 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // 目标档，多按一次滑进 bypass（2026-11-21 事故）。管道 / 脚本里
             // 没有方向键，保留轮换。
             if (menu.isTty()) {
-                try config_menu.runModePicker(ctx.w, ctx.r, ctx.file_writer, ctx.switcher, allocator, ctx.io);
+                const before = ctx.switcher.settings.permission_mode;
+                const effective: ?auth.PermissionMode = if (ctx.forced_readonly.*) .plan else null;
+                try config_menu.runModePicker(ctx.w, ctx.r, ctx.file_writer, ctx.switcher, allocator, ctx.io, effective);
                 // 菜单只改 settings；活权限门读的是 current_mode——与 /config
                 // 分支出口同一行同步，否则选了不生效、重启才跟上。
-                ctx.current_mode.* = ctx.switcher.settings.permission_mode;
+                // 被迫只读的会话：用户真的选了一档才解除；按 Esc 什么都没改就保持 plan。
+                if (ctx.switcher.settings.permission_mode != before) ctx.forced_readonly.* = false;
+                if (!ctx.forced_readonly.*) ctx.current_mode.* = ctx.switcher.settings.permission_mode;
                 try std.Io.File.Writer.flush(ctx.file_writer);
                 return .handled;
             }
             // Cycle permission mode
+            ctx.forced_readonly.* = false; // 用户显式选择
             ctx.current_mode.* = auth.nextMode(ctx.current_mode.*);
             // Persist the mode choice — it was runtime-only before, so
             // every restart silently fell back to the configured mode.
@@ -952,11 +968,16 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/config")) {
-            try config_menu.runConfigMenu(ctx.w, ctx.r, ctx.file_writer, ctx.switcher, allocator, ctx.io);
+            const mode_before = ctx.switcher.settings.permission_mode;
+            const effective: ?auth.PermissionMode = if (ctx.forced_readonly.*) .plan else null;
+            try config_menu.runConfigMenu(ctx.w, ctx.r, ctx.file_writer, ctx.switcher, allocator, ctx.io, effective);
             // The live permission gate reads `current_mode`, which the
             // menu never touched — without this resync a mode picked in
             // /config never reached the gate until restart.
-            ctx.current_mode.* = ctx.switcher.settings.permission_mode;
+            // 被迫只读的会话：只有用户在菜单里真的改了权限模式才解除（看一眼就
+            // 按 Esc 不算）。
+            if (ctx.switcher.settings.permission_mode != mode_before) ctx.forced_readonly.* = false;
+            if (!ctx.forced_readonly.*) ctx.current_mode.* = ctx.switcher.settings.permission_mode;
             // A changed system prompt must reach the baked history[0]
             // this session, not after the next restart.
             repl_mod.reapplySystemPromptIfNeeded(ctx.applied_prompt_setting, ctx.applied_output_style, ctx.sys_prompt_owned, ctx.sys_prompt, ctx.history, allocator, ctx.switcher.settings.system_prompt, ctx.switcher.settings.output_style);
@@ -967,7 +988,8 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // 通配 "/compact " 之前——旧顺序里 focus=="phi" 直接 return，
             // 这个分支永不可达，敲 /compact phi 什么也不发生（而所有失败
             // 提示都指向它）。
-            try turn_history.compactHistoryPhi(ctx.history, allocator, ctx.w, ctx.log, ctx.facts_block);
+            // （PreCompact 钩子在 compactHistoryPhi 里触发：没什么可压就不触发。）
+            try turn_history.compactHistoryPhi(ctx.history, allocator, ctx.io, ctx.w, ctx.log, ctx.facts_block);
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.eql(u8, input, "/compact") or std.mem.startsWith(u8, input, "/compact ")) {
@@ -1538,6 +1560,8 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             };
             if (std.meta.stringToEnum(auth.PermissionMode, meta.permission_mode)) |m2| {
                 ctx.current_mode.* = m2;
+                // 恢复出来的会话带着它自己的模式：这是用户的显式动作。
+                ctx.forced_readonly.* = false;
             }
             // persisted = DB row count (NOT appended count — the skipped
             // system row still occupies seq 0): the next flush must insert
@@ -1792,7 +1816,8 @@ fn printBgPreview(w: *std.Io.Writer, alloc: std.mem.Allocator, io: std.Io, id: u
     var n: usize = 0;
     while (it.next()) |ln| {
         if (n >= 30) {
-            std.Io.Writer.print(w, "  …（预览 30 行为帽，全文见 .ziv/tasks/{d}.log）\n", .{id}) catch {};
+            var task_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            std.Io.Writer.print(w, "  …（预览 30 行为帽，全文见 {s}/{d}.log）\n", .{ zivroot.sub(&task_dir_buf, "tasks"), id }) catch {};
             break;
         }
         std.Io.Writer.print(w, "  {s}\n", .{ln}) catch {};

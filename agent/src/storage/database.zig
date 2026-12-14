@@ -370,6 +370,50 @@ test "Database init and migration" {
     try std.testing.expect(try db.checkIntegrity());
 }
 
+test "two connections used from two threads at once stay intact (2026-12-14)" {
+    // ziv 的真实形状：工具线程在写代码索引的库，主线程同时在跑定时任务读写
+    // 记忆的库——两个连接、两个库文件、两个线程。sqlite 按 THREADSAFE=2 编译
+    // （此前是 0：任何两个线程同时调 sqlite 都可能损坏全局状态）。
+    const alloc = std.testing.allocator;
+    const stamp = time_mod.nowMillis();
+    var pb1: [256]u8 = undefined;
+    var pb2: [256]u8 = undefined;
+    const p1 = try std.mem.print(&pb1, "/tmp/zage_mt_{d}_{d}_a.db", .{ wincompat.pid(), stamp });
+    const p2 = try std.mem.print(&pb2, "/tmp/zage_mt_{d}_{d}_b.db", .{ wincompat.pid(), stamp });
+    defer _ = fs_ops.deleteFile(p1);
+    defer _ = fs_ops.deleteFile(p2);
+    var db1 = try Database.init(alloc, p1);
+    defer db1.deinit();
+    var db2 = try Database.init(alloc, p2);
+    defer db2.deinit();
+    for ([_]*Database{ &db1, &db2 }) |db| try db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+
+    const W = struct {
+        fn run(db: *Database, tag: u8) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            for (0..600) |i| {
+                const q = arena.allocator().print("INSERT INTO t (v) VALUES ('{c}{d}')", .{ tag, i }) catch return;
+                db.exec(q) catch return;
+                _ = arena.reset(.retain_capacity);
+            }
+        }
+    };
+    const t = try std.Thread.spawn(.{}, W.run, .{ &db2, @as(u8, 'b') });
+    W.run(&db1, 'a');
+    t.join();
+
+    for ([_]*Database{ &db1, &db2 }) |db| {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        var st = try Statement.prepare(arena.allocator(), db, "SELECT COUNT(*) FROM t");
+        defer st.finalize();
+        try std.testing.expect(try st.step());
+        try std.testing.expectEqual(@as(i64, 600), st.columnInt64(0));
+        try std.testing.expect(try db.checkIntegrity());
+    }
+}
+
 test "runMigrations dedupes graph: remaps edges, keeps relations, enforces unique" {
     const alloc = std.testing.allocator;
     var path_buf: [128]u8 = undefined;

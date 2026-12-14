@@ -1289,7 +1289,7 @@ pub const ApplyCounts = struct { stored: usize = 0, merged: usize = 0, write_fai
 
 /// Store an LLM extraction (facts + graph). Split out so the bounded
 /// exit path can run the LLM call off-thread and apply on the main thread
-/// (sqlite is THREADSAFE=0 — DB writes never leave main).
+/// (sqlite is THREADSAFE=2 — DB writes never leave main).
 fn applyLlmExtraction(mem: *memory_mod.MemorySystem, kg: ?*knowledge_graph.KnowledgeGraph, bus: ?*task_mod.EventBus, w: *std.Io.Writer, out_in: LlmExtraction) !ApplyCounts {
     var out = out_in; // mutable copy: deinit needs *Self
     defer out.deinit(mem.allocator);
@@ -2342,7 +2342,7 @@ pub fn retrieveRelated(
 //   反思的质量门（需要 LLM）也被跳过 → 罐头洞察未过门入库（污染）。
 // 新架构：退出只做毫秒级动作（启发式 + 转录落盘）；LLM 提取移交下次
 //   启动的分离线程；结果经文件交接（*.reply），主线程在提示符循环收
-//   回并落库（sqlite THREADSAFE=0，DB 写永不出主线程）。
+//   回并落库（sqlite THREADSAFE=2，DB 写永不出主线程）。
 
 /// 锚点下的 pending_extract 目录（zivroot 迁移：原为模块常量字符串，
 /// 4 处使用点改经此函数以继承项目根）。
@@ -3569,7 +3569,7 @@ pub fn reapAbandonedExtractions(alloc: std.mem.Allocator) void {
 }
 
 /// 有界退出提取：主线程等 ≤ deadline——LLM 完成 → 主线程落库（sqlite
-/// THREADSAFE=0，DB 写永不出主线程）；超时/失败 → 关键词启发式兜底。
+/// THREADSAFE=2，DB 写永不出主线程）；超时/失败 → 关键词启发式兜底。
 /// cfg 所有权移入 slot：成功/失败由主线程 deinit，超时的登记后被弃表、
 /// 线程收尾后由提示符循环回收。
 /// `signals`：会话信号段（sessionSignalsText；没有就传 ""），接在转录末尾——

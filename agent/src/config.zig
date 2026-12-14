@@ -12,6 +12,8 @@ const zivroot = @import("util/zivroot.zig");
 const rule_parser = @import("tools/rule_parser.zig");
 const hooks_mod = @import("hooks/hooks.zig");
 const effort_mod = @import("llm/effort.zig");
+const logger = @import("util/log.zig");
+const time_mod = @import("util/time.zig");
 
 pub const SettingSource = enum {
     user_settings,
@@ -129,9 +131,100 @@ pub const Settings = struct {
     };
 };
 
+/// 损坏的配置文件（2026-12-14，TODO P60 B6）。此前读不出来 / 解析不了的
+/// settings 文件被**静默整份忽略**——里面配的拒绝规则、询问规则、钩子全部不
+/// 生效，而且没有任何提示：手改配置少个逗ma，下次启动以为规则还在。
+pub const BrokenKind = enum { unreadable, too_large, invalid_json };
+
+pub const BrokenFile = struct {
+    kind: BrokenKind,
+    /// 模块级缓冲里的拷贝；下一次 loadSettings 之前有效。
+    path: []const u8,
+};
+
+var broken_bufs: [3][std.fs.max_path_bytes]u8 = undefined;
+var broken_files: [3]BrokenFile = undefined;
+var broken_n: usize = 0;
+
+fn noteBroken(kind: BrokenKind, path: []const u8) void {
+    if (broken_n == broken_files.len) return;
+    if (path.len > broken_bufs[broken_n].len) return;
+    @memcpy(broken_bufs[broken_n][0..path.len], path);
+    broken_files[broken_n] = .{ .kind = kind, .path = broken_bufs[broken_n][0..path.len] };
+    broken_n += 1;
+}
+
+/// 最近一次 loadSettings 遇到的损坏文件（没有就是空切片）。
+pub fn brokenSettingsFiles() []const BrokenFile {
+    return broken_files[0..broken_n];
+}
+
+pub fn brokenKindLabel(kind: BrokenKind) []const u8 {
+    return switch (kind) {
+        .unreadable => "读不出来",
+        .too_large => "超过 1 MiB 上限",
+        .invalid_json => "不是合法的 JSON",
+    };
+}
+
+/// 把损坏的配置文件挪成 `<原文件名>.broken`（已有同名备份则覆盖），返回挪了
+/// 几份。挪走之后：这份坏配置不会再被任何一次加载读到，用户照原样重建即可，
+/// 原文留在 .broken 里等着对照。挪不动的（目录只读）留在原地，下次启动还会报。
+/// 刚被改动过（这段时间之内）的坏文件不挪：可能正被外部工具写到一半——ziv
+/// 自己的写是原子的，`shell 重定向 > file`、`jq > file` 这类不是（审查发现：
+/// 定时的 `ziv -p` 恰好在截断窗口里读到半截文件，把它挪走，写入方继续往
+/// 已改名的 inode 里写，settings.json 从此消失）。单测把它调成 0。
+pub var quarantine_fresh_ms: i64 = 2000;
+
+fn fileAgeMs(io: std.Io, path: []const u8) ?i64 {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    const mtime_ms: i64 = @intCast(@divTrunc(st.mtime.nanoseconds, 1_000_000));
+    return time_mod.nowMillis() - mtime_ms;
+}
+
+pub fn quarantineBrokenSettings(allocator: std.mem.Allocator, io: std.Io) usize {
+    var moved: usize = 0;
+    for (brokenSettingsFiles()) |bf| {
+        // 读不出来的不挪：内容可能完好，只是此刻读不到（权限、网络家目录、
+        // 瞬时 I/O）——挪走一份好配置比留着更糟。它还在原地，下次启动照样报。
+        if (bf.kind == .unreadable) {
+            logger.warning("settings: {s} cannot be read right now ({s}) — left in place; nothing from it is in effect", .{ bf.path, brokenKindLabel(bf.kind) });
+            continue;
+        }
+        if (fileAgeMs(io, bf.path)) |age| {
+            if (age < quarantine_fresh_ms) {
+                logger.warning("settings: {s} is broken ({s}) but was modified {d}ms ago — left in place (it may still be being written); nothing from it is in effect", .{ bf.path, brokenKindLabel(bf.kind), age });
+                continue;
+            }
+        }
+        const backup = backupName(allocator, io, bf.path) orelse continue;
+        defer allocator.free(backup);
+        std.Io.Dir.cwd().rename(bf.path, std.Io.Dir.cwd(), backup, io) catch {
+            logger.warning("settings: {s} is broken ({s}) and could not be moved to {s}", .{ bf.path, brokenKindLabel(bf.kind), backup });
+            continue;
+        };
+        moved += 1;
+        logger.warning("settings: {s} is broken ({s}) — moved to {s}; nothing from it is in effect", .{ bf.path, brokenKindLabel(bf.kind), backup });
+    }
+    broken_n = 0;
+    return moved;
+}
+
+/// `<文件名>.broken`；已经有了就带时间后缀（上一次事故的原文不该被这一次
+/// 盖掉——审查发现）。
+fn backupName(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
+    const plain = allocator.print("{s}.broken", .{path}) catch return null;
+    if (std.Io.Dir.cwd().statFile(io, plain, .{})) |_| {
+        allocator.free(plain);
+        return allocator.print("{s}.broken-{d}", .{ path, time_mod.nowMillis() }) catch null;
+    } else |_| {}
+    return plain;
+}
+
 /// Load settings from all sources, merged in priority order.
 pub fn loadSettings(allocator: std.mem.Allocator, io: std.Io) !Settings {
     var settings = Settings{};
+    broken_n = 0;
 
     // Load from each source in order (later overrides earlier)
     loadFromUserSettings(&settings, allocator, io) catch {};
@@ -217,12 +310,25 @@ fn loadFromLocalSettings(settings: *Settings, allocator: std.mem.Allocator, io: 
 }
 
 fn loadJsonIntoSettings(settings: *Settings, allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
-    const contents = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, allocator, std.Io.Limit.limited(1024 * 1024)) catch return;
+    const contents = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, allocator, std.Io.Limit.limited(1024 * 1024)) catch |e| {
+        // 文件不存在（含父目录不存在）是常态；其余的读失败要留痕。
+        if (e != error.FileNotFound and e != error.NotDir and e != error.OutOfMemory) {
+            noteBroken(if (e == error.StreamTooLong) .too_large else .unreadable, path);
+        }
+        return;
+    };
     defer allocator.free(contents);
 
-    const parsed = json_helpers.parse(allocator, contents) catch return;
+    const parsed = json_helpers.parse(allocator, contents) catch {
+        noteBroken(.invalid_json, path);
+        return;
+    };
     defer parsed.deinit();
     const value = parsed.value;
+    if (value != .object) {
+        noteBroken(.invalid_json, path); // 合法 JSON 但不是对象（数组 / 字符串）：同样一份配置都没读进去
+        return;
+    }
 
     // NOTE: every string assigned below must be duped — slices into `parsed`
     // dangle after this function returns (the DOM is freed by defer above).
@@ -312,6 +418,12 @@ fn loadJsonIntoSettings(settings: *Settings, allocator: std.mem.Allocator, io: s
         if (json_helpers.getString(keys, "anthropic")) |k| settings.api_keys.anthropic = try allocator.dupe(u8, k);
         if (json_helpers.getString(keys, "anthropic_base_url")) |u| settings.api_keys.anthropic_base_url = try allocator.dupe(u8, u);
         if (json_helpers.getString(keys, "brave")) |k| settings.api_keys.brave_api_key = try allocator.dupe(u8, k);
+        // 2026-12-12（P49 C14）：这个键一直只写不读——saveSettings 写出它、
+        // /config 菜单也能改，但在这里手改永远不生效（加载时根本不认）。
+        // 空串不取：它要拼成 URL（"{host}/api/tags"）。
+        if (json_helpers.getString(keys, "ollama_host")) |h| {
+            if (h.len > 0) settings.api_keys.ollama_host = try allocator.dupe(u8, h);
+        }
     }
 
     // Parse system prompt
@@ -1071,6 +1183,141 @@ fn writeJsonEscapedTo(w: *std.Io.Writer, s: []const u8) !void {
             },
         }
     }
+}
+
+test "api_keys.ollama_host is read back on load; an empty value keeps the default (2026-12-12)" {
+    // 此前这个键只写不读：saveSettings 写出它，手改却永远不生效。
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var io_state = std.Io.Threaded.init(a, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var pbuf: [512]u8 = undefined;
+    const path = try std.mem.print(&pbuf, "{s}/ziv_cfg_ollama_{d}.json", .{ @import("util/time.zig").tmpRoot(), @import("util/time.zig").nowMillis() });
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{\"api_keys\":{\"ollama_host\":\"http://nas.local:11434\"}}" });
+    var settings = Settings{};
+    try loadJsonIntoSettings(&settings, a, io, path);
+    try std.testing.expectEqualStrings("http://nas.local:11434", settings.api_keys.ollama_host);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{\"api_keys\":{\"ollama_host\":\"\"}}" });
+    var empty = Settings{};
+    try loadJsonIntoSettings(&empty, a, io, path);
+    try std.testing.expectEqualStrings("http://localhost:11434", empty.api_keys.ollama_host);
+}
+
+test "a broken settings file is reported and moved to .broken; a missing one is not broken (2026-12-14)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var io_state = std.Io.Threaded.init(a, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var pbuf: [512]u8 = undefined;
+    const stamp = @import("util/time.zig").nowMillis();
+    const path = try std.mem.print(&pbuf, "{s}/ziv_cfg_broken_{d}.json", .{ @import("util/time.zig").tmpRoot(), stamp });
+    const backup = try a.print("{s}.broken", .{path});
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    std.Io.Dir.cwd().deleteFile(io, backup) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    var settings = Settings{};
+    // 测试里文件都是刚写的：关掉"刚被改动过就不挪"的窗口（⑥ 里单独验证它）。
+    const saved_fresh = quarantine_fresh_ms;
+    quarantine_fresh_ms = 0;
+    defer quarantine_fresh_ms = saved_fresh;
+    // ① 不存在：常态，不算损坏。
+    broken_n = 0;
+    try loadJsonIntoSettings(&settings, a, io, path);
+    try std.testing.expectEqual(@as(usize, 0), brokenSettingsFiles().len);
+    // ② 非法 JSON（少个逗号）。
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{\"permission_mode\": \"plan\" \"max_tokens\": 99}" });
+    try loadJsonIntoSettings(&settings, a, io, path);
+    try std.testing.expectEqual(@as(usize, 1), brokenSettingsFiles().len);
+    try std.testing.expect(brokenSettingsFiles()[0].kind == .invalid_json);
+    try std.testing.expectEqualStrings(path, brokenSettingsFiles()[0].path);
+    // 挪成 .broken：原文件不在、备份在、清单清空；再挪一次是 0。
+    try std.testing.expectEqual(@as(usize, 1), quarantineBrokenSettings(a, io));
+    try std.testing.expectEqual(@as(usize, 0), brokenSettingsFiles().len);
+    try std.testing.expect(!fileExists(io, path));
+    try std.testing.expect(fileExists(io, backup));
+    try std.testing.expectEqual(@as(usize, 0), quarantineBrokenSettings(a, io));
+    // ③ 合法 JSON 但不是对象：同样一份配置都没读进去。
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "[1, 2, 3]" });
+    try loadJsonIntoSettings(&settings, a, io, path);
+    try std.testing.expectEqual(@as(usize, 1), brokenSettingsFiles().len);
+    try std.testing.expect(brokenSettingsFiles()[0].kind == .invalid_json);
+    broken_n = 0;
+    // ④ 超过 1 MiB 上限：同样算损坏（原因标"超过上限"）。
+    const big = try a.alloc(u8, 1024 * 1024 + 16);
+    @memset(big, ' ');
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = big });
+    try loadJsonIntoSettings(&settings, a, io, path);
+    try std.testing.expectEqual(@as(usize, 1), brokenSettingsFiles().len);
+    try std.testing.expect(brokenSettingsFiles()[0].kind == .too_large);
+    broken_n = 0;
+    std.Io.Dir.cwd().deleteFile(io, backup) catch {};
+    // ⑤ 读不出来（这里用一个同名目录模拟）：原因标"读不出来"。
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, path) catch {};
+    defer std.Io.Dir.cwd().deleteDir(io, path) catch {};
+    try loadJsonIntoSettings(&settings, a, io, path);
+    try std.testing.expectEqual(@as(usize, 1), brokenSettingsFiles().len);
+    try std.testing.expect(brokenSettingsFiles()[0].kind == .unreadable);
+    // 读不出来的**不挪**：内容可能完好，只是此刻读不到。
+    try std.testing.expectEqual(@as(usize, 0), quarantineBrokenSettings(a, io));
+    try std.testing.expect(fileExists(io, path));
+    broken_n = 0;
+    std.Io.Dir.cwd().deleteDir(io, path) catch {};
+
+    // ⑥ 刚被改动的坏文件不挪（可能正被外部工具写到一半）；过了窗口才挪，
+    //    而且已有的 .broken 不被盖掉——新备份带时间后缀。
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{oops}" }) catch {};
+    quarantine_fresh_ms = 60_000;
+    try loadJsonIntoSettings(&settings, a, io, path);
+    try std.testing.expectEqual(@as(usize, 0), quarantineBrokenSettings(a, io));
+    try std.testing.expect(fileExists(io, path));
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = backup, .data = "older incident" }) catch {};
+    quarantine_fresh_ms = 0;
+    try loadJsonIntoSettings(&settings, a, io, path);
+    try std.testing.expectEqual(@as(usize, 1), quarantineBrokenSettings(a, io));
+    try std.testing.expect(!fileExists(io, path));
+    // 旧的 .broken 原样在，新备份另存。
+    const older = try std.Io.Dir.cwd().readFileAlloc(io, backup, a, .limited(64));
+    try std.testing.expectEqualStrings("older incident", older);
+    var found_new = false;
+    const new_prefix = try a.print("{s}.broken-", .{basenameOf(path)});
+    const any_prefix = try a.print("{s}.broken", .{basenameOf(path)});
+    var dir = try std.Io.Dir.cwd().openDir(io, dirnameOf(path), .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, new_prefix)) found_new = true;
+    }
+    try std.testing.expect(found_new);
+    std.Io.Dir.cwd().deleteFile(io, backup) catch {};
+    // 带后缀的那份也清掉。
+    var dir2 = try std.Io.Dir.cwd().openDir(io, dirnameOf(path), .{ .iterate = true });
+    defer dir2.close(io);
+    var it2 = dir2.iterate();
+    while (try it2.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, any_prefix)) dir2.deleteFile(io, entry.name) catch {};
+    }
+}
+
+fn dirnameOf(path: []const u8) []const u8 {
+    return std.fs.path.dirname(path) orelse ".";
+}
+
+fn basenameOf(path: []const u8) []const u8 {
+    return std.fs.path.basename(path);
+}
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
 }
 
 test "parseRuleArray parses Tool(pattern) rule strings" {

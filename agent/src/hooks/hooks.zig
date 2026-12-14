@@ -89,6 +89,10 @@ pub fn preToolUse(alloc: std.mem.Allocator, io: std.Io, tool_name: []const u8, i
         defer alloc.free(run.stderr);
         if (run.timed_out) {
             logger.warning("hook PreToolUse[{s}] timed out (>{d}ms) — non-blocking", .{ entry.command, HOOK_TIMEOUT_MS });
+            // 语义不变（放行），但必须在界面上留痕（2026-12-14，TODO P60 B2）：
+            // 一个写坏的防护钩子此前只有 ziv.log 里的一行——用户以为拦着，其实
+            // 每次都放行。
+            pushNotice("PreToolUse[{s}] 超时（>{d}ms），已放行——这个钩子没有起到防护作用", .{ entry.command, HOOK_TIMEOUT_MS });
             continue;
         }
         if (run.code == 2) {
@@ -98,9 +102,75 @@ pub fn preToolUse(alloc: std.mem.Allocator, io: std.Io, tool_name: []const u8, i
         }
         if (run.code != 0) {
             logger.warning("hook PreToolUse[{s}] exit {d} (non-blocking): {s}", .{ entry.command, run.code, run.stderr });
+            if (run.code < 0) {
+                // 退出码 -1 = 没能启动，或者被信号打死。
+                pushNotice("PreToolUse[{s}] 没能启动或被信号终止（{s}），已放行", .{ entry.command, singleLine(run.stderr) });
+            } else {
+                pushNotice("PreToolUse[{s}] 退出码 {d}（只有 2 才拦截），已放行——这个钩子多半写坏了", .{ entry.command, run.code });
+            }
         }
     }
     return null;
+}
+
+/// 钩子异常的可见提示（2026-12-14，TODO P60 B2）。钩子可能在工具线程上跑
+/// （子代理 / 并行批次），那里没有可以安全写的终端——先攒在这里，主线程在
+/// 提示符循环顶取走打印（repl 调 takeNotices）。同一条只留一份；满了丢新的。
+const NOTICE_MAX: usize = 8;
+const NOTICE_BYTES: usize = 320;
+var notice_locked = std.atomic.Value(bool).init(false);
+var notices: [NOTICE_MAX][NOTICE_BYTES]u8 = undefined;
+var notice_lens: [NOTICE_MAX]usize = @splat(0);
+var notice_count: usize = 0;
+
+fn singleLine(text: []const u8) []const u8 {
+    const cut = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+    return text[0..@min(cut, 160)];
+}
+
+fn pushNotice(comptime fmt: []const u8, args: anytype) void {
+    // 放不下就截断，不整条丢（钩子命令常常很长；`std.mem.print` 放不下是
+    // 返回 NoSpaceLeft，不是截断——审查发现）。
+    var buf: [NOTICE_BYTES]u8 = undefined;
+    var fw = std.Io.Writer.fixed(&buf);
+    fw.print(fmt, args) catch {};
+    const text = buf[0..fw.end];
+    while (notice_locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {}
+    defer notice_locked.store(false, .release);
+    for (notices[0..notice_count], notice_lens[0..notice_count]) |*n, len| {
+        if (std.mem.eql(u8, n[0..len], text)) return; // 同一条不重复刷屏
+    }
+    if (notice_count == NOTICE_MAX) return;
+    const i = notice_count;
+    @memcpy(notices[i][0..text.len], text);
+    notice_lens[i] = text.len;
+    notice_count += 1;
+}
+
+/// 主线程取走全部待显示的提示（alloc 拥有每一行；用完逐行释放、再释放数组）。
+/// 没有就返回 null。
+pub fn takeNotices(alloc: std.mem.Allocator) ?[][]u8 {
+    while (notice_locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {}
+    defer notice_locked.store(false, .release);
+    if (notice_count == 0) return null;
+    const out = alloc.alloc([]u8, notice_count) catch return null;
+    var filled: usize = 0;
+    errdefer {
+        for (out[0..filled]) |ln| alloc.free(ln);
+        alloc.free(out);
+    }
+    while (filled < notice_count) : (filled += 1) {
+        out[filled] = alloc.dupe(u8, notices[filled][0..notice_lens[filled]]) catch return null;
+    }
+    notice_count = 0;
+    return out;
+}
+
+/// 测试用：清空。
+pub fn clearNoticesForTest() void {
+    while (notice_locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {}
+    defer notice_locked.store(false, .release);
+    notice_count = 0;
 }
 
 /// PostToolUse：全部 best-effort，任何失败只记日志。
@@ -342,6 +412,39 @@ test "preToolUse: exit 0 and non-2 failures are non-blocking" {
     try std.testing.expect(preToolUse(alloc, io_state.io(), "Bash", null) == null);
 }
 
+test "a misbehaving PreToolUse hook still passes the tool AND leaves a visible notice (2026-12-14)" {
+    var io_state = testIo();
+    defer io_state.deinit();
+    const alloc = std.testing.allocator;
+    clearNoticesForTest();
+    defer clearNoticesForTest();
+    // 非 2 的非零退出：放行（语义不变），但界面上要留痕。
+    const noisy = [_]HookEntry{.{ .matcher = "", .command = "echo noise >&2; exit 1" }};
+    setConfig(.{ .pre = &noisy });
+    defer setConfig(.{});
+    try std.testing.expect(preToolUse(alloc, io_state.io(), "Bash", null) == null);
+    try std.testing.expect(preToolUse(alloc, io_state.io(), "FileRead", null) == null);
+    const lines = takeNotices(alloc) orelse return error.TestUnexpectedResult;
+    defer {
+        for (lines) |ln| alloc.free(ln);
+        alloc.free(lines);
+    }
+    try std.testing.expectEqual(@as(usize, 1), lines.len); // 同一条只留一份，不刷屏
+    try std.testing.expect(std.mem.indexOf(u8, lines[0], "退出码 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines[0], "已放行") != null);
+    try std.testing.expect(takeNotices(alloc) == null); // 取过就空
+    // 正常退出与 exit 2 都不算异常：没有提示。
+    clearNoticesForTest();
+    const ok = [_]HookEntry{.{ .matcher = "", .command = "exit 0" }};
+    setConfig(.{ .pre = &ok });
+    _ = preToolUse(alloc, io_state.io(), "Bash", null);
+    const block = [_]HookEntry{.{ .matcher = "", .command = "exit 2" }};
+    setConfig(.{ .pre = &block });
+    const msg = preToolUse(alloc, io_state.io(), "Bash", null);
+    if (msg) |m| alloc.free(m);
+    try std.testing.expect(takeNotices(alloc) == null);
+}
+
 test "runHook: timeout kills and reports" {
     var io_state = testIo();
     defer io_state.deinit();
@@ -412,8 +515,10 @@ pub fn stopHook(alloc: std.mem.Allocator, io: std.Io) bool {
     return false;
 }
 
-/// PreCompact：压缩前触发（compactHistoryKeep 单点覆盖自动梯子与
-/// /compact 手动两条路）。best-effort——钩子失败不影响压缩。
+/// PreCompact：任何一条压缩路径动手之前触发——摘要式（compactHistoryKeep：
+/// 自动梯子的三档 + /compact 手动）、φ 截断（compactHistoryPhi：/compact phi）、
+/// 自动梯子的 φ+slim 兜底（maybeCompact）、上下文溢出应急（repl）。没什么可压
+/// 不触发。best-effort——钩子失败 / 超时不影响压缩。
 pub fn preCompactHook(alloc: std.mem.Allocator, io: std.Io) void {
     if (active.pre_compact.len == 0) return;
     for (active.pre_compact) |entry| {
