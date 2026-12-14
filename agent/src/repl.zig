@@ -1555,25 +1555,25 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     }
                     try std.Io.File.Writer.flush(&file_writer);
                 } else {
-                const old_model = switcher.modelName();
-                model_switcher.applyReloadedSettings(&switcher, fresh);
-                // 配置损坏后被迫只读的会话：用户没有显式 /mode 切走之前，热重载
-                // 不把它放出 plan（TODO P60 B6）。
-                if (!(forced_readonly and current_mode == .plan)) current_mode = switcher.settings.permission_mode;
-                // Model changed on disk: re-apply to the live name buffer,
-                // or the prompt and every request keep the OLD model while
-                // /config shows the new one (双源状态分裂).
-                if (!std.mem.eql(u8, fresh.default_model, old_model)) {
-                    switcher.switchModel(fresh.default_model) catch |err| {
-                        logger.warning("reload: model switch to {s} failed: {}", .{ fresh.default_model, err });
-                    };
-                }
-                reapplySystemPromptIfNeeded(&applied_prompt_setting, &applied_output_style, &sys_prompt_owned, &sys_prompt, &history, allocator, switcher.settings.system_prompt, switcher.settings.output_style);
-                // 显示档跟随热重载（与 permission_mode 同批即时应用）。
-                turn_tools.tool_display.store(@backingInt(turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display)), .monotonic);
-                logger.info("settings reloaded: mode={s}", .{@tagName(current_mode)});
-                try std.Io.Writer.print(w, "  [settings reloaded | mode: {s}]\n\n", .{auth.modeLabel(current_mode)});
-                try std.Io.File.Writer.flush(&file_writer);
+                    const old_model = switcher.modelName();
+                    model_switcher.applyReloadedSettings(&switcher, fresh);
+                    // 配置损坏后被迫只读的会话：用户没有显式 /mode 切走之前，热重载
+                    // 不把它放出 plan（TODO P60 B6）。
+                    if (!(forced_readonly and current_mode == .plan)) current_mode = switcher.settings.permission_mode;
+                    // Model changed on disk: re-apply to the live name buffer,
+                    // or the prompt and every request keep the OLD model while
+                    // /config shows the new one (双源状态分裂).
+                    if (!std.mem.eql(u8, fresh.default_model, old_model)) {
+                        switcher.switchModel(fresh.default_model) catch |err| {
+                            logger.warning("reload: model switch to {s} failed: {}", .{ fresh.default_model, err });
+                        };
+                    }
+                    reapplySystemPromptIfNeeded(&applied_prompt_setting, &applied_output_style, &sys_prompt_owned, &sys_prompt, &history, allocator, switcher.settings.system_prompt, switcher.settings.output_style);
+                    // 显示档跟随热重载（与 permission_mode 同批即时应用）。
+                    turn_tools.tool_display.store(@backingInt(turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display)), .monotonic);
+                    logger.info("settings reloaded: mode={s}", .{@tagName(current_mode)});
+                    try std.Io.Writer.print(w, "  [settings reloaded | mode: {s}]\n\n", .{auth.modeLabel(current_mode)});
+                    try std.Io.File.Writer.flush(&file_writer);
                 }
             } else |_| {}
         }

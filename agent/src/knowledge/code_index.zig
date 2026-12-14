@@ -95,7 +95,6 @@ pub fn upsertFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8, mtime_
 
 /// Core (test-injectable): same deposit, against an explicit connection.
 pub fn upsertInto(alloc: std.mem.Allocator, db: *database_mod.Database, path: []const u8, mtime_ns: i64, size: usize, contents: []const u8) void {
-
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -221,7 +220,8 @@ pub fn buildContextBlock(alloc: std.mem.Allocator, io: std.Io, question: []const
     // bm25-ranked prefix query, freshness-gated like queryLiteral.
     var sql: std.ArrayList(u8) = .empty;
     defer sql.deinit(a);
-    sql.print(a,
+    sql.print(
+        a,
         "SELECT code_lines.path, code_lines.lineno, code_lines.body, f.mtime_ns, f.size FROM code_lines " ++
             "JOIN code_files f ON f.path = code_lines.path " ++
             "WHERE code_lines MATCH '{s}' ORDER BY rank LIMIT {d}",
@@ -268,12 +268,12 @@ pub fn buildContextBlock(alloc: std.mem.Allocator, io: std.Io, question: []const
 pub var last_injected: usize = 0;
 
 const stopwords = [_][]const u8{
-    "the", "and", "for", "with", "that", "this", "from", "what", "how",
-    "why", "are", "was", "were", "you", "your", "into", "not", "but",
-    "all", "can", "does", "did", "has", "have", "will", "would", "should",
-    "when", "which", "there", "their", "them", "then", "than", "some",
-    "about", "just", "like", "also", "make", "made", "use", "using",
-    "get", "set", "put", "add", "new", "old", "one", "two", "how",
+    "the",  "and",   "for",   "with",  "that", "this", "from",  "what",  "how",
+    "why",  "are",   "was",   "were",  "you",  "your", "into",  "not",   "but",
+    "all",  "can",   "does",  "did",   "has",  "have", "will",  "would", "should",
+    "when", "which", "there", "their", "them", "then", "than",  "some",  "about",
+    "just", "like",  "also",  "make",  "made", "use",  "using", "get",   "set",
+    "put",  "add",   "new",   "old",   "one",  "two",  "how",
 };
 
 fn isStopword(w: []const u8) bool {
@@ -282,7 +282,6 @@ fn isStopword(w: []const u8) bool {
     }
     return false;
 }
-
 
 // ── tests ────────────────────────────────────────────────────────────
 

@@ -10,7 +10,6 @@ pub const http = @import("http.zig");
 
 pub const protocol_version = "2025-06-18";
 
-
 test {
     _ = jsonrpc;
     _ = stdio;
@@ -57,8 +56,7 @@ test "MCP stdio spike: initialize, tools/list, tools/call against mock" {
     try std.testing.expect(first.object.get("inputSchema") != null);
 
     // 4. tools/call
-    const call_id = try t.sendRequest(io, "tools/call",
-        "{\"name\":\"echo\",\"arguments\":{\"msg\":\"spiketest\"}}");
+    const call_id = try t.sendRequest(io, "tools/call", "{\"name\":\"echo\",\"arguments\":{\"msg\":\"spiketest\"}}");
     const call_reply = (try t.readMessage(io, arena.allocator())) orelse return error.NoCallReply;
     try std.testing.expectEqual(call_id, call_reply.id);
     const content = call_reply.result.?.object.get("content").?;
@@ -141,24 +139,20 @@ test "MCP HTTP transport: initialize, tools/list, tools/call" {
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const init_reply = (try t.roundTrip(arena.allocator(), "initialize",
-        "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ziv\",\"version\":\"" ++ version_mod.version ++ "\"}}")) orelse return error.NoInitReply;
+    const init_reply = (try t.roundTrip(arena.allocator(), "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ziv\",\"version\":\"" ++ version_mod.version ++ "\"}}")) orelse return error.NoInitReply;
     try std.testing.expect(init_reply.err == null);
-    try std.testing.expectEqualStrings("mock-http",
-        init_reply.result.?.object.get("serverInfo").?.object.get("name").?.string);
+    try std.testing.expectEqualStrings("mock-http", init_reply.result.?.object.get("serverInfo").?.object.get("name").?.string);
     try std.testing.expect(t.session_id != null); // captured from header
 
     const list_reply = (try t.roundTrip(arena.allocator(), "tools/list", null)) orelse return error.NoListReply;
     const tools = list_reply.result.?.object.get("tools").?;
     try std.testing.expectEqualStrings("fetch_weather", tools.array.items[0].object.get("name").?.string);
 
-    const call_reply = (try t.roundTrip(arena.allocator(), "tools/call",
-        "{\"name\":\"fetch_weather\",\"arguments\":{\"city\":\"Beijing\"}}")) orelse return error.NoCallReply;
+    const call_reply = (try t.roundTrip(arena.allocator(), "tools/call", "{\"name\":\"fetch_weather\",\"arguments\":{\"city\":\"Beijing\"}}")) orelse return error.NoCallReply;
     const text = call_reply.result.?.object.get("content").?.array.items[0].object.get("text").?.string;
     try std.testing.expectEqualStrings("sunny in Beijing", text);
 
-    const hdr_reply = (try t.roundTrip(arena.allocator(), "tools/call",
-        "{\"name\":\"echo_header\",\"arguments\":{\"name\":\"Authorization\"}}")) orelse return error.NoHeaderReply;
+    const hdr_reply = (try t.roundTrip(arena.allocator(), "tools/call", "{\"name\":\"echo_header\",\"arguments\":{\"name\":\"Authorization\"}}")) orelse return error.NoHeaderReply;
     const hdr = hdr_reply.result.?.object.get("content").?.array.items[0].object.get("text").?.string;
     try std.testing.expectEqualStrings("Bearer ziv-test-token", hdr);
 }

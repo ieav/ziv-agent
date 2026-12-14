@@ -834,8 +834,8 @@ test "toolArgSummary picks the informative field and caps length" {
 
 test "printToolCallPreview: short inline untruncated, long becomes header+full body" {
     // 显式设档（key 是新默认；长参数展开行为属于 full/brief 档）。
-    tools.tool_display.store(@intFromEnum(tools.DisplayLevel.full), .monotonic);
-    defer tools.tool_display.store(@intFromEnum(tools.DisplayLevel.key), .monotonic);
+    tools.tool_display.store(@backingInt(tools.DisplayLevel.full), .monotonic);
+    defer tools.tool_display.store(@backingInt(tools.DisplayLevel.key), .monotonic);
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     // Short: single inline line, the full command visible.
@@ -859,7 +859,7 @@ test "printToolCallPreview: short inline untruncated, long becomes header+full b
     try std.testing.expect(std.mem.indexOf(u8, out, "\n  cd ~/temp/chat") != null); // indented body
 
     // key 档：长命令也只出单行（首行截 96 + …），无 body 展开。
-    tools.tool_display.store(@intFromEnum(tools.DisplayLevel.key), .monotonic);
+    tools.tool_display.store(@backingInt(tools.DisplayLevel.key), .monotonic);
     aw.clearRetainingCapacity();
     printToolCallPreview(&aw.writer, std.testing.allocator, "Bash", .{ .object = o2 });
     const key_out = aw.written();

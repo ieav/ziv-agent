@@ -511,7 +511,7 @@ pub fn liveSummary(buf: []u8) ?[]const u8 {
         const j = &wctx.jobs[i];
         if (i > 0) w.writeAll(" · ") catch break;
         if (j.finished.load(.acquire)) {
-            w.print("#{d} ✓", .{ i + 1 }) catch break;
+            w.print("#{d} ✓", .{i + 1}) catch break;
         } else {
             w.print("#{d} t{d}", .{ i + 1, j.progress.load(.acquire) }) catch break;
         }

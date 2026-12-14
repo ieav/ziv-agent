@@ -328,7 +328,7 @@ fn runHook(alloc: std.mem.Allocator, io: std.Io, command: []const u8, payload: [
             _ = wincompat.win32.waitFor(handle, 5000);
         }
         var exit_code: std.os.windows.DWORD = 0;
-        if (@intFromEnum(wincompat.win32.exitCode(handle, &exit_code)) != 0) status = @intCast(exit_code);
+        if (@backingInt(wincompat.win32.exitCode(handle, &exit_code)) != 0) status = @intCast(exit_code);
     } else while (true) {
         const r = std.c.waitpid(pid, &status, std.posix.W.NOHANG);
         if (r == pid) break;
@@ -377,7 +377,7 @@ const PipeDrain = struct {
         const r = &fr.interface;
         const fd: i32 = if (builtin.os.tag == .windows) @intCast(@intFromPtr(self.file.handle)) else self.file.handle;
         while (!self.stop.load(.acquire)) {
-                        const n = wincompat.pollFd(fd, 100);
+            const n = wincompat.pollFd(fd, 100);
             if (n != 1) continue;
             const chunk = r.peekGreedy(1) catch break;
             if (chunk.len == 0) break;

@@ -132,12 +132,31 @@ pub const Settings = struct {
     }
     /// saveSettings 管的键。api_keys 的子键也各占一项。
     pub const ManagedKey = enum {
-        permission_mode, output_style, tool_output_display, reasoning_effort,
-        default_model, default_backend, system_prompt, max_tokens, memory_budget_tokens,
-        subagent_concurrency, agent_loop_limit, context_window, max_snapshots,
-        auto_fix, auto_deep_compact, related_memory_retrieval, checkpointing_enabled,
-        mcp_autostart, mcp_trust_readonly_hint,
-        openai, openai_base_url, anthropic, anthropic_base_url, brave, ollama_host,
+        permission_mode,
+        output_style,
+        tool_output_display,
+        reasoning_effort,
+        default_model,
+        default_backend,
+        system_prompt,
+        max_tokens,
+        memory_budget_tokens,
+        subagent_concurrency,
+        agent_loop_limit,
+        context_window,
+        max_snapshots,
+        auto_fix,
+        auto_deep_compact,
+        related_memory_retrieval,
+        checkpointing_enabled,
+        mcp_autostart,
+        mcp_trust_readonly_hint,
+        openai,
+        openai_base_url,
+        anthropic,
+        anthropic_base_url,
+        brave,
+        ollama_host,
     };
     pub const ApiKeys = struct {
         openai: ?[]const u8 = null,
@@ -1083,7 +1102,6 @@ fn userOriginHooks(allocator: std.mem.Allocator, entries: []const hooks_mod.Hook
     return out;
 }
 
-
 // ─── 被高优先级层覆盖的键：写回那一层（2026-12-10，TODO P52 缺陷 3）──────────
 //
 // 三层加载是「后层整字段覆盖前层」：local > project > user。而运行时改设置
@@ -1865,7 +1883,7 @@ test "F2 writeFileAtomic: replace takes effect, no .tmp residue" {
     // 审查补丁断言：替换后权限为 0600（API key 不落 0644；POSIX only）
     if (@import("builtin").os.tag != .windows) {
         const st = try std.Io.Dir.cwd().statFile(io, path, .{});
-        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), @intFromEnum(st.permissions) & 0o777);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), @backingInt(st.permissions) & 0o777);
     }
 }
 

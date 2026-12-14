@@ -132,13 +132,13 @@ test "T6.1b addressAllowed: private/loopback/link-local all rejected, public pas
     try std.testing.expect(addressAllowed(p4.f(100, 128, 0, 1))); // CGNAT 之外
 
     // IPv6 形态
-    try std.testing.expect(!addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 }), .port = 0 } })); // ::1
-    try std.testing.expect(!addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0xfd,0x12,0,0,0,0,0,0,0,0,0,0,0,0,0,1 }), .port = 0 } })); // fd ULA
-    try std.testing.expect(!addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0xfe,0x80,0,0,0,0,0,0,0,0,0,0,0,0,0,1 }), .port = 0 } })); // fe80
+    try std.testing.expect(!addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }), .port = 0 } })); // ::1
+    try std.testing.expect(!addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }), .port = 0 } })); // fd ULA
+    try std.testing.expect(!addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }), .port = 0 } })); // fe80
     // ::ffff:127.0.0.1（v4 映射按内嵌 v4 拒）
-    try std.testing.expect(!addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0,0,0,0,0,0,0,0,0,0,0xff,0xff,127,0,0,1 }), .port = 0 } }));
+    try std.testing.expect(!addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 }), .port = 0 } }));
     // 公网 v6 放行（2001:db8::1）
-    try std.testing.expect(addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0x20,0x01,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,1 }), .port = 0 } }));
+    try std.testing.expect(addressAllowed(.{ .ip6 = .{ .bytes = ip6(&.{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 }), .port = 0 } }));
 }
 
 fn ip6(b: *const [16]u8) [16]u8 {

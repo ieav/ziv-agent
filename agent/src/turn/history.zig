@@ -498,9 +498,9 @@ pub fn compactHistoryKeep(
     });
     if (slim.slimmed > 0) {
         try std.Io.Writer.print(w, "  Compacted: {d} → {d} messages (~{d} → ~{d} tokens | {d} tool outputs slimmed {d} KiB → {d} KiB | summary call {d} in / {d} out)\n\n", .{
-            before_msgs,          history.items.len,
-            before_tokens,        after_tokens,
-            slim.slimmed,         slim.bytes_before / 1024,
+            before_msgs,             history.items.len,
+            before_tokens,           after_tokens,
+            slim.slimmed,            slim.bytes_before / 1024,
             slim.bytes_after / 1024, sum_in,
             sum_out,
         });
@@ -1784,7 +1784,6 @@ test "plan summary, append and remove system blocks (T8)" {
     try std.testing.expect(!removeSystemBlockByText(&history, alloc, summary)); // gone: no-op
 }
 
-
 test "key facts survive repeated phi compaction (T4.2)" {
     const alloc = std.testing.allocator;
     var history: std.ArrayList(llm.Message) = .empty;
@@ -1837,7 +1836,6 @@ test "key facts survive repeated phi compaction (T4.2)" {
     };
     try std.testing.expect(anchored);
 }
-
 
 /// 测试用：一条只含文本块的 user 消息（堆上拷贝，freeContentBlocks 可释放）。
 fn mkUserText(alloc: std.mem.Allocator, text: []const u8, is_prompt: bool) !llm.Message {
@@ -2150,7 +2148,6 @@ test "shouldReanchor: phi gate on topic drift (T1.3)" {
     try std.testing.expect(shouldReanchor(a, b));
 }
 
-
 test "topic vector is normalized — a two-turn exchange no longer reads as drift (2026-12-10)" {
     const alloc = std.testing.allocator;
     var history: std.ArrayList(llm.Message) = .empty;
@@ -2216,7 +2213,6 @@ test "topicVectorOfLastUserTurns means last 3 user turns, ignores others" {
     try std.testing.expect(topicVectorOfLastUserTurns(&h2, alloc) == null);
 }
 
-
 test "topic vector skips harness-injected user frames (2026-11-27)" {
     const alloc = std.testing.allocator;
     var history: std.ArrayList(llm.Message) = .empty;
@@ -2275,7 +2271,6 @@ test "swapMemoryBlockText replaces by identity, preserves siblings" {
     try std.testing.expect(!swapMemoryBlockText(&history, alloc, "OLD-MEMORY", new_text));
     try std.testing.expectEqualStrings("NEW-MEMORY", history.items[0].content[1].text);
 }
-
 
 test "hybrid layout: 20 rounds keep last 5 verbatim, slim tool results, <40% tokens" {
     const alloc = std.testing.allocator;
@@ -2422,7 +2417,6 @@ test "maybeCompact auto path: phi cut + tier-3 slimming fire together" {
     // (No fact-marker text in this fixture → block may be absent; the phi
     // cut itself is already asserted via ev.compacted.)
 }
-
 
 test "foldOldToolResults digest: tiny results exempt, big ones keep a 256B head (B1)" {
     const alloc = std.testing.allocator;

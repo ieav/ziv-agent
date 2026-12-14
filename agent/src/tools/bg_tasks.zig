@@ -125,20 +125,20 @@ pub fn start(
     }
 
     // 泌两根管道 + 一个收割者。失败路径：回滚槽位并报错（调用方杀组）。
-    const p0 = std.Thread.spawn(.{}, pump, .{ PumpCtx{ .task = t, .src = stdout_f } }) catch {
+    const p0 = std.Thread.spawn(.{}, pump, .{PumpCtx{ .task = t, .src = stdout_f }}) catch {
         mutex();
         defer unlock();
         freeInSlot(t);
         return error.PumpSpawnFailed;
     };
-    const p1 = std.Thread.spawn(.{}, pump, .{ PumpCtx{ .task = t, .src = stderr_f } }) catch {
+    const p1 = std.Thread.spawn(.{}, pump, .{PumpCtx{ .task = t, .src = stderr_f }}) catch {
         p0.join();
         mutex();
         defer unlock();
         freeInSlot(t);
         return error.PumpSpawnFailed;
     };
-    const w = std.Thread.spawn(.{}, waiter, .{ WaiterCtx{ .task = t, .pumps = .{ p0, p1 } } }) catch {
+    const w = std.Thread.spawn(.{}, waiter, .{WaiterCtx{ .task = t, .pumps = .{ p0, p1 } }}) catch {
         // 极罕见：直接杀组让泵自然 EOF，任务标失败。
         wincompat.killGroup(pid);
         p0.join();
@@ -164,7 +164,7 @@ fn pump(ctx: PumpCtx) void {
     const r = &fr.interface;
     const fd: i32 = if (builtin.os.tag == .windows) @intCast(@intFromPtr(ctx.src.handle)) else ctx.src.handle;
     while (true) {
-                const n = wincompat.pollFd(fd, 200);
+        const n = wincompat.pollFd(fd, 200);
         if (n != 1) {
             if (t.done.load(.acquire)) return;
             continue;
@@ -201,7 +201,7 @@ fn waiter(ctx: WaiterCtx) void {
         const h: std.os.windows.HANDLE = @ptrFromInt(@as(usize, @intCast(t.pid)));
         _ = wincompat.win32.waitFor(h, 0xFFFFFFFF);
         var ec: std.os.windows.DWORD = 0;
-        if (@intFromEnum(wincompat.win32.exitCode(h, &ec)) != 0) status = @intCast(ec);
+        if (@backingInt(wincompat.win32.exitCode(h, &ec)) != 0) status = @intCast(ec);
         winproc.untrack(t.pid);
     } else {
         _ = std.c.waitpid(t.pid, &status, 0);
