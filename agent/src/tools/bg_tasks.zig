@@ -173,9 +173,14 @@ fn pump(ctx: PumpCtx) void {
         if (chunk.len == 0) return;
         mutex();
         if (t.captured.items.len >= CAPTURE_LIMIT) {
+            // 到帽转排水（2026-12-15，与前台 bash.zig PipeReader 同一做法）：
+            // 此前这里直接 return，defer 关掉管道读端——任务下一次写就吃
+            // SIGPIPE，`npm run build` 这种长日志在 256 KiB 处被拦腰打死、
+            // 还被报成 killed。现在继续消费并丢弃，只标记截断。
             t.truncated = true;
             unlock();
-            return; // 同前台：到帽即断（子孙再写会吃 SIGPIPE）
+            r.toss(chunk.len);
+            continue;
         }
         t.captured.appendSlice(t.alloc, chunk) catch {
             t.truncated = true;
@@ -299,8 +304,12 @@ pub fn snapshot(alloc: std.mem.Allocator) ![]Snapshot {
     return list.toOwnedSlice(alloc);
 }
 
-/// 输出预览：运行中取内存尾巴；已结束读落盘文件（caller 释放）。
-/// 两个来源都以 TAIL_CAP*2 为帽——预览是给人和模型看的，不是转储。
+/// 输出预览：运行中取内存尾巴；已结束读落盘文件（caller 释放），取末尾
+/// TAIL_CAP*2。预览是给人和模型看的，不是转储——但落盘文件本身有 256 KiB
+/// 量级，读取上限必须盖住它：此前这里也用 TAIL_CAP*2（8 KiB）去读，超过
+/// 即 `StreamTooLong` → 返回 null，下方的截尾成了死代码，`BgTask output`
+/// 对一切超过 8 KiB 的日志都答「No such background task」（2026-12-15）。
+/// 返回 null 只表示「没有这个任务」；任务在但没有输出返回空串。
 pub fn previewOf(alloc: std.mem.Allocator, io: std.Io, id: u32) ?[]u8 {
     mutex();
     var path_copy: ?[]u8 = null;
@@ -325,7 +334,14 @@ pub fn previewOf(alloc: std.mem.Allocator, io: std.Io, id: u32) ?[]u8 {
     defer alloc.free(p);
     // 读不出来：`p` 由上面的 defer 释放——这里不能再释放一次（审查发现的
     // 双重释放：任务已完成但日志文件不在时，/tasks 的预览读文件失败即崩）。
-    const full = std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(TAIL_CAP * 2)) catch return null;
+    // 落盘日志的最大体积 = 捕获上限 + 截断标注；上限盖住它，读到的永远是
+    // 整份文件，下面的截尾才拿得到真正的末尾。
+    const full = std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .limited(CAPTURE_LIMIT + 4096)) catch |err| {
+        // 任务跑完但一个字节都没输出 → 没有落盘文件（waiter 只在 body 非空时
+        // 写）。这不是「任务不存在」。
+        if (err == error.FileNotFound) return alloc.dupe(u8, "") catch null;
+        return null;
+    };
     const from = if (full.len > TAIL_CAP * 2) full.len - TAIL_CAP * 2 else 0;
     if (from == 0) return full;
     const out = alloc.dupe(u8, full[from..]) catch {
@@ -456,5 +472,93 @@ test "a finished background task completes without the 1s pump grace" {
     std.process.setCurrentPath(io, saved) catch {};
     restored = true;
     zivroot.init(io); // 锚点跟着 cwd 回来，不给后面的测试留一个已删除的根
+    std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
+}
+
+test "a background task with 300 KiB of output finishes cleanly and its log tail is readable (2026-12-15)" {
+    // 两个老毛病一起验：① 泵到 256 KiB 就 return 并关掉管道读端，任务下一次
+    // 写吃 SIGPIPE 被打死（报成 killed）；② previewOf 用 8 KiB 的上限去读落盘
+    // 日志，超过即 null → 「No such background task」。
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(a, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved_len = std.process.currentPath(io, &cwd_buf) catch return error.TestUnexpectedResult;
+    const saved = try a.dupe(u8, cwd_buf[0..saved_len]);
+    defer a.free(saved);
+    const scratch = std.mem.print(&cwd_buf, "/tmp/ziv_bgbig_{d}", .{util_time.nowMillis()}) catch return error.TestUnexpectedResult;
+    std.Io.Dir.cwd().createDirPath(io, scratch) catch return error.TestUnexpectedResult;
+    std.process.setCurrentPath(io, scratch) catch return error.TestUnexpectedResult;
+    zivroot.init(io);
+    var restored = false;
+    defer if (!restored) {
+        std.process.setCurrentPath(io, saved) catch {};
+    };
+
+    const big_cmd = "head -c 300000 /dev/zero | tr '\\0' x; echo BG-TAIL-MARK";
+    const child = std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", big_cmd },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    }) catch return error.TestUnexpectedResult;
+    const pid: i32 = child.id orelse return error.TestUnexpectedResult;
+    const id = try start(a, io, pid, child.stdout.?, child.stderr.?, big_cmd);
+
+    // 零输出的任务：跑完没有落盘文件——预览是空串，不是「任务不存在」。
+    const quiet = std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "true" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    }) catch return error.TestUnexpectedResult;
+    const qpid: i32 = quiet.id orelse return error.TestUnexpectedResult;
+    const qid = try start(a, io, qpid, quiet.stdout.?, quiet.stderr.?, "true");
+
+    var snap = try snapshot(a);
+    var spins: usize = 0;
+    var both_done = false;
+    while (spins < 160 and !both_done) : (spins += 1) {
+        for (snap) |s| a.free(s.command);
+        a.free(snap);
+        snap = try snapshot(a);
+        var n: usize = 0;
+        for (snap) |s| {
+            if ((s.id == id or s.id == qid) and !s.running) n += 1;
+        }
+        both_done = n == 2;
+        if (!both_done) sleepMs(25);
+    }
+    try std.testing.expect(both_done);
+    for (snap) |s| {
+        defer a.free(s.command);
+        if (s.id != id and s.id != qid) continue;
+        // 没被 SIGPIPE 打死：正常退出、退出码 0。
+        try std.testing.expect(!s.signaled);
+        try std.testing.expectEqual(@as(u32, 0), @as(u32, @intCast((s.exit_code >> 8) & 0xff)));
+    }
+    a.free(snap);
+
+    const tail = previewOf(a, io, id) orelse return error.TestUnexpectedResult;
+    defer a.free(tail);
+    try std.testing.expectEqual(TAIL_CAP * 2, tail.len); // 真正的末尾 8 KiB
+    // 300 KiB 超过 256 KiB 捕获帽：内存里留的是前 256 KiB（任务自己的收尾行
+    // 在帽之后，不在日志里）；任务活得过 256 KiB 把最后一句写完并正常退出
+    // 的证据是上面那个「未被信号打死、退出码 0」。
+    try std.testing.expect(std.mem.endsWith(u8, tail, "已截断\n"));
+    const quiet_tail = previewOf(a, io, qid) orelse return error.TestUnexpectedResult;
+    defer a.free(quiet_tail);
+    try std.testing.expectEqual(@as(usize, 0), quiet_tail.len);
+    try std.testing.expect(previewOf(a, io, 999_999) == null);
+
+    try std.testing.expect(forget(id));
+    try std.testing.expect(forget(qid));
+    std.process.setCurrentPath(io, saved) catch {};
+    restored = true;
+    zivroot.init(io);
     std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
 }

@@ -26,6 +26,11 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
         const sid = id orelse return registry.ToolResult{ .output = alloc.dupe(u8, "Error: output requires 'id'") catch "", .is_error = true };
         const out = bg_tasks.previewOf(alloc, io, sid) orelse
             return registry.ToolResult{ .output = try alloc.print("No such background task #{d}", .{sid}), .is_error = true };
+        // 任务在、但没有输出（或还没输出）：与「任务不存在」分开说。
+        if (out.len == 0) {
+            alloc.free(out);
+            return registry.ToolResult{ .output = try alloc.print("(background task #{d} has produced no output yet)", .{sid}) };
+        }
         return registry.ToolResult{ .output = out };
     }
     if (std.mem.eql(u8, action, "stop")) {
