@@ -35,6 +35,12 @@ pub const PreparedCall = struct {
     /// Prior content exists but can't be shown (oversized / unreadable) —
     /// skip the preview rather than mislabel the overwrite as a new file.
     old_unavailable: bool = false,
+    /// 改文件的调用备份时用的路径（借用 input DOM；给「报错后文件有没有
+    /// 真的变过」的比对用）。
+    snap_path: ?[]const u8 = null,
+    /// 这次调用报错之后文件与快照里一模一样（什么都没改）：不记成回滚点。
+    /// 调用方在 finishToolCall 之前置位（它拿得到 file_history 与 io）。
+    file_unchanged: bool = false,
 };
 
 /// Ring of recent tool outputs backing /last (③, 2026-11-06): the
@@ -328,6 +334,11 @@ pub fn finishToolCall(
     w: *std.Io.Writer,
     ow: *std.Io.Writer,
     file_writer: *std.Io.File.Writer,
+    /// 对话长度按**工具结果入史之后**算（调用方传 len + 1）：/rewind 截到这个
+    /// 长度时，这一批的 [assistant(tool_use), user(tool_result)] 留在历史里、
+    /// 与「文件停在这一批之后」一致。此前传入史之前的长度，截断后
+    /// repairToolPairing 把这一批的 tool_use 也修掉——文件改了、对话却退回
+    /// 改之前（2026-12-15）。
     history_len: usize,
     elapsed_ms: i64,
     turn_label: []const u8,
@@ -398,7 +409,10 @@ pub fn finishToolCall(
     // 全文进操作日志并标记可取回（ToolRecall，2026-11-27 记忆修复批次 #14）：
     // 历史里只有上面那份截到 16 KiB 的副本，压缩后更只剩头部；原文在日志里
     // 一直留到会话结束。必须在下面的 free 之前记录（record 会整份复制）。
-    _ = log.recordTool(p.call.tool_name, result.output, p.snap_id, p.snap_id != null, history_len, turn_label, p.call.tool_use_id) catch {};
+    // 报错的编辑与快照比对过、什么都没改 → 不是回滚点。要修的丢失场景：
+    // 对不存在的文件 FileEdit 失败被记成「新建文件」，之后用户在 ziv 之外
+    // 建了这个文件，/rewind 到更早的点会把它删掉。
+    _ = log.recordTool(p.call.tool_name, result.output, p.snap_id, p.snap_id != null and !p.file_unchanged, history_len, turn_label, p.call.tool_use_id) catch {};
     if (truncated) {
         // History owns the capped copy; the original (error or not) is spent.
         alloc.free(result.output);

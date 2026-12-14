@@ -61,12 +61,21 @@ pub const RollbackEngine = struct {
         var points = std.ArrayList(RollbackPoint).empty;
         defer points.deinit(self.allocator);
 
+        // 批次级回滚点（2026-12-15）：一个工具批次里的改文件调用共用一个快照
+        // （批次开始前各文件的样子）。此前每个调用各列一点——选到同批次的第二个
+        // 调用，恢复的仍是批次开始前的状态，把第一个调用的改动也一并撤掉了。
+        // 现在同一快照只列第一个调用。
+        var listed_snap: ?[16]u8 = null;
         for (self.op_log.records.items) |rec| {
             if (rec.rollback_safe and rec.snapshot_id != null) {
+                if (listed_snap) |ls| {
+                    if (std.mem.eql(u8, &ls, &rec.snapshot_id.?)) continue;
+                }
                 // Evicted snapshot (past the max-snapshots cap): the point
                 // can no longer restore anything — listing it offered a
                 // "rewind" that truncated the dialogue but restored no files.
                 const snap_idx = self.history.findSnapshotForMessage(rec.snapshot_id.?) orelse continue;
+                listed_snap = rec.snapshot_id;
                 var files_affected: usize = 0;
                 var iter = self.history.snapshots.items[snap_idx].backups.iterator();
                 while (iter.next()) |_| {
@@ -111,11 +120,16 @@ pub const RollbackEngine = struct {
         }
         if (target_idx == null) return error.OperationNotFound;
 
-        // Count operations and files from target+1 to end
+        // Count operations and files from target+1 to end. 与目标共用快照的
+        // 记录（同一批次的后续调用）不算在「要撤销的操作」里——它们本来就
+        // 不单独成点，恢复的也是同一个快照。
         const start_idx: usize = if (target_idx.? == std.math.maxInt(usize)) 0 else target_idx.? + 1;
+        const target_snap: ?[16]u8 = if (target_idx.? == std.math.maxInt(usize)) null else self.op_log.records.items[target_idx.?].snapshot_id;
         var i: usize = start_idx;
         while (i < self.op_log.records.items.len) : (i += 1) {
             const rec = self.op_log.records.items[i];
+            if (!rec.rollback_safe) continue; // 报错 / 没改动的操作：不恢复任何东西，也不算数
+            if (rec.snapshot_id != null and target_snap != null and std.mem.eql(u8, &rec.snapshot_id.?, &target_snap.?)) continue;
             preview.operations_to_undo += 1;
 
             if (rec.snapshot_id) |sid| {
@@ -164,10 +178,15 @@ pub const RollbackEngine = struct {
 
         // Restore snapshots in reverse order (latest first)
         const start_idx: usize = if (target_idx.? == std.math.maxInt(usize)) 0 else target_idx.? + 1;
+        const target_snap: ?[16]u8 = if (target_idx.? == std.math.maxInt(usize)) null else self.op_log.records.items[target_idx.?].snapshot_id;
         var ri: usize = self.op_log.records.items.len;
         while (ri > start_idx) {
             ri -= 1;
             const rec = self.op_log.records.items[ri];
+            // 同批次的后续调用与目标共用快照：恢复一次就够（下面会按逆序
+            // 恢复到它），不重复列「Restored」。
+            if (rec.snapshot_id != null and target_snap != null and std.mem.eql(u8, &rec.snapshot_id.?, &target_snap.?)) continue;
+            if (!rec.rollback_safe) continue; // 没有可恢复的东西（报错 / 没改动）
 
             if (rec.snapshot_id) |sid| {
                 if (self.history.findSnapshotForMessage(sid)) |snap_idx| {
@@ -237,3 +256,36 @@ pub const RollbackEngine = struct {
         self.allocator.free(result.errors);
     }
 };
+
+// ── tests ──────────────────────────────────────────────────────────────
+
+test "listRollbackPoints: calls sharing a snapshot (one batch) are ONE point (2026-12-15)" {
+    const alloc = std.testing.allocator;
+    var fhist = file_history.FileHistoryState.init(alloc, try alloc.dupe(u8, ".zig-cache/rollback-test-ck"));
+    defer fhist.deinit();
+    var log = op_log.OperationLog.init(alloc);
+    defer log.deinit();
+    const snap_a: [16]u8 = @splat(1);
+    const snap_b: [16]u8 = @splat(2);
+    const snap_c: [16]u8 = @splat(3);
+    try fhist.makeSnapshot(snap_a);
+    try fhist.makeSnapshot(snap_b);
+    try fhist.makeSnapshot(snap_c);
+    // 批次 1：同一快照的两个调用；批次 2：一个调用；snap_c 的记录不可回滚。
+    _ = try log.recordTool("FileEdit", "ok", snap_a, true, 4, "turn one", "c1");
+    _ = try log.recordTool("FileWrite", "ok", snap_a, true, 4, "turn one", "c2");
+    _ = try log.recordTool("FileEdit", "ok", snap_b, true, 8, "turn two", "c3");
+    _ = try log.recordTool("FileEdit", "unchanged", snap_c, false, 12, "turn two", "c4");
+
+    var engine = RollbackEngine.init(alloc, &fhist, &log);
+    const points = try engine.listRollbackPoints();
+    defer alloc.free(points);
+    try std.testing.expectEqual(@as(usize, 2), points.len);
+    try std.testing.expectEqual(@as(usize, 4), points[0].history_len);
+    try std.testing.expectEqual(@as(usize, 8), points[1].history_len);
+
+    // 选批次 1 的那一个点：预览只算一条操作（同批次的第二个调用不再单列，
+    // 但回滚仍恢复到批次开始前）。
+    const preview = try engine.previewRollback(points[0].op_id);
+    try std.testing.expectEqual(@as(usize, 1), preview.operations_to_undo);
+}

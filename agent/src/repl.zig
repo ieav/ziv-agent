@@ -48,6 +48,7 @@ const rollback_mod = @import("checkpoint/rollback.zig");
 const llm = @import("llm/mod.zig");
 const attachment = @import("util/attachment.zig");
 const at_ref = @import("util/at_ref.zig");
+const frame_mod = @import("llm/frame.zig");
 const schedule_wakeup = @import("tools/schedule_wakeup.zig");
 const compaction = @import("llm/compaction.zig");
 const config_mod = @import("config.zig");
@@ -102,6 +103,150 @@ var cron_ptr: ?*task_mod.CronScheduler = null;
 /// 工作记忆的宿主：Esc 取回的回调定义在 mem_sys 之前，拿它来作废被撤回的
 /// 那条消息里立的规矩（run() 启动时赋值）。
 var takeback_mem: ?*memory_mod.MemorySystem = null;
+
+// ── Esc / ↑ 撤回（2026-12-15 重做）────────────────────────────────────
+// 撤回回调原先只看「末尾是 user 角色」就弹掉最后一条——而工具结果在 history
+// 里也是 user 角色。工具跑完之后、模型生成长回答时按 Esc（最常见的那种）：
+// 被弹掉的是 tool_result 那条，留下悬空的 assistant(tool_use)，重发即 400。
+// 现在先找到本回合的提问（is_prompt）：
+//   · 提问还没被回答（第一轮生成期）→ 弹掉提问，行为同前；
+//   · 本回合已跑过工具 / 有回合中追加的消息 → **整回合撤回到提问**，再
+//     repairToolPairing；op_log 的 epoch +1（与 /undo 同口径：这一回合的
+//     回滚点此后只回滚文件、不动对话）。
+// 提交时排在提问前面、重发会再生成的帧（plan 契约、@引用）一并摘掉——否则
+// 每 Esc 重发一次就多一份。后台通知帧不可再生：提交点之前的留在原位，回合
+// 中注入的挪到历史末尾。回合中追加的补充消息（queuedTake 注入的用户话）
+// 收回来并进预填文本——用户说过的话不能静默丢失。
+var takeback_log: ?*op_log.OperationLog = null;
+var takeback_regen_ts: [2]i64 = .{ 0, 0 };
+var takeback_regen_n: usize = 0;
+var takeback_extras: std.ArrayList([]const u8) = .empty;
+/// 并进了补充消息的预填文本（alloc 持有；下一次提交 / 撤回时释放）。
+var takeback_merged: ?[]u8 = null;
+/// 最近一次撤回是否整回合改写了历史（调用方据此多打一行提示）。
+var takeback_rewound = false;
+
+/// 快照 id 的进程内序号：id 此前只由毫秒时间戳算出，不同批次撞上同一毫秒
+/// 就共用一个快照——后一批的备份把前一批的原始备份覆盖掉，/rewind 再也回不到
+/// 最初的样子。
+var snap_seq = std.atomic.Value(u32).init(0);
+
+fn newSnapshotId() [16]u8 {
+    var sid: [16]u8 = undefined;
+    const ts: u64 = @bitCast(util_time.nowMillis());
+    const seq: u64 = snap_seq.fetchAdd(1, .monotonic);
+    for (&sid, 0..) |*byte, i| {
+        byte.* = @truncate(ts +% (seq +% @as(u64, i)) *% 0x9e3779b97f4a7c15);
+    }
+    return sid;
+}
+
+/// 提交点记下一个「重发会再生成」的随行帧（plan 契约 / @引用）。
+fn noteRegenerableFrame(ts: i64) void {
+    if (takeback_regen_n < takeback_regen_ts.len) {
+        takeback_regen_ts[takeback_regen_n] = ts;
+        takeback_regen_n += 1;
+    }
+}
+
+fn isRegenerableFrame(ts: i64) bool {
+    for (takeback_regen_ts[0..takeback_regen_n]) |t| {
+        if (t == ts) return true;
+    }
+    return false;
+}
+
+fn takebackFreeExtras() void {
+    for (takeback_extras.items) |e| allocator.free(e);
+    takeback_extras.clearRetainingCapacity();
+}
+
+fn takebackPopFree(h: *std.ArrayList(llm.Message)) void {
+    if (h.items.len == 0) return;
+    const last = h.pop().?;
+    turn_history.freeMessage(last, allocator);
+}
+
+/// 摘掉历史末尾紧邻的、重发会再生成的帧。
+fn takebackDropRegenerable(h: *std.ArrayList(llm.Message)) void {
+    while (h.items.len > 1) {
+        const last = h.items[h.items.len - 1];
+        if (!frame_mod.isHarnessFrame(last) or !isRegenerableFrame(last.timestamp)) break;
+        takebackPopFree(h);
+    }
+}
+
+/// 整回合撤回到提问（含提问）。回合中注入的后台通知帧保留（挪到末尾）；
+/// 回合中追加的补充消息收进 takeback_extras。
+fn takebackRewindTurn(h: *std.ArrayList(llm.Message), prompt_idx: usize) void {
+    var kept: std.ArrayList(llm.Message) = .empty;
+    defer kept.deinit(allocator);
+    var i = h.items.len;
+    while (i > prompt_idx + 1) {
+        i -= 1;
+        const m = h.items[i];
+        if (frame_mod.isHarnessFrame(m)) {
+            // 所有权移交 kept；下面 shrink 时不释放它。
+            kept.append(allocator, m) catch {
+                turn_history.freeMessage(m, allocator);
+            };
+            continue;
+        }
+        if (m.role == .user) {
+            for (m.content) |b| {
+                if (b != .text) continue;
+                if (std.mem.trim(u8, b.text, " \t\r\n").len > 0) {
+                    const copy = allocator.dupe(u8, b.text) catch break;
+                    takeback_extras.append(allocator, copy) catch {
+                        allocator.free(copy);
+                    };
+                }
+                break;
+            }
+        }
+        turn_history.freeMessage(m, allocator);
+    }
+    turn_history.freeMessage(h.items[prompt_idx], allocator);
+    h.shrinkRetainingCapacity(prompt_idx);
+    var k = kept.items.len;
+    while (k > 0) {
+        k -= 1; // kept 是从末尾往前收的：倒回去才是原顺序
+        const m = kept.items[k];
+        h.append(allocator, m) catch {
+            turn_history.freeMessage(m, allocator);
+        };
+    }
+    kept.clearRetainingCapacity(); // 所有权已移交 history
+    turn_history.repairToolPairing(h, allocator);
+}
+
+/// 撤回之后给编辑器预填的文本：原提问 + 收回来的补充消息。返回值借用自
+/// last_sent 或 takeback_merged（后者由下一次提交 / 撤回释放）。
+fn takebackPrefillText(last_sent: ?[]const u8) ?[]const u8 {
+    const base = last_sent orelse return null;
+    if (takeback_extras.items.len == 0) return base;
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    aw.writer.print("{s}", .{base}) catch {};
+    // extras 是从末尾往前收的：倒序才是用户说话的顺序。
+    var k = takeback_extras.items.len;
+    while (k > 0) {
+        k -= 1;
+        aw.writer.print("\n\n{s}", .{takeback_extras.items[k]}) catch {};
+    }
+    takebackFreeExtras();
+    const merged = aw.toOwnedSlice() catch return base;
+    if (takeback_merged) |old| allocator.free(old);
+    takeback_merged = merged;
+    return merged;
+}
+
+/// 整回合撤回之后多打的一行提示（文件改动仍在、补充消息已并回输入框）。
+fn takebackNote(ow: *std.Io.Writer, merged_extras: bool) void {
+    if (!takeback_rewound) return;
+    std.Io.Writer.print(ow, "  \x1b[2m[本回合已经执行的操作不随撤回撤销——改过的文件可用 /rewind 回滚{s}]\x1b[0m\n", .{
+        if (merged_extras) "；回合中追加的消息已并回输入框" else "",
+    }) catch {};
+}
 
 // Agent-loop cap lives in settings.agent_loop_limit (default 50, clamp
 // 1..200) — see the turn loop's max_agent_iters.
@@ -688,14 +833,44 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         fn cb(ctx: ?*anyopaque) void {
             const h: *std.ArrayList(llm.Message) = @ptrCast(@alignCast(ctx orelse return));
             if (h.items.len == 0) return;
-            const last = h.items[h.items.len - 1];
-            if (last.role != .user) return; // defensive: unanswered tail only
-            turn_history.freeMessage(last, allocator);
-            _ = h.pop();
+            takebackFreeExtras();
+            takeback_rewound = false;
+            // 本回合的提问（见 takeback_log 处的说明）。
+            var prompt_idx: ?usize = null;
+            var i = h.items.len;
+            while (i > 1) {
+                i -= 1;
+                if (h.items[i].is_prompt) {
+                    prompt_idx = i;
+                    break;
+                }
+            }
+            var prompt_ts: i64 = 0;
+            if (prompt_idx) |pi| {
+                prompt_ts = h.items[pi].timestamp;
+                if (h.items.len - 1 == pi) {
+                    takebackPopFree(h); // 提问还没被回答：只弹它
+                } else {
+                    takebackRewindTurn(h, pi);
+                    takeback_rewound = true;
+                }
+            } else {
+                // 没有标记的历史（不该出现）：退回旧行为——末尾是 user 才弹。
+                const last = h.items[h.items.len - 1];
+                if (last.role != .user) return;
+                prompt_ts = last.timestamp;
+                takebackPopFree(h);
+            }
+            takebackDropRegenerable(h);
             // 这条消息被撤走了：它里面立的规矩一并作废（否则用户取回、删掉
             // 那句话重发之后，旧规矩还在往子代理那里送）。mem_sys 在回调定义
             // 之后才建，所以经进程级的指针拿（2026-12-11 审查）。
-            if (takeback_mem) |ms| _ = ms.dropSessionRulesFrom(last.timestamp);
+            if (takeback_mem) |ms| _ = ms.dropSessionRulesFrom(prompt_ts);
+            // 整回合撤回改写了历史：这一回合的回滚点此后只回滚文件（epoch
+            // 与 /undo 同口径）。
+            if (takeback_rewound) {
+                if (takeback_log) |lg| lg.bumpEpoch();
+            }
         }
     }.cb;
 
@@ -774,6 +949,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         null;
     defer if (mem_sys) |*ms| ms.deinit();
     takeback_mem = if (mem_sys) |*ms| ms else null;
+    takeback_log = &log;
     // 接入用户层（库打不开时 hasUserStore() 为 false，写入回落项目层）。
     if (mem_sys) |*ms| {
         if (user_db) |*udb| ms.attachUserStore(udb);
@@ -1117,14 +1293,16 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         }
     }
 
-    // T6.3: register the parallel-subagent dispatch tool. ctx borrows
-    // stable references (model_name_buf updates in place on hot switches;
-    // retired settings slices are never freed, so key snapshots stay
-    // readable) — workers build their OWN provider per job from these.
+    // T6.3: register the parallel-subagent dispatch tool. ctx holds the live
+    // switcher (source) and re-reads model/backend/key/rules/budget at every
+    // dispatch; workers build their OWN provider per job from that snapshot.
     var dispatch_ctx = agent_dispatch.DispatchCtx{
         .alloc = allocator,
         .io = io,
         .tools = &reg,
+        // 活的模型状态：下面的 backend / model / key / base_url / 规则 / 预算
+        // 只是启动时的初值，每次派发入口从它重读（2026-12-15）。
+        .source = &switcher,
         .concurrency = &switcher.settings.subagent_concurrency,
         .bus = &evbus,
         .history = &history, // M4 fork：只读借用（dispatch 期间主线程阻塞在此）
@@ -1596,6 +1774,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // 探测)而不是转向 plan_approve。每个用户回合随行注入先验
             // 契约(CC plan-mode reminder 同款):只调研、计划成即呈批、
             // 聊天消息不算批准。
+            // 新的一回合：重发会再生成的帧（plan 契约、@引用）从现在起重新记——
+            // 必须在下面注入之前清，否则刚记的时间戳就被抹掉了。
+            takeback_regen_n = 0;
             if (current_mode == .plan) {
                 const pb = try allocator.alloc(llm.ContentBlock, 1);
                 pb[0] = .{ .text = try allocator.dupe(u8,
@@ -1606,10 +1787,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     \\3. The user's chat messages (e.g. "可以/执行/go ahead") are NOT approval — do not start writes based on them; present the plan via plan_approve instead.
                     \\</system-reminder>
                 ) };
+                const plan_frame_at = util_time.nowMillis();
+                noteRegenerableFrame(plan_frame_at);
                 try history.append(allocator, .{
                     .role = .user,
                     .content = pb,
-                    .timestamp = util_time.nowMillis(),
+                    .timestamp = plan_frame_at,
                 });
             }
             // T7 @引用：用户行里的 @path[:行域] 展开为随行文件内容帧
@@ -1617,10 +1800,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             if (at_ref.renderRefs(allocator, io, input)) |frame| {
                 const fb = try allocator.alloc(llm.ContentBlock, 1);
                 fb[0] = .{ .text = frame };
+                const ref_frame_at = util_time.nowMillis();
+                noteRegenerableFrame(ref_frame_at);
                 try history.append(allocator, .{
                     .role = .user,
                     .content = fb,
-                    .timestamp = util_time.nowMillis(),
+                    .timestamp = ref_frame_at,
                 });
             }
             // T1.2 随行注入：用户行入史前一拍 drain 收件箱，合并为单帧
@@ -1717,6 +1902,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // seconds at the next empty prompt pulls this text back into the
         // editor for editing/resending.
         if (last_sent) |ls| allocator.free(ls);
+        if (takeback_merged) |m| allocator.free(m);
+        takeback_merged = null;
+        takebackFreeExtras(); // ↑ 撤回不并预填：收回的补充消息没人用，放掉
         last_sent = allocator.dupe(u8, input) catch null;
         lineinput.recall_text = last_sent;
 
@@ -2138,9 +2326,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
                     lineinput.rewind_pending = false;
                     evbus.emit(.user_concern_raised); // 用户打断 = 会话信号（2026-12-11）
-                    try std.Io.Writer.print(ow, "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n\n", .{});
-                    lineinput.recall_text = last_sent;
-                    lineinput.prefill_text = last_sent;
+                    try std.Io.Writer.print(ow, "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n", .{});
+                    takebackNote(ow, takeback_extras.items.len > 0);
+                    try std.Io.Writer.print(ow, "\n", .{});
+                    const back = takebackPrefillText(last_sent);
+                    lineinput.recall_text = back;
+                    lineinput.prefill_text = back;
                     lineinput.prefill_pending = true;
                     try std.Io.File.Writer.flush(&file_writer);
                     break;
@@ -2170,9 +2361,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                             lineinput.regionEnd(w);
                             if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
                             lineinput.rewind_pending = false;
-                            try std.Io.Writer.print(ow, "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n\n", .{});
-                            lineinput.recall_text = last_sent;
-                            lineinput.prefill_text = last_sent;
+                            try std.Io.Writer.print(ow, "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n", .{});
+                            takebackNote(ow, takeback_extras.items.len > 0);
+                            try std.Io.Writer.print(ow, "\n", .{});
+                            const back = takebackPrefillText(last_sent);
+                            lineinput.recall_text = back;
+                            lineinput.prefill_text = back;
                             lineinput.prefill_pending = true;
                             try std.Io.File.Writer.flush(&file_writer);
                             break;
@@ -2235,9 +2429,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         lineinput.regionEnd(w);
                         if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
                         lineinput.rewind_pending = false;
-                        try std.Io.Writer.print(ow, "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n\n", .{});
-                        lineinput.recall_text = last_sent;
-                        lineinput.prefill_text = last_sent;
+                        try std.Io.Writer.print(ow, "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n", .{});
+                        takebackNote(ow, takeback_extras.items.len > 0);
+                        try std.Io.Writer.print(ow, "\n", .{});
+                        const back = takebackPrefillText(last_sent);
+                        lineinput.recall_text = back;
+                        lineinput.prefill_text = back;
                         lineinput.prefill_pending = true;
                         try std.Io.File.Writer.flush(&file_writer);
                         break;
@@ -2362,8 +2559,14 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         retry_msgs = retry_overlay orelse history.items;
                     }
                     if (same_cap) {
-                        // 网关不报思考量时别写"思考 0 tok"（2026-12-11 审查）。
-                        if (response.usage.reasoning_tokens > 0) {
+                        if (response.truncated_calls > 0) {
+                            // 工具调用的参数被上限截断（2026-12-15）：不是"没有正文"，
+                            // 是调用没发完——如实说。
+                            std.Io.Writer.print(ow, "\x1b[2m  [{d} 个工具调用的参数被输出上限截断（输出 {d} tok 用满了上限 {d}），未执行 — 降为 low 以同一预算重试…]\x1b[0m\n", .{
+                                response.truncated_calls, response.usage.output_tokens, prev_cap,
+                            }) catch {};
+                        } else if (response.usage.reasoning_tokens > 0) {
+                            // 网关不报思考量时别写"思考 0 tok"（2026-12-11 审查）。
                             std.Io.Writer.print(ow, "\x1b[2m  [思考耗尽输出预算（思考 {d} tok，上限 {d}，正文只剩几个 token）— 降为 low 以同一预算重试…]\x1b[0m\n", .{
                                 response.usage.reasoning_tokens, prev_cap,
                             }) catch {};
@@ -2372,6 +2575,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                                 response.usage.output_tokens, prev_cap,
                             }) catch {};
                         }
+                    } else if (response.truncated_calls > 0) {
+                        std.Io.Writer.print(ow, "\x1b[2m  [{d} 个工具调用的参数被输出上限截断（输出 {d} tok = 上限 {d}），未执行 — 以 {d} tokens 预算重试…]\x1b[0m\n", .{
+                            response.truncated_calls, response.usage.output_tokens, prev_cap, eff_cap,
+                        }) catch {};
                     } else {
                         std.Io.Writer.print(ow, "\x1b[2m  [思考耗尽输出预算（输出 {d} tok = 上限 {d}，没有可用正文）— 以 {d} tokens 预算重试…]\x1b[0m\n", .{
                             response.usage.output_tokens, prev_cap, eff_cap,
@@ -2430,9 +2637,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
                     lineinput.rewind_pending = false;
                     evbus.emit(.user_concern_raised); // 用户打断 = 会话信号（2026-12-11）
-                    try std.Io.Writer.print(ow, "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n\n", .{});
-                    lineinput.recall_text = last_sent;
-                    lineinput.prefill_text = last_sent;
+                    try std.Io.Writer.print(ow, "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n", .{});
+                    takebackNote(ow, takeback_extras.items.len > 0);
+                    try std.Io.Writer.print(ow, "\n", .{});
+                    const back = takebackPrefillText(last_sent);
+                    lineinput.recall_text = back;
+                    lineinput.prefill_text = back;
                     lineinput.prefill_pending = true;
                     try std.Io.File.Writer.flush(&file_writer);
                     break;
@@ -2440,10 +2650,14 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 if (ate and !retry_failed) {
                     // 重试都没拿回可用的回答：照旧把这次的结果交给下面（空的
                     // 走"输出预算耗尽"提示；只剩几个 token 的照实说它是什么）。
-                    std.Io.Writer.print(ow, "  \x1b[2m[重试后模型仍把输出预算花在思考上（本轮思考 {d} tok）—{s}换模型，或 /clear 后继续]\x1b[0m\n", .{
-                        response.usage.reasoning_tokens,
-                        if (effort_setting == .auto) " 可以" else " 可 /effort auto（会自动降档重试）、",
-                    }) catch {};
+                    if (response.truncated_calls > 0) {
+                        std.Io.Writer.print(ow, "  \x1b[2m[重试后工具调用的参数仍被输出上限截断（上限 {d}）— 未执行；请调大 max_tokens，或把这一步拆小后重发]\x1b[0m\n", .{eff_cap}) catch {};
+                    } else {
+                        std.Io.Writer.print(ow, "  \x1b[2m[重试后模型仍把输出预算花在思考上（本轮思考 {d} tok）—{s}换模型，或 /clear 后继续]\x1b[0m\n", .{
+                            response.usage.reasoning_tokens,
+                            if (effort_setting == .auto) " 可以" else " 可 /effort auto（会自动降档重试）、",
+                        }) catch {};
+                    }
                     try std.Io.File.Writer.flush(&file_writer);
                 }
                 if (!ate and recovered_at_low) {
@@ -2455,7 +2669,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 }
             } else if (ate) {
                 // 固定档 + 预算已是上限：梯子走不了，但不能一声不吭地把残句当回答。
-                std.Io.Writer.print(ow, "  \x1b[2m[思考用光了输出预算（本轮思考 {d} tok，上限 {d}），正文只剩几个 token——这次回答不可用；/effort auto 会自动降档重试，也可以调大 max_tokens]\x1b[0m\n", .{ response.usage.reasoning_tokens, eff_cap }) catch {};
+                if (response.truncated_calls > 0) {
+                    std.Io.Writer.print(ow, "  \x1b[2m[工具调用的参数被输出上限截断（上限 {d}），未执行——请调大 max_tokens，或把这一步拆小后重发]\x1b[0m\n", .{eff_cap}) catch {};
+                } else {
+                    std.Io.Writer.print(ow, "  \x1b[2m[思考用光了输出预算（本轮思考 {d} tok，上限 {d}），正文只剩几个 token——这次回答不可用；/effort auto 会自动降档重试，也可以调大 max_tokens]\x1b[0m\n", .{ response.usage.reasoning_tokens, eff_cap }) catch {};
+                }
                 try std.Io.File.Writer.flush(&file_writer);
             }
 
@@ -2623,6 +2841,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 prepared.deinit(allocator);
             }
 
+            // 本批次改文件的调用共用的快照 id（见下面 trackEdit 处的说明）。
+            var batch_snap_id: ?[16]u8 = null;
             // Iterate the owned copy in history — the response was freed above.
             const last_assistant = history.items[history.items.len - 1].content;
             for (last_assistant) |block| {
@@ -2645,34 +2865,40 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         continue;
                     };
 
-                    // Backup file before modification (for rollback support)
-                    var snap_id: ?[16]u8 = null;
-                    if (turn_tools.isFileModifyingTool(tc.name)) {
-                        if (registry.getStringField(tc.input, "path")) |fp| {
-                            var sid: [16]u8 = undefined;
-                            const ts = util_time.nowMillis();
-                            for (&sid, 0..) |*byte, i| {
-                                byte.* = @truncate(@as(u64, @bitCast(ts)) +% @as(u64, i) *% 0x9e3779b97f4a7c15);
-                            }
-                            // The /config toggle used to be a placebo —
-                            // snapshots were taken unconditionally.
-                            if (switcher.settings.checkpointing_enabled) {
-                                fhist.trackEdit(fp, sid, io) catch {};
-                                snap_id = sid;
-                            }
-                        }
-                    }
-
                     // Permission check (shared gate; auto mode may delegate
-                    // the ambiguous ask case to the LLM classifier).
+                    // the ambiguous ask case to the LLM classifier).先过门、
+                    // 再备份（2026-12-15）：此前备份在门之前——被拒的编辑照样
+                    // 写盘占一个快照槽，还带着一个回滚点。
                     const approved = try turn_ask.permissionGate(tool_def, tc.input, current_mode, &switcher, allocator, r, w, ow, &file_writer, &denial_state);
                     if (!approved) {
+                        // 原因带给模型（此前一律 "denied by permission gate"）。
                         try result_blocks.append(allocator, .{ .tool_result = .{
                             .tool_use_id = try allocator.dupe(u8, tc.id),
-                            .content = try allocator.dupe(u8, "denied by permission gate"),
+                            .content = try allocator.dupe(u8, turn_ask.last_denial_reason orelse "denied by permission gate"),
                             .is_error = true,
                         } });
                         continue;
+                    }
+
+                    // Backup file before modification (for rollback support).
+                    // 一个批次一个快照：批次里所有改文件的调用共用 batch_snap_id，
+                    // 快照里存的是**批次开始前**各文件的样子（批次内同一文件的
+                    // 第二次编辑看到的还是旧原件——两次编辑之间没有执行机会）。
+                    // 回滚点因此按批次列（rollback.zig listRollbackPoints），
+                    // 与快照的内容一致。
+                    var snap_id: ?[16]u8 = null;
+                    var snap_path: ?[]const u8 = null;
+                    if (turn_tools.isFileModifyingTool(tc.name)) {
+                        if (registry.getStringField(tc.input, "path")) |fp| {
+                            // The /config toggle used to be a placebo —
+                            // snapshots were taken unconditionally.
+                            if (switcher.settings.checkpointing_enabled) {
+                                if (batch_snap_id == null) batch_snap_id = newSnapshotId();
+                                fhist.trackEdit(fp, batch_snap_id.?, io) catch {};
+                                snap_id = batch_snap_id;
+                                snap_path = fp;
+                            }
+                        }
                     }
 
                     // Capture pre-write bytes for the diff preview.
@@ -2706,6 +2932,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     try prepared.append(allocator, .{
                         .call = .{ .tool_name = tc.name, .input = tc.input, .tool_use_id = tc.id },
                         .snap_id = snap_id,
+                        .snap_path = snap_path,
                         .old_content = old_content,
                         .old_unavailable = old_unavailable,
                     });
@@ -2928,9 +3155,19 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     // Fixed for the whole turn: the prompt every op in this
                     // batch belongs to — /rewind shows it beside each point.
                     const turn_label = turn_history.turnLabelAt(history.items, history.items.len);
-                    for (prepared.items, 0..) |p, i| {
+                    for (prepared.items, 0..) |p_in, i| {
                         window_tools += 1;
-                        const errored = try turn_tools.finishToolCall(p, results[i].result, allocator, &log, &result_blocks, w, ow, &file_writer, history.items.len, util_time.nowMillis() - batch_t0, turn_label);
+                        var p = p_in;
+                        // 报错的改文件调用：文件与快照一模一样就什么都还没改，
+                        // 不记成回滚点（见 finishToolCall 的说明）。
+                        if (results[i].result.is_error and p.snap_id != null) {
+                            if (p.snap_path) |fp| {
+                                p.file_unchanged = !fhist.snapshotChangedSince(p.snap_id.?, fp, io);
+                            }
+                        }
+                        // history_len 传「工具结果入史之后」的长度：结果消息是紧跟着
+                        // 追加的那一条（见 finishToolCall 的参数说明）。
+                        const errored = try turn_tools.finishToolCall(p, results[i].result, allocator, &log, &result_blocks, w, ow, &file_writer, history.items.len + 1, util_time.nowMillis() - batch_t0, turn_label);
                         if (errored) {
                             batch_errors += 1;
                             // expected_stop (timeout kill / user cancel / declined

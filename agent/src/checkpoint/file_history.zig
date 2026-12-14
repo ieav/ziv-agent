@@ -262,6 +262,26 @@ pub const FileHistoryState = struct {
         };
     }
 
+    /// 快照之后这个文件有没有真的变过（给「报错的编辑要不要记成回滚点」用）。
+    /// 快照里没有这个文件 → false（回滚本来也管不到它）；快照记的是「新建」
+    /// 而文件现在存在 → 变过；有备份而现在内容哈希不同（或文件没了）→ 变过。
+    pub fn snapshotChangedSince(self: *Self, message_id: [16]u8, file_path: []const u8, io: std.Io) bool {
+        const idx = self.findSnapshotForMessage(message_id) orelse return false;
+        const bkp = self.snapshots.items[idx].backups.get(file_path) orelse return false;
+        const cwd = std.Io.Dir.cwd();
+        const content: ?[]u8 = std.Io.Dir.readFileAlloc(cwd, io, file_path, self.allocator, std.Io.Limit.limited(100 * 1024 * 1024)) catch |err| blk: {
+            if (err != error.FileNotFound) return true; // 读不出来：按变过处理（保守）
+            break :blk null;
+        };
+        if (content) |data| {
+            defer self.allocator.free(data);
+            if (bkp.backup_path == null) return true;
+            const full_hash = hash_mod.sha256(data);
+            return !std.mem.eql(u8, full_hash[0..16], &bkp.content_hash);
+        }
+        return bkp.backup_path != null;
+    }
+
     /// Find snapshot index for a given message_id.
     pub fn findSnapshotForMessage(self: *Self, message_id: [16]u8) ?usize {
         for (self.snapshots.items, 0..) |snap, i| {
@@ -276,3 +296,73 @@ pub const DiffStats = struct {
     deletions: usize,
     files_changed: usize,
 };
+
+// ── tests ──────────────────────────────────────────────────────────────
+
+test "trackEdit + snapshotChangedSince + restoreSnapshot (2026-12-15)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved_len = std.process.currentPath(io, &cwd_buf) catch return error.TestUnexpectedResult;
+    const saved = try alloc.dupe(u8, cwd_buf[0..saved_len]);
+    defer alloc.free(saved);
+    const scratch = std.mem.print(&cwd_buf, "/tmp/ziv_fh_{d}", .{time_mod.nowMillis()}) catch return error.TestUnexpectedResult;
+    std.Io.Dir.cwd().createDirPath(io, scratch) catch return error.TestUnexpectedResult;
+    std.process.setCurrentPath(io, scratch) catch return error.TestUnexpectedResult;
+    var restored = false;
+    defer if (!restored) {
+        std.process.setCurrentPath(io, saved) catch {};
+    };
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+
+    var fhist = FileHistoryState.init(alloc, try alloc.dupe(u8, "ck"));
+    var fh_freed = false;
+    defer if (!fh_freed) fhist.deinit();
+    const sid: [16]u8 = @splat(7);
+    try fhist.trackEdit("a.txt", sid, io); // 已有文件：备份
+    try fhist.trackEdit("b.txt", sid, io); // 还不存在：记成「新建」
+
+    // 快照之后什么都没变。
+    try std.testing.expect(!fhist.snapshotChangedSince(sid, "a.txt", io));
+    try std.testing.expect(!fhist.snapshotChangedSince(sid, "b.txt", io));
+    // 不在快照里的文件：管不到。
+    try std.testing.expect(!fhist.snapshotChangedSince(sid, "zzz.txt", io));
+    // 「新建」的文件现在存在了 → 变过。
+    try cwd.writeFile(io, .{ .sub_path = "b.txt", .data = "new\n" });
+    try std.testing.expect(fhist.snapshotChangedSince(sid, "b.txt", io));
+    // 已有文件内容变了 → 变过；删了 → 变过。
+    try cwd.writeFile(io, .{ .sub_path = "a.txt", .data = "two\n" });
+    try std.testing.expect(fhist.snapshotChangedSince(sid, "a.txt", io));
+    try cwd.writeFile(io, .{ .sub_path = "a.txt", .data = "one\n" });
+    try cwd.deleteFile(io, "a.txt");
+    try std.testing.expect(fhist.snapshotChangedSince(sid, "a.txt", io));
+    try cwd.writeFile(io, .{ .sub_path = "a.txt", .data = "changed again\n" });
+
+    // 回滚：a.txt 回到原件，b.txt（快照时不存在）被删。
+    const r = try fhist.restoreSnapshot(0, io);
+    defer {
+        for (r.restored) |p| alloc.free(p);
+        alloc.free(r.restored);
+        for (r.deleted) |p| alloc.free(p);
+        alloc.free(r.deleted);
+        for (r.failed) |p| alloc.free(p);
+        alloc.free(r.failed);
+    }
+    try std.testing.expectEqual(@as(usize, 1), r.restored.len);
+    try std.testing.expectEqual(@as(usize, 1), r.deleted.len);
+    try std.testing.expectEqual(@as(usize, 0), r.failed.len);
+    const back = try cwd.readFileAlloc(io, "a.txt", alloc, .limited(64));
+    defer alloc.free(back);
+    try std.testing.expectEqualStrings("one\n", back);
+    try std.testing.expectError(error.FileNotFound, cwd.statFile(io, "b.txt", .{}));
+
+    fhist.deinit();
+    fh_freed = true;
+    std.process.setCurrentPath(io, saved) catch {};
+    restored = true;
+    std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
+}

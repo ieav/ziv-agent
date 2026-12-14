@@ -3332,6 +3332,11 @@ class _ScriptedGateway:
                 if mock.mode == "slow_stream" and streaming:
                     mock.steps += 1
                     return self._slow()
+                if mock.mode == "tool_then_slow" and streaming:
+                    # S79：工具调用一轮，之后的流式请求都是慢流（Esc 窗口）。
+                    mock.steps += 1
+                    if mock.steps > 1:
+                        return self._slow()
                 if mock.mode == "runaway_first" and streaming:
                     mock.steps += 1
                     return self._runaway(False, mock.final_usage or {"prompt_tokens": 20, "completion_tokens": 9,
@@ -3363,6 +3368,8 @@ class _ScriptedGateway:
                     call = mock.script[mock.steps]
                 elif mock.mode == "unknown_tool" and streaming and mock.steps < 1:
                     call = ("NoSuchTool", {})
+                elif mock.mode == "tool_then_slow" and streaming and mock.steps == 1:
+                    call = probe
                 elif mock.mode == "burn_budget_second" and streaming and mock.steps == 0:
                     call = probe  # 工具轮 → 续轮把预算吃光（S48 的后半：续轮的提醒才是"落地改动"）
                 elif mock.mode == "burn_budget_second" and streaming and mock.steps == 1:
@@ -3861,6 +3868,195 @@ def s43_esc_stream_cancel():
             esc_at("after payloads began", 4.5)
             quit_and_wait(z)
             return "Esc before the first payload / after payloads began → interrupted, input recalled, nothing re-sent ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _wire_has_dangling_tool_exchange(messages):
+    """OpenAI 线格式配对检查：每个 tool_calls 后面必须紧跟它的 tool 消息，
+    tool 消息前面必须是对应的 tool_calls。返回有问题的消息下标。"""
+    bad = []
+    i = 0
+    while i < len(messages):
+        m = messages[i]
+        tcs = m.get("tool_calls")
+        if tcs:
+            ids = [t.get("id") for t in tcs]
+            j = i + 1
+            for want in ids:
+                if j >= len(messages) or messages[j].get("role") != "tool" or messages[j].get("tool_call_id") != want:
+                    bad.append(i)
+                    break
+                j += 1
+            i = j
+            continue
+        if m.get("role") == "tool":
+            bad.append(i)  # tool 消息前面没有 tool_calls（孤儿）
+        i += 1
+    return bad
+
+
+def s79_esc_after_tools_rewinds_turn():
+    """工具跑完之后的生成期 Esc（2026-12-15）。撤回回调原先只看「末尾是
+    user」就弹最后一条——而工具结果在 history 里也是 user 角色：被弹掉的是
+    tool_result，留下悬空的 assistant(tool_use)，重发即 400。现在整回合撤回：
+      A 工具一轮 → 长回答生成中 Esc → 重发的请求里不再有那一回合的
+        tool_calls / tool 消息（旧二进制：assistant(tool_calls) 后面直接接
+        user 文本），提示行说明已执行的操作不随撤回撤销；
+      B plan 模式第一轮生成期连撤两次：plan 契约帧在请求里恒只有一份
+        （旧二进制每 Esc 重发一次多一份）。"""
+    mock = _ScriptedGateway("tool_then_slow")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            mock.mode = "tool_then_slow"
+            mock.steps = 0
+            n0 = len(mock.bodies)
+            z.send("run the probe\r")
+            # 等的时候必须读 pty（S43 的纪律）：不读的话 ziv 的状态行把终端缓冲
+            # 写满、主线程阻塞在写上，第二个请求根本发不出去。
+            z.read_until("\u23fa Bash", 15)  # 工具轮的头行：第一个请求已回
+            for _ in range(1500):
+                if len(mock.request_times) >= n0 + 2:
+                    break
+                z.drain(0.05)
+            if len(mock.request_times) < n0 + 2:
+                raise Fail("the continuation round never reached the gateway")
+            z.read_until_seen("第2轮", 15)
+            while time.time() - mock.request_times[n0 + 1] < 4.5:
+                time.sleep(0.02)  # …且数据在流
+            z.clear_buf()
+            z.send("\x1b")
+            out = z.read_until("Esc — 已中断，输入已撤回", 10)
+            z.drain(0.5)
+            if "API Error" in out or "自动重试" in out:
+                raise Fail("a user cancel surfaced as an error/retry")
+            if "本回合已经执行的操作不随撤回撤销" not in out:
+                raise Fail("the whole-turn rewind note is missing")
+            mock.mode = "final"
+            mock.steps = 0
+            n1 = len(mock.bodies)
+            z.send("\r")
+            z.read_until("完成", 30)
+            again = mock.bodies[n1:]
+            if len(again) != 1:
+                raise Fail(f"re-sending made {len(again)} requests")
+            msgs = again[0]["messages"]
+            bad = _wire_has_dangling_tool_exchange(msgs)
+            if bad:
+                raise Fail(f"the resubmitted request still carries the rewound turn's tool exchange at {bad[:3]}")
+            if any(m.get("role") == "tool" or m.get("tool_calls") for m in msgs):
+                raise Fail("the rewound turn's tool call/result survived the rewind")
+            said = [m for m in msgs if m.get("role") == "user"
+                    and "run the probe" in (m.get("content") if isinstance(m.get("content"), str) else "")]
+            if len(said) != 1:
+                raise Fail(f"expected exactly one copy of the prompt after the rewind, got {len(said)}")
+            _settle(z)
+            quit_and_wait(z)
+        finally:
+            z.close()
+            shutil.rmtree(d, ignore_errors=True)
+    finally:
+        mock.close()
+
+    # B) plan 模式：第一轮生成期连撤两次。
+    mock = _ScriptedGateway("slow_stream")
+    d, z = _effort_session(mock, {"permission_mode": "plan"})
+    try:
+        try:
+            z.wait_prompt()
+            for round_no in range(2):
+                mock.mode = "slow_stream"
+                mock.steps = 0
+                n0 = len(mock.bodies)
+                # 第一次敲入；第二次输入框里已经是撤回来的那句，回车即重发。
+                z.send("frame test\r" if round_no == 0 else "\r")
+                z.read_until("第1轮", 15)
+                for _ in range(600):  # 边等边读（见 A 段的说明）
+                    if len(mock.request_times) > n0:
+                        break
+                    z.drain(0.05)
+                if len(mock.request_times) <= n0:
+                    raise Fail("the request never reached the gateway (part B)")
+                t_req = mock.request_times[n0]
+                while time.time() - t_req < 4.5:
+                    time.sleep(0.02)
+                z.clear_buf()
+                z.send("\x1b")
+                z.read_until("Esc — 已中断，输入已撤回", 10)
+                z.drain(0.5)
+            mock.mode = "final"
+            mock.steps = 0
+            z.send("\r")
+            z.read_until("完成", 30)
+            msgs = mock.bodies[-1]["messages"]
+            contracts = [m for m in msgs if isinstance(m.get("content"), str) and "You are in PLAN MODE" in m["content"]]
+            if len(contracts) != 1:
+                raise Fail(f"expected exactly one plan-mode contract frame, got {len(contracts)}")
+            said = [m for m in msgs if isinstance(m.get("content"), str) and m["content"].strip() == "frame test"]
+            if len(said) != 1:
+                raise Fail(f"expected exactly one copy of the prompt, got {len(said)}")
+            quit_and_wait(z)
+            return "Esc after tools rewinds the whole turn (resend is wire-valid, note shown); plan contract frame never duplicates ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s80_rewind_keeps_files_and_dialogue_in_step():
+    """/rewind 到第 k 个点（2026-12-15）：文件停在批次 k 之后，**对话也停在
+    批次 k 之后**。此前 op_log 记的是工具结果入史之前的长度，截断后
+    repairToolPairing 把第 k 批的 tool_use 也修掉——文件改了、对话却退回改
+    之前。两次 FileWrite 分两个批次，/rewind [1] 之后文件是第一版，下一个
+    请求里还留着第一次编辑的 tool_calls + tool 消息、没有第二次的。"""
+    mock = _ScriptedGateway("script")
+    mock.script = [("FileWrite", {"path": "s80.txt", "content": "A\\n"}),
+                   ("FileWrite", {"path": "s80.txt", "content": "B\\n"})]
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.send("write it\r")
+            z.read_until("完成", 30)
+            _settle(z)
+            with open(os.path.join(d, "s80.txt"), encoding="utf-8") as f:
+                if f.read() != "B\\n":
+                    raise Fail("setup: the two scripted writes did not land")
+            z.send("/rewind\r")
+            out = z.read_until("Select rollback point", 10)
+            if "Rollback points (2)" not in out:
+                raise Fail(f"expected two rollback points (one per batch): {out[-300:]!r}")
+            z.send("1\r")
+            z.read_until("Proceed? [y/N]", 10)
+            z.send("y\r")
+            z.read_until("Rollback complete", 10)
+            z.drain(0.5)
+            with open(os.path.join(d, "s80.txt"), encoding="utf-8") as f:
+                got = f.read()
+            if got != "A\\n":
+                raise Fail(f"after /rewind [1] the file should hold the FIRST write, got {got!r}")
+            mock.mode = "final"
+            mock.steps = 0
+            z.send("continue\r")
+            z.read_until("完成", 30)
+            msgs = mock.bodies[-1]["messages"]
+            if _wire_has_dangling_tool_exchange(msgs):
+                raise Fail("the request after /rewind carries a dangling tool exchange")
+            wrote = []
+            for m in msgs:
+                for tc in (m.get("tool_calls") or []):
+                    if tc.get("function", {}).get("name") == "FileWrite":
+                        wrote.append(tc["function"].get("arguments", ""))
+            if len(wrote) != 1 or "A" not in wrote[0]:
+                raise Fail(f"the dialogue should still hold the FIRST write only, got {wrote!r}")
+            quit_and_wait(z)
+            return "/rewind [1]: file back to the first write, dialogue keeps the first write's exchange ✓"
         finally:
             z.close()
     finally:
@@ -6081,6 +6277,8 @@ SCENARIOS = [
     ("S76 subagent write access is asked first (y edits, N does not)", s76_subagent_write_ask),
     ("S77 broken settings file: notice, .broken backup, read-only start", s77_broken_settings),
     ("S78 auto mode: a failed classifier asks the user instead of allowing", s78_classifier_fail_asks),
+    ("S79 Esc after tools rewinds the whole turn; regenerable frames never duplicate", s79_esc_after_tools_rewinds_turn),
+    ("S80 /rewind keeps files and dialogue in step", s80_rewind_keeps_files_and_dialogue_in_step),
     ("S81 user settings stay the user's (layered project)", s81_user_settings_stay_the_users),
     ("S82 auto mode: destructive commands are refused, then asked on an exact repeat", s82_destructive_two_step),
 ]
