@@ -38,6 +38,8 @@ pub const CronScheduler = struct {
     /// 争——调度线程会读到已搬迁的旧内存。自旋锁护住三处访问（add/
     /// 迭代/drain 索引取值；task_fn 在锁外跑，SQLite/长任务不持锁）。
     mutex: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// 有失效的 one-shot 等着摘（见 removeTaskByName）。主线程 drainDue 收尾时处理。
+    compact_requested: bool = false,
 
     const Self = @This();
 
@@ -87,6 +89,22 @@ pub const CronScheduler = struct {
         defer self.unlock();
         for (self.tasks.items) |*t| {
             if (std.mem.eql(u8, t.name, name)) t.enabled.store(false, .release);
+        }
+    }
+
+    /// 摘除请求（任意线程，2026-12-15）：先按名失效，再请主线程在**收件箱
+    /// 排空时**把它从列表里摘掉。不在这里直接摘——到期收件箱里存的是任务
+    /// **下标**，此刻摘掉一条，排队中的下标就指到别的任务上（一个到期的
+    /// 健康检查会变成刚装的唤醒，立刻触发）。只摘「已失效的 one-shot」
+    /// （覆盖式安装换下来的旧唤醒）；此前它们永远留在表里，长会话只增不减。
+    pub fn removeTaskByName(self: *Self, name: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        for (self.tasks.items) |*t| {
+            if (std.mem.eql(u8, t.name, name) and t.one_shot) {
+                t.enabled.store(false, .release);
+                self.compact_requested = true;
+            }
         }
     }
 
@@ -163,7 +181,30 @@ pub const CronScheduler = struct {
             if (one_shot) {
                 self.lock();
                 if (i < self.tasks.items.len) self.tasks.items[i].enabled.store(false, .release);
+                // 触发过的 one-shot 也是「已失效的 one-shot」：下一次排空时摘掉。
+                self.compact_requested = true;
                 self.unlock();
+            }
+        }
+        // 摘除换下来的旧唤醒：此刻收件箱是空的（上面的 while 刚排空），
+        // 锁内再确认一次——调度线程的入队与这里的摘除同一把锁，确认之后到
+        // 解锁之间不会再有旧下标进来。收件箱不空就留到下一次。
+        if (self.compact_requested) {
+            self.lock();
+            defer self.unlock();
+            self.compact_requested = false;
+            if (self.due_inbox.isEmpty()) {
+                var k: usize = 0;
+                while (k < self.tasks.items.len) {
+                    const t = self.tasks.items[k];
+                    if (t.one_shot and !t.enabled.load(.monotonic)) {
+                        _ = self.tasks.orderedRemove(k);
+                        continue;
+                    }
+                    k += 1;
+                }
+            } else {
+                self.compact_requested = true;
             }
         }
     }

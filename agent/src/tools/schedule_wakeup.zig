@@ -18,6 +18,7 @@ const task_mod = @import("../task/mod.zig");
 const attachment = @import("../util/attachment.zig");
 const wincompat = @import("../util/wincompat.zig");
 const env = @import("../util/env.zig");
+const time_mod = @import("../util/time.zig");
 
 pub const MIN_DELAY_S: u64 = 60;
 pub const MAX_DELAY_S: u64 = 3600;
@@ -61,10 +62,10 @@ pub fn scheduleWakeupExecute(ctx_opaque: ?*anyopaque, alloc: std.mem.Allocator, 
         }
     }
 
-    // 覆盖式：一次一个唤醒 job。先失效旧 job（锁内——见 🟡4/🟢8），
+    // 覆盖式：一次一个唤醒 job。先失效并摘掉旧 job（锁内——见 🟡4/🟢8），
     // 再换 prompt（prompt_lock 内交换）。顺序刻意：若先换后失效，被
     // 替换掉的旧 job 在窗口期到点会把【新】prompt 提前送出。
-    wctx.sched.disableTaskByName("wakeup");
+    wctx.sched.removeTaskByName("wakeup");
     const prompt_owned = wctx.alloc.dupe(u8, prompt) catch
         return registry.ToolResult{ .output = alloc.dupe(u8, "wakeup install failed (oom)") catch "", .is_error = true };
     promptLock(wctx);
@@ -82,10 +83,15 @@ pub fn scheduleWakeupExecute(ctx_opaque: ?*anyopaque, alloc: std.mem.Allocator, 
     }
     const interval_ms: u64 = delay_s * 1000 / @max(scale, 1);
 
+    // `last_run` 记**现在**（2026-12-15）：cron 把 `last == 0` 当作「立刻
+    // 到期」——此前装上时留 0，说好 5 分钟后唤醒，下一个 1s tick 就进收件箱，
+    // 回合里的安静片一排空就触发。周期任务（图谱扫描）早就为此传了 nowMillis，
+    // 这里漏了。
+    const installed_at = std.atomic.Value(i64).init(time_mod.nowMillis());
     wctx.sched.addTask(.{
         .name = "wakeup",
         .interval_ms = interval_ms,
-        .last_run = std.atomic.Value(i64).init(0),
+        .last_run = installed_at,
         .enabled = std.atomic.Value(bool).init(true),
         .task_fn = wakeupFire,
         .ctx = @ptrCast(wctx),
@@ -145,31 +151,39 @@ test "T3.2 wakeup: install → one-shot fire fills auto_submit, refire impossibl
     try std.testing.expect(sched.tasks.items.len == 1);
     try std.testing.expectEqualStrings("wakeup", sched.tasks.items[0].name);
 
-    // 到点：主线程 drain → slot 填充 + job 失效。
-    sched.tasks.items[0].interval_ms = 1;
+    // 到点之前：间隔是 60s，装上之后调度线程转几圈也**不得**进收件箱
+    // （2026-12-15：此前 last_run=0 被 cron 当作「立刻到期」，唤醒在 ~1s
+    // 内就触发；旧测试在这里把 interval 改成 1ms，等于没测延迟）。
     try sched.start();
-    var spins: usize = 0;
-    while (sched.due_inbox.isEmpty() and spins < 200) : (spins += 1) wincompat.sleepMs(10);
-    sched.drainDue();
-    try std.testing.expect(slot != null);
-    try std.testing.expectEqualStrings("check the build", slot.?);
-    try std.testing.expect(!sched.tasks.items[0].enabled.load(.monotonic));
-    alloc.free(slot.?);
-    slot = null;
-    // one-shot 不会再触发（enabled=false，drainDue 跳过）
-    spins = 0;
-    while (sched.due_inbox.isEmpty() and spins < 50) : (spins += 1) wincompat.sleepMs(10);
+    wincompat.sleepMs(350);
     sched.drainDue();
     try std.testing.expect(slot == null);
 
-    // 覆盖式安装释放旧 prompt
+    // 间隔过完：把「上次运行」拨回 61s 前，下一个 tick 进收件箱，主线程排空
+    // → slot 填充 + job 失效。
+    sched.tasks.items[0].last_run.store(time_mod.nowMillis() - 61_000, .release);
+    var spins: usize = 0;
+    while (sched.due_inbox.isEmpty() and spins < 300) : (spins += 1) wincompat.sleepMs(10);
+    sched.drainDue();
+    sched.stop();
+    try std.testing.expect(slot != null);
+    try std.testing.expectEqualStrings("check the build", slot.?);
+    alloc.free(slot.?);
+    slot = null;
+    // one-shot 不会再触发（已失效并当场摘掉——此前每次调用都往表里追加一条，
+    // 长会话只增不减）。
+    try std.testing.expectEqual(@as(usize, 0), sched.tasks.items.len);
+    sched.drainDue();
+    try std.testing.expect(slot == null);
+
+    // 覆盖式安装：换下来的旧 job 失效并在下一次排空时摘掉，表里只剩新的。
     const input2 = try std.json.parseFromSliceLeaky(std.json.Value, jalloc, "{\"prompt\":\"second\"}", .{});
     const res2 = try scheduleWakeupExecute(@ptrCast(&wctx), alloc, input2, undefined);
     alloc.free(res2.output);
     try std.testing.expectEqualStrings("second", wctx.active_prompt.?);
-    // 覆盖同时失效旧 job（disableTaskByName 锁内路径）并装新 job
-    try std.testing.expect(!sched.tasks.items[0].enabled.load(.monotonic));
-    try std.testing.expect(sched.tasks.items.len == 2);
+    try std.testing.expectEqual(@as(usize, 1), sched.tasks.items.len);
+    try std.testing.expect(sched.tasks.items[0].enabled.load(.monotonic));
+    try std.testing.expect(sched.tasks.items[0].last_run.load(.acquire) > 0);
     wctx.alloc.free(wctx.active_prompt.?);
     wctx.active_prompt = null;
 }
