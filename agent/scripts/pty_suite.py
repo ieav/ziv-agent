@@ -6447,6 +6447,39 @@ def s86_headless_destructive_denied():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s87_esc_interrupts_run():
+    """`/run` 起的工具可以被 Esc 中断（2026-12-15）。/run 此前在主线程同步执行、
+    不读键盘：`/run Bash sleep 30` 只能等它自己结束。现在工具在工作线程上跑，
+    主线程轮询——Esc 后几秒内提示符回来，并打出「/run 已取消」；正常的短命令
+    照常出结果。"""
+    mock = _ScriptedGateway("script")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.send('/run Bash {"command":"echo s87-ok"}\r')
+            out = z.read_until("s87-ok", 15)
+            z.drain(0.3)
+            if "已取消" in out:
+                raise Fail("a plain /run was reported as canceled: " + out[-300:])
+            z.clear_buf()
+            z.send('/run Bash {"command":"sleep 30"}\r')
+            z.read_until("/run Bash", 10)  # 状态行：工具已在跑
+            t0 = time.time()
+            z.send("\x1b")
+            out = z.read_until("/run 已取消", 10)
+            elapsed = time.time() - t0
+            if elapsed > 8:
+                raise Fail(f"Esc did not interrupt /run: {elapsed:.1f}s")
+            z.drain(0.5)
+            quit_and_wait(z)
+            return f"/run: plain command intact; Esc interrupts sleep 30 in {elapsed:.1f}s ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -6534,6 +6567,7 @@ SCENARIOS = [
     ("S84 ScheduleWakeup honors its delay (nothing fires within 4s of a 120s delay)", s84_wakeup_waits_full_delay),
     ("S85 Esc during a dispatch cancels the in-flight subagents", s85_esc_cancels_dispatch),
     ("S86 headless auto mode: destructive commands are denied without waiting", s86_headless_destructive_denied),
+    ("S87 Esc interrupts a tool started by /run", s87_esc_interrupts_run),
 ]
 
 

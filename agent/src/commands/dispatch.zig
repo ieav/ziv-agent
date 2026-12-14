@@ -28,12 +28,75 @@ const history_cmds = @import("history_cmds.zig");
 const turn_ask = @import("../turn/ask.zig");
 const turn_history = @import("../turn/history.zig");
 const stream_mod = @import("../turn/stream.zig");
+
+/// /run 的工具在工作线程上跑、主线程轮询按键（2026-12-15）。此前主线程同步
+/// execute：`/run Bash {"command":"sleep 100"}`、`/run agent …` 起来后 Esc 无效，
+/// 只能等它自己结束。取消走与 agent 回合同一个槽位（util/cancel.toolBatchCancel）
+/// ——Bash / MCP 的看门狗看到它就杀进程组，agent 派发的钩子把在飞的子代理停掉。
+const RunJob = struct {
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    err: ?anyerror = null,
+    result: registry.ToolResult = .{ .output = "" },
+    fn run(self: *@This(), def: *const registry.ToolDefinition, input: std.json.Value, al: std.mem.Allocator, io: std.Io) void {
+        self.result = def.execute(al, input, io) catch |e| {
+            self.err = e;
+            self.done.store(true, .release);
+            return;
+        };
+        self.done.store(true, .release);
+    }
+};
+
+/// `true` = 用户按了 Esc / Ctrl-C（批次已取消，工具带着取消结果回来）。
+fn runToolWithEsc(ctx: *ReplCtx, tool_name: []const u8, def: *const registry.ToolDefinition, input: std.json.Value, al: std.mem.Allocator, job: *RunJob) bool {
+    cancel_mod.toolBatchReset(); // 新批次一个新槽位——上一批残留的 true 会让工具空跑
+    const th = std.Thread.spawn(.{}, RunJob.run, .{ job, def, input, al, ctx.io }) catch {
+        // 起不了线程（极端资源情况）：退回同步执行，行为同前。
+        job.result = def.execute(al, input, ctx.io) catch |e| {
+            job.err = e;
+            return false;
+        };
+        return false;
+    };
+    th.detach();
+    lineinput.regionBegin(ctx.w, "⚙ /run · Esc 中断");
+    var frame: usize = 0;
+    var last_status: i64 = 0;
+    var run_cancelled = false;
+    while (!job.done.load(.acquire)) {
+        const n = termio.pollInput(25);
+        if (n == 1) {
+            if (lineinput.editorLiveKey(ctx.r, ctx.w) and !run_cancelled) {
+                run_cancelled = true;
+                cancel_mod.toolBatchCancel();
+                lineinput.regionStatus(ctx.w, "⏳ 正在取消 /run…");
+                std.Io.File.Writer.flush(ctx.file_writer) catch {};
+            }
+        } else if (n == 0 and !run_cancelled) {
+            const now = util_time.nowMillis();
+            if (now - last_status >= 500) {
+                last_status = now;
+                frame += 1;
+                var sb: [128]u8 = undefined;
+                const st = std.mem.print(&sb, "{s} /run {s} · Esc 中断", .{ format_mod.spinnerFrame(frame), tool_name }) catch "⚙ /run";
+                lineinput.regionStatus(ctx.w, st);
+                std.Io.File.Writer.flush(ctx.file_writer) catch {};
+            }
+        }
+    }
+    cancel_mod.toolBatchReset(); // 槽位不能带着 true 进下一个批次
+    lineinput.regionEnd(ctx.w);
+    return run_cancelled;
+}
 const session_store_mod = @import("../session/session_store.zig");
 const session_store_mod_code = @import("../knowledge/code_index.zig");
 const menu = @import("../util/menu.zig");
 const zivroot = @import("../util/zivroot.zig");
 const turn_tools = @import("../turn/tools.zig");
 const registry = @import("../tools/registry.zig");
+const cancel_mod = @import("../util/cancel.zig");
+const format_mod = @import("../util/format.zig");
+const termio = @import("../util/termio.zig");
 const op_log = @import("../checkpoint/op_log.zig");
 const file_history = @import("../checkpoint/file_history.zig");
 const turn_clock = @import("../util/turn_clock.zig");
@@ -830,13 +893,19 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 }
             }
 
-            const result = run_tool.execute(allocator, parsed, ctx.io) catch |err| {
+            var run_job = RunJob{};
+            const run_cancelled = runToolWithEsc(ctx, tool_name, run_tool, parsed, allocator, &run_job);
+            if (run_cancelled) {
+                try std.Io.Writer.print(ctx.w, "  \x1b[2m[Esc — /run 已取消]\x1b[0m\n", .{});
+            }
+            if (run_job.err) |err| {
                 logger.err("Tool /run failed: {s} error={}", .{ tool_name, err });
                 try std.Io.Writer.print(ctx.w, "  Tool error: {}\n\n", .{err});
                 _ = ctx.log.record(tool_name, "execution", "error", run_snap_id, false, ctx.history.items.len, turn_history.turnLabelAt(ctx.history.items, ctx.history.items.len)) catch {};
                 try std.Io.File.Writer.flush(ctx.file_writer);
                 return .handled;
-            };
+            }
+            const result = run_job.result;
             hooks_mod.postToolUse(allocator, ctx.io, tool_name, parsed, result.output);
 
             // Same /last ring as agent-loop calls (finishToolCall) —

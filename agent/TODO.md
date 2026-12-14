@@ -1655,5 +1655,5 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 - `FileWrite` / `FileEdit` 非原子写：写半截被杀或满盘会留下空 / 残文件（`tools/file_write.zig`、`tools/file_edit.zig`）。
 - 符号链接的技能目录和 `CLAUDE.md` / `ziv.md` 被静默忽略：`skills/loader.zig`、`rules/ziv_md.zig` 只认 `.directory` / `.file`。
 - 记忆系统窄场景：多窗口抢同一 `.reply` 时败者可能误报「连续 3 次解析失败放弃存档」（`memory_ops.zig`）；向量重建第一条就标记新版本、中途被杀会漏索引（`vec_dedup.zig`）；同步提取档超时丢弃的线程与 `existing_prompt_buf` 刷新有 UAF 竞态（`memory_ops.zig`）。
-- `/run` 在主线程同步执行工具，没有 Esc 轮询：`/run Bash {"command":"sleep 100"}`、`/run agent …` 起来后 Esc 无效（`commands/dispatch.zig` 的 `/run` 分支；补验 S85 时发现）。
+- ~~`/run` 在主线程同步执行工具，没有 Esc 轮询~~ → **已修（2026-12-15，用户指示）**：`/run` 的工具改在工作线程上跑，主线程轮询按键，取消走与 agent 回合同一个批次取消槽位（`commands/dispatch.zig` `runToolWithEsc`）；Bash / MCP 的看门狗与 agent 派发的钩子看到槽位就停。pty **S87**（`/run Bash sleep 30` + Esc 立刻回来并打「/run 已取消」；普通 `/run` 不受影响）。
 
