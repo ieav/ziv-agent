@@ -3868,6 +3868,50 @@ def s43_esc_stream_cancel():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s81_user_settings_stay_the_users():
+    """配置分层（2026-12-15）：在带 `.ziv/settings.json` 的项目里做一次保存
+    （Ctrl+O 切显示档即写盘），用户层的 settings.json 只多/改归用户层的键——
+    项目层的 permission_mode / deny_rules / 自定义键一个都不该进去。此前
+    saveSettings 把三层合并后的整份设置写回用户层：项目配置被永久写进全局
+    文件、带到所有项目。项目文件本身逐字节不变。"""
+    import json
+    d = tempfile.mkdtemp(prefix="ziv-layers-")  # 不需要网关：这一场景不发消息
+    try:
+        os.makedirs(os.path.join(d, ".ziv"), exist_ok=True)
+        proj = os.path.join(d, ".ziv", "settings.json")
+        proj_text = json.dumps({
+            "permission_mode": "bypass",
+            "deny_rules": ["Bash(rm -rf /tmp/s81*)"],
+            "custom_proj": {"a": 1},
+        })
+        with open(proj, "w", encoding="utf-8") as f:
+            f.write(proj_text)
+        z = ZivSession(reuse_dir=d, settings=proj_text + "\n")
+        try:
+            z.wait_prompt()
+            user_file = os.path.join(d, ".config", "ziv", "settings.json")
+            z.send("\x0f")  # Ctrl+O：显示档 full → brief，即写盘
+            z.read_until("工具输出: 简要", 10)
+            z.drain(0.5)
+            with open(user_file, encoding="utf-8") as f:
+                saved = json.loads(f.read())
+            if saved.get("tool_output_display") != "brief":
+                raise Fail("the user-layer change itself was not saved: " + str(saved.get("tool_output_display")))
+            for leaked in ("permission_mode", "deny_rules", "custom_proj"):
+                if leaked in saved:
+                    raise Fail(f"project-layer key {leaked!r} leaked into the user settings.json")
+            with open(proj, encoding="utf-8") as f:
+                after = f.read()
+            if after != proj_text + "\n":  # 构造器写入时带一个换行
+                raise Fail("the project settings file was rewritten by a user-layer save")
+            quit_and_wait(z)
+            return "a save in a layered project touches only the user's own keys; project file untouched ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def s82_destructive_two_step():
     """auto 模式下的破坏性命令（2026-12-15，用户裁定）：第一次直接拒（不问分类
     器、不弹窗），给模型的回话说明「用户明确要的话原样重发一次」；模型原样重发
@@ -5350,16 +5394,24 @@ def s64_config_pickers():
         if "✓ 已自动保存" not in out:
             raise Fail("① picking a mode must save: " + out[-300:])
         hit("ziv[dontask]")  # 活权限门跟着走（提示符标签读 current_mode）
-        if settings_json().get("permission_mode") != "dont_ask":
-            raise Fail("① permission_mode not persisted: " + str(settings_json().get("permission_mode")))
+        # 2026-12-15 起「各归各层」：这个会话的 permission_mode 来自项目层
+        # （ZivSession 的 .ziv/settings.json），改动写回项目层，**不进**用户层文件。
+        proj_settings = os.path.join(d, ".ziv", "settings.json")
+        with open(proj_settings, encoding="utf-8") as f:
+            proj = _json.load(f)
+        if proj.get("permission_mode") != "dont_ask":
+            raise Fail("① permission_mode not persisted to the layer that defines it (project): " + str(proj.get("permission_mode")))
+        if "permission_mode" in settings_json():
+            raise Fail("① a project-defined key leaked into the user settings.json")
         z.send("/mode\r")
         out = hit("权限模式（当前: Don't Ask）")
         if "Don't Ask — 自动拒绝  ●" not in plain(out):
             raise Fail("① the current mode must be marked and focused: " + out[-300:])
         z.send("\x1b[B\x1b")
         hit("[取消]")
-        if settings_json().get("permission_mode") != "dont_ask":
-            raise Fail("① Esc must not write: " + str(settings_json().get("permission_mode")))
+        with open(proj_settings, encoding="utf-8") as f:
+            if _json.load(f).get("permission_mode") != "dont_ask":  # 定义它的那一层（项目层）没被 Esc 改动
+                raise Fail("① Esc must not write")
         z.send("/mode plan\r")
         hit("Permission mode: Plan (read-only)")  # 带参直切不变
         # ② /style 选择器
@@ -6029,6 +6081,7 @@ SCENARIOS = [
     ("S76 subagent write access is asked first (y edits, N does not)", s76_subagent_write_ask),
     ("S77 broken settings file: notice, .broken backup, read-only start", s77_broken_settings),
     ("S78 auto mode: a failed classifier asks the user instead of allowing", s78_classifier_fail_asks),
+    ("S81 user settings stay the user's (layered project)", s81_user_settings_stay_the_users),
     ("S82 auto mode: destructive commands are refused, then asked on an exact repeat", s82_destructive_two_step),
 ]
 

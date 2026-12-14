@@ -11,6 +11,7 @@ const env_mod = @import("util/env.zig");
 const zivroot = @import("util/zivroot.zig");
 const rule_parser = @import("tools/rule_parser.zig");
 const hooks_mod = @import("hooks/hooks.zig");
+const registry_mod = @import("tools/registry.zig");
 const effort_mod = @import("llm/effort.zig");
 const logger = @import("util/log.zig");
 const time_mod = @import("util/time.zig");
@@ -109,7 +110,35 @@ pub const Settings = struct {
     max_snapshots: u32 = 100,
     checkpointing_enabled: bool = true,
     system_prompt: ?[]const u8 = null,
+    /// 受管键的来源层（2026-12-15）：加载时每个键**最后一次**由哪一层给出
+    /// （local > project > user）。保存用户层时，被更高层给出的键不动——它归
+    /// 那一层管（`syncOverriddenLayersAt` 会把运行时的改动写回那一层）。
+    /// 此前 saveSettings 把三层合并后的整份值写回用户层：在带
+    /// `.ziv/settings.json` 的仓库里按一次 Ctrl+O，项目层的 hooks / 规则 /
+    /// permission_mode / system_prompt 就被永久写进全局配置、带到所有项目。
+    origins: [@typeInfo(ManagedKey).@"enum".field_names.len]SettingSource = @splat(.user_settings),
 
+    pub fn originOf(self: *const Settings, key: ManagedKey) SettingSource {
+        return self.origins[@backingInt(key)];
+    }
+
+    fn noteOrigin(self: *Settings, key: ManagedKey, layer: SettingSource) void {
+        self.origins[@backingInt(key)] = layer;
+    }
+
+    /// 这个键现在是不是归用户层管（没被项目 / 本地层覆盖）。
+    pub fn ownedByUserLayer(self: *const Settings, key: ManagedKey) bool {
+        return self.originOf(key) == .user_settings;
+    }
+    /// saveSettings 管的键。api_keys 的子键也各占一项。
+    pub const ManagedKey = enum {
+        permission_mode, output_style, tool_output_display, reasoning_effort,
+        default_model, default_backend, system_prompt, max_tokens, memory_budget_tokens,
+        subagent_concurrency, agent_loop_limit, context_window, max_snapshots,
+        auto_fix, auto_deep_compact, related_memory_retrieval, checkpointing_enabled,
+        mcp_autostart, mcp_trust_readonly_hint,
+        openai, openai_base_url, anthropic, anthropic_base_url, brave, ollama_host,
+    };
     pub const ApiKeys = struct {
         openai: ?[]const u8 = null,
         openai_base_url: ?[]const u8 = null,
@@ -130,6 +159,27 @@ pub const Settings = struct {
         brave: bool = false,
     };
 };
+
+/// 顶层键名是否归 saveSettings 管（其余键保存时原样保留）。
+fn isManagedTopLevel(name: []const u8) bool {
+    const containers = [_][]const u8{ "api_keys", "allow_rules", "deny_rules", "ask_rules", "hooks" };
+    for (containers) |c| {
+        if (std.mem.eql(u8, name, c)) return true;
+    }
+    const scalars = [_][]const u8{ "permission_mode", "output_style", "tool_output_display", "reasoning_effort", "default_model", "default_backend", "system_prompt", "max_tokens", "memory_budget_tokens", "subagent_concurrency", "agent_loop_limit", "context_window", "max_snapshots", "auto_fix", "auto_deep_compact", "related_memory_retrieval", "checkpointing_enabled", "mcp_autostart", "mcp_trust_readonly_hint" };
+    for (scalars) |k| {
+        if (std.mem.eql(u8, name, k)) return true;
+    }
+    return false;
+}
+
+fn isManagedApiSubkey(name: []const u8) bool {
+    const known = [_][]const u8{ "openai", "openai_base_url", "anthropic", "anthropic_base_url", "brave", "ollama_host" };
+    for (known) |k| {
+        if (std.mem.eql(u8, name, k)) return true;
+    }
+    return false;
+}
 
 /// 损坏的配置文件（2026-12-14，TODO P60 B6）。此前读不出来 / 解析不了的
 /// settings 文件被**静默整份忽略**——里面配的拒绝规则、询问规则、钩子全部不
@@ -296,20 +346,24 @@ fn loadFromUserSettings(settings: *Settings, allocator: std.mem.Allocator, io: s
     defer allocator.free(dir);
     const path = try std.fs.path.join(allocator, &.{ dir, "settings.json" });
     defer allocator.free(path);
-    loadJsonIntoSettings(settings, allocator, io, path) catch {};
+    loadJsonIntoSettings(settings, allocator, io, path, .user_settings) catch {};
 }
 
 fn loadFromProjectSettings(settings: *Settings, allocator: std.mem.Allocator, io: std.Io) !void {
     var pb: [std.fs.max_path_bytes]u8 = undefined;
-    loadJsonIntoSettings(settings, allocator, io, zivroot.sub(&pb, "settings.json")) catch {};
+    loadJsonIntoSettings(settings, allocator, io, zivroot.sub(&pb, "settings.json"), .project_settings) catch {};
 }
 
 fn loadFromLocalSettings(settings: *Settings, allocator: std.mem.Allocator, io: std.Io) !void {
     var lb: [std.fs.max_path_bytes]u8 = undefined;
-    loadJsonIntoSettings(settings, allocator, io, zivroot.sub(&lb, "settings.local.json")) catch {};
+    loadJsonIntoSettings(settings, allocator, io, zivroot.sub(&lb, "settings.local.json"), .local_settings) catch {};
 }
 
-fn loadJsonIntoSettings(settings: *Settings, allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+/// 把一层文件读进 settings。`layer` 是这一份文件所在的层：受管的标量键
+/// 「后层覆盖前层」，并记下来源（Settings.origins）；规则表与钩子
+/// **合并**（2026-12-15，此前是整表覆盖——项目层只要写了 deny_rules，用户层
+/// 手写的拒绝规则就整体消失；要收紧请用 deny 规则，它在管线里优先于 allow）。
+fn loadJsonIntoSettings(settings: *Settings, allocator: std.mem.Allocator, io: std.Io, path: []const u8, layer: SettingSource) !void {
     const contents = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, allocator, std.Io.Limit.limited(1024 * 1024)) catch |e| {
         // 文件不存在（含父目录不存在）是常态；其余的读失败要留痕。
         if (e != error.FileNotFound and e != error.NotDir and e != error.OutOfMemory) {
@@ -333,143 +387,224 @@ fn loadJsonIntoSettings(settings: *Settings, allocator: std.mem.Allocator, io: s
     // NOTE: every string assigned below must be duped — slices into `parsed`
     // dangle after this function returns (the DOM is freed by defer above).
     if (json_helpers.getString(value, "default_model")) |model| {
+        settings.noteOrigin(.default_model, layer);
         settings.default_model = try allocator.dupe(u8, model);
     }
     if (json_helpers.getInt(value, "max_snapshots")) |ms| {
         if (ms > 0 and ms <= 10000) {
+            settings.noteOrigin(.max_snapshots, layer);
             settings.max_snapshots = @intCast(ms);
         }
     }
     if (json_helpers.getInt(value, "max_tokens")) |mt| {
         if (mt > 0 and mt <= 128000) {
+            settings.noteOrigin(.max_tokens, layer);
             settings.max_tokens = @intCast(mt);
         }
     }
     if (json_helpers.getInt(value, "memory_budget_tokens")) |mb| {
         if (mb >= 200 and mb <= 8000) {
+            settings.noteOrigin(.memory_budget_tokens, layer);
             settings.memory_budget_tokens = @intCast(mb);
         }
     }
     if (json_helpers.getBool(value, "auto_fix")) |af| {
+        settings.noteOrigin(.auto_fix, layer);
         settings.auto_fix = af;
     }
     if (json_helpers.getBool(value, "auto_deep_compact")) |adc| {
+        settings.noteOrigin(.auto_deep_compact, layer);
         settings.auto_deep_compact = adc;
     }
     if (json_helpers.getBool(value, "related_memory_retrieval")) |rmr| {
+        settings.noteOrigin(.related_memory_retrieval, layer);
         settings.related_memory_retrieval = rmr;
     }
     if (json_helpers.getInt(value, "subagent_concurrency")) |sc| {
         if (sc >= 1 and sc <= 10) {
+            settings.noteOrigin(.subagent_concurrency, layer);
             settings.subagent_concurrency = @intCast(sc);
         }
     }
     if (json_helpers.getBool(value, "mcp_autostart")) |ma| {
+        settings.noteOrigin(.mcp_autostart, layer);
         settings.mcp_autostart = ma;
     }
     if (json_helpers.getBool(value, "mcp_trust_readonly_hint")) |t| {
+        settings.noteOrigin(.mcp_trust_readonly_hint, layer);
         settings.mcp_trust_readonly_hint = t;
     }
     if (json_helpers.getString(value, "output_style")) |os| {
         if (@import("system_prompt.zig").styleValid(os)) {
+            settings.noteOrigin(.output_style, layer);
             settings.output_style = try allocator.dupe(u8, os);
         }
     }
     if (json_helpers.getString(value, "tool_output_display")) |td| {
         // 三个合法字面量；非法值回落字段默认 key（与档位原子默认一致）。
         if (std.mem.eql(u8, td, "full") or std.mem.eql(u8, td, "brief") or std.mem.eql(u8, td, "key")) {
+            settings.noteOrigin(.tool_output_display, layer);
             settings.tool_output_display = try allocator.dupe(u8, td);
         }
     }
     if (json_helpers.getString(value, "reasoning_effort")) |re| {
         if (effort_mod.settingValid(re)) {
+            settings.noteOrigin(.reasoning_effort, layer);
             settings.reasoning_effort = try allocator.dupe(u8, re);
         }
     }
     if (json_helpers.getInt(value, "agent_loop_limit")) |al| {
         if (al >= 1 and al <= 200) {
+            settings.noteOrigin(.agent_loop_limit, layer);
             settings.agent_loop_limit = @intCast(al);
         }
     }
     if (json_helpers.getInt(value, "context_window")) |cw| {
         if (cw >= 0 and cw <= 10_000_000) {
+            settings.noteOrigin(.context_window, layer);
             settings.context_window = @intCast(cw);
         }
     }
     if (json_helpers.getBool(value, "checkpointing_enabled")) |ce| {
+        settings.noteOrigin(.checkpointing_enabled, layer);
         settings.checkpointing_enabled = ce;
     }
 
     // Parse permission mode
     if (json_helpers.getString(value, "permission_mode")) |mode_str| {
+        settings.noteOrigin(.permission_mode, layer);
         if (std.mem.eql(u8, mode_str, "default")) settings.permission_mode = .default else if (std.mem.eql(u8, mode_str, "accept_edits")) settings.permission_mode = .accept_edits else if (std.mem.eql(u8, mode_str, "plan")) settings.permission_mode = .plan else if (std.mem.eql(u8, mode_str, "bypass")) settings.permission_mode = .bypass else if (std.mem.eql(u8, mode_str, "dont_ask")) settings.permission_mode = .dont_ask else if (std.mem.eql(u8, mode_str, "auto")) settings.permission_mode = .auto;
     }
 
     if (json_helpers.getString(value, "default_backend")) |b| {
         if (std.mem.eql(u8, b, "openai") or std.mem.eql(u8, b, "claude") or std.mem.eql(u8, b, "ollama")) {
+            settings.noteOrigin(.default_backend, layer);
             settings.default_backend = try allocator.dupe(u8, b);
         }
     }
 
     // Parse API keys
     if (json_helpers.getObject(value, "api_keys")) |keys| {
-        if (json_helpers.getString(keys, "openai")) |k| settings.api_keys.openai = try allocator.dupe(u8, k);
-        if (json_helpers.getString(keys, "openai_base_url")) |u| settings.api_keys.openai_base_url = try allocator.dupe(u8, u);
-        if (json_helpers.getString(keys, "anthropic")) |k| settings.api_keys.anthropic = try allocator.dupe(u8, k);
-        if (json_helpers.getString(keys, "anthropic_base_url")) |u| settings.api_keys.anthropic_base_url = try allocator.dupe(u8, u);
-        if (json_helpers.getString(keys, "brave")) |k| settings.api_keys.brave_api_key = try allocator.dupe(u8, k);
+        if (json_helpers.getString(keys, "openai")) |k| {
+            settings.noteOrigin(.openai, layer);
+            settings.api_keys.openai = try allocator.dupe(u8, k);
+        }
+        if (json_helpers.getString(keys, "openai_base_url")) |u| {
+            settings.noteOrigin(.openai_base_url, layer);
+            settings.api_keys.openai_base_url = try allocator.dupe(u8, u);
+        }
+        if (json_helpers.getString(keys, "anthropic")) |k| {
+            settings.noteOrigin(.anthropic, layer);
+            settings.api_keys.anthropic = try allocator.dupe(u8, k);
+        }
+        if (json_helpers.getString(keys, "anthropic_base_url")) |u| {
+            settings.noteOrigin(.anthropic_base_url, layer);
+            settings.api_keys.anthropic_base_url = try allocator.dupe(u8, u);
+        }
+        if (json_helpers.getString(keys, "brave")) |k| {
+            settings.noteOrigin(.brave, layer);
+            settings.api_keys.brave_api_key = try allocator.dupe(u8, k);
+        }
         // 2026-12-12（P49 C14）：这个键一直只写不读——saveSettings 写出它、
         // /config 菜单也能改，但在这里手改永远不生效（加载时根本不认）。
         // 空串不取：它要拼成 URL（"{host}/api/tags"）。
         if (json_helpers.getString(keys, "ollama_host")) |h| {
-            if (h.len > 0) settings.api_keys.ollama_host = try allocator.dupe(u8, h);
+            if (h.len > 0) {
+                settings.noteOrigin(.ollama_host, layer);
+                settings.api_keys.ollama_host = try allocator.dupe(u8, h);
+            }
         }
     }
 
     // Parse system prompt
     if (json_helpers.getString(value, "system_prompt")) |sp| {
+        settings.noteOrigin(.system_prompt, layer);
         settings.system_prompt = try allocator.dupe(u8, sp);
     }
 
     // Parse permission rule lists ("Bash(git status)" or "FileRead" form)
     if (json_helpers.getArray(value, "allow_rules")) |arr| {
-        settings.allow_rules = parseRuleArray(allocator, arr, .allow) catch settings.allow_rules;
+        const added = parseRuleArray(allocator, arr, .allow, layer) catch null;
+        if (added) |ad| settings.allow_rules = mergeRuleArrays(allocator, settings.allow_rules, ad);
     }
     if (json_helpers.getArray(value, "deny_rules")) |arr| {
-        settings.deny_rules = parseRuleArray(allocator, arr, .deny) catch settings.deny_rules;
+        const added = parseRuleArray(allocator, arr, .deny, layer) catch null;
+        if (added) |ad| settings.deny_rules = mergeRuleArrays(allocator, settings.deny_rules, ad);
     }
     if (json_helpers.getArray(value, "ask_rules")) |arr| {
-        settings.ask_rules = parseRuleArray(allocator, arr, .ask) catch settings.ask_rules;
+        const added = parseRuleArray(allocator, arr, .ask, layer) catch null;
+        if (added) |ad| settings.ask_rules = mergeRuleArrays(allocator, settings.ask_rules, ad);
     }
 
     // M6 hooks: {"PreToolUse":[{"matcher":"Bash","command":"..."}], ...}
-    applyHooksJson(settings, allocator, value);
+    applyHooksJson(settings, allocator, value, layer);
+}
+
+fn ruleOrigin(layer: SettingSource) registry_mod.RuleOrigin {
+    return switch (layer) {
+        .user_settings => .user_settings,
+        .project_settings => .project_settings,
+        .local_settings => .local_settings,
+        else => .session,
+    };
+}
+
+fn hookOrigin(layer: SettingSource) hooks_mod.HookOrigin {
+    return switch (layer) {
+        .user_settings => .user_settings,
+        .project_settings => .project_settings,
+        .local_settings => .local_settings,
+        else => .session,
+    };
+}
+
+/// 两张规则表合并（后层的接在前层后面；匹配与顺序无关——deny / ask / allow
+/// 各自独立判定）。内存不够时保留原表。
+fn mergeRuleArrays(allocator: std.mem.Allocator, existing: []const auth_mode.PermissionRule, added: []const auth_mode.PermissionRule) []const auth_mode.PermissionRule {
+    if (added.len == 0) return existing;
+    const out = allocator.alloc(auth_mode.PermissionRule, existing.len + added.len) catch return existing;
+    @memcpy(out[0..existing.len], existing);
+    @memcpy(out[existing.len..], added);
+    if (existing.len > 0) allocator.free(@constCast(existing)); // 上一层刚解析出来的那张
+    if (added.len > 0) allocator.free(@constCast(added));
+    return out;
+}
+
+fn mergeHookArrays(allocator: std.mem.Allocator, existing: []const hooks_mod.HookEntry, added: []const hooks_mod.HookEntry) []const hooks_mod.HookEntry {
+    if (added.len == 0) return existing;
+    const out = allocator.alloc(hooks_mod.HookEntry, existing.len + added.len) catch return existing;
+    @memcpy(out[0..existing.len], existing);
+    @memcpy(out[existing.len..], added);
+    if (existing.len > 0) allocator.free(@constCast(existing));
+    if (added.len > 0) allocator.free(@constCast(added));
+    return out;
 }
 
 /// Hooks 子树解析（独立成函数供往返测试直接喂 DOM）。
-fn applyHooksJson(settings: *Settings, allocator: std.mem.Allocator, value: std.json.Value) void {
+/// `layer`：这份钩子来自哪一层（default = 直接喂 DOM 的往返测试，当作用户层）。
+fn applyHooksJson(settings: *Settings, allocator: std.mem.Allocator, value: std.json.Value, layer: SettingSource) void {
     const h = json_helpers.getObject(value, "hooks") orelse return;
     if (json_helpers.getArray(h, "PreToolUse")) |arr| {
-        settings.hooks_pre = parseHookArray(allocator, arr) catch settings.hooks_pre;
+        if (parseHookArray(allocator, arr, layer)) |ad| settings.hooks_pre = mergeHookArrays(allocator, settings.hooks_pre, ad) else |_| {}
     }
     if (json_helpers.getArray(h, "PostToolUse")) |arr| {
-        settings.hooks_post = parseHookArray(allocator, arr) catch settings.hooks_post;
+        if (parseHookArray(allocator, arr, layer)) |ad| settings.hooks_post = mergeHookArrays(allocator, settings.hooks_post, ad) else |_| {}
     }
     if (json_helpers.getArray(h, "Stop")) |arr| {
-        settings.hooks_stop = parseHookArray(allocator, arr) catch settings.hooks_stop;
+        if (parseHookArray(allocator, arr, layer)) |ad| settings.hooks_stop = mergeHookArrays(allocator, settings.hooks_stop, ad) else |_| {}
     }
     if (json_helpers.getArray(h, "PreCompact")) |arr| {
-        settings.hooks_pre_compact = parseHookArray(allocator, arr) catch settings.hooks_pre_compact;
+        if (parseHookArray(allocator, arr, layer)) |ad| settings.hooks_pre_compact = mergeHookArrays(allocator, settings.hooks_pre_compact, ad) else |_| {}
     }
     if (json_helpers.getArray(h, "SessionStart")) |arr| {
-        settings.hooks_session_start = parseHookArray(allocator, arr) catch settings.hooks_session_start;
+        if (parseHookArray(allocator, arr, layer)) |ad| settings.hooks_session_start = mergeHookArrays(allocator, settings.hooks_session_start, ad) else |_| {}
     }
 }
 
 /// Parse a hooks array of {matcher, command} objects (dupe'd onto the
 /// settings allocator — session-lifetime; malformed entries are skipped,
 /// not fatal: one bad hook must not take the rest of the settings down).
-fn parseHookArray(allocator: std.mem.Allocator, arr: []std.json.Value) ![]hooks_mod.HookEntry {
+fn parseHookArray(allocator: std.mem.Allocator, arr: []std.json.Value, layer: SettingSource) ![]hooks_mod.HookEntry {
     var entries = std.ArrayList(hooks_mod.HookEntry).empty;
     errdefer entries.deinit(allocator);
     for (arr) |item| {
@@ -479,6 +614,7 @@ fn parseHookArray(allocator: std.mem.Allocator, arr: []std.json.Value) ![]hooks_
         try entries.append(allocator, .{
             .matcher = if (json_helpers.getString(item, "matcher")) |m| try allocator.dupe(u8, m) else "",
             .command = try allocator.dupe(u8, cmd),
+            .origin_layer = hookOrigin(layer),
         });
     }
     return entries.toOwnedSlice(allocator);
@@ -563,6 +699,7 @@ fn parseRuleArray(
     allocator: std.mem.Allocator,
     arr: []std.json.Value,
     behavior: auth_mode.RuleBehavior,
+    layer: SettingSource,
 ) ![]auth_mode.PermissionRule {
     var rules = std.ArrayList(auth_mode.PermissionRule).empty;
     errdefer rules.deinit(allocator);
@@ -571,6 +708,7 @@ fn parseRuleArray(
         const parsed = rule_parser.parse(item.string) orelse continue;
         try rules.append(allocator, .{
             .source = .user_settings,
+            .origin_layer = ruleOrigin(layer),
             .behavior = behavior,
             .tool_name = try allocator.dupe(u8, parsed.tool_name),
             .content_pattern = if (parsed.pattern) |p| try allocator.dupe(u8, p) else null,
@@ -673,6 +811,17 @@ fn writeJsonStringField(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), n
     buf.appendSlice(allocator, "\",\n") catch return;
 }
 
+/// 保存到用户层 `~/.config/ziv/settings.json`。
+///
+/// 2026-12-15 起三条纪律（此前是把三层合并后的整份设置从结构体重建一遍）：
+///   1. **被项目 / 本地层给出的键不写**（Settings.origins）：它们归那一层管，
+///      运行时的改动由 syncOverriddenLayersAt 写回那一层。此前在带
+///      `.ziv/settings.json` 的仓库里按一次 Ctrl+O，项目层的 hooks / 规则 /
+///      permission_mode / system_prompt 就被永久写进全局配置、带到所有项目；
+///   2. **规则表与钩子只写用户层来源的条目**（三层现在是合并的）；
+///   3. **文件里不认识的键原样保留**（读—改—写：顶层与 api_keys 里的未知键、
+///      未知子键）——此前任何一次保存都会把它们冲掉。
+/// 受管键的写法不变（逐键手写格式，测试与 pty 都在断言这个文本）。
 pub fn saveSettings(settings: *const Settings, allocator: std.mem.Allocator, io: std.Io) !void {
     const dir = system_dirs.configDir(allocator) catch |err| return err;
     defer allocator.free(dir);
@@ -682,55 +831,89 @@ pub fn saveSettings(settings: *const Settings, allocator: std.mem.Allocator, io:
 
     const path = try std.fs.path.join(allocator, &.{ dir, "settings.json" });
     defer allocator.free(path);
+    try saveSettingsAt(settings, allocator, io, path);
+    // 用户层写完之后：被项目 / 本地层覆盖的键同步写回那一层（否则下次热重载
+    // 又被盖回去——见 syncOverriddenLayersAt）。
+    var paths_buf: [2][std.fs.max_path_bytes]u8 = undefined;
+    syncOverriddenLayersAt(settings, allocator, io, zivroot.sub(&paths_buf[0], "settings.json"), zivroot.sub(&paths_buf[1], "settings.local.json"));
+}
+
+/// 只写用户层那一份文件（`saveSettings` 去掉「写回所属层」的部分；单测用临时
+/// 路径直接调）。
+pub fn saveSettingsAt(settings: *const Settings, allocator: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+
+    // 现有文件（读—改—写的「读」）：只为了保住不认识的键；读不出来 / 不是
+    // 对象就当空文件（坏文件在启动时已被隔离成 .broken）。
+    var existing: ?std.json.Value = null;
+    var existing_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (existing_parsed) |*pp| pp.deinit();
+    if (std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, allocator, .limited(1024 * 1024))) |text| {
+        defer allocator.free(text);
+        if (std.json.parseFromSlice(std.json.Value, allocator, text, .{})) |parsed| {
+            if (parsed.value == .object) {
+                existing_parsed = parsed;
+                existing = parsed.value; // 字符串切片指向 parsed 的 arena：写完才 deinit
+            } else {
+                parsed.deinit();
+            }
+        } else |_| {}
+    } else |_| {}
 
     // Build JSON
     var buf = std.ArrayList(u8).empty;
     defer buf.deinit(allocator);
+    const u = struct {
+        fn f(st: *const Settings, key: Settings.ManagedKey) bool {
+            return st.ownedByUserLayer(key);
+        }
+    }.f;
 
     buf.appendSlice(allocator, "{\n") catch return;
 
     // default_model (escaped — a quote/backslash here corrupts the file)
-    writeJsonTopField(allocator, &buf, "default_model", settings.default_model);
-    // max_tokens / max_snapshots
-    buf.print(allocator, "  \"max_tokens\": {d},\n", .{settings.max_tokens}) catch {};
-    buf.print(allocator, "  \"memory_budget_tokens\": {d},\n", .{settings.memory_budget_tokens}) catch {};
-    buf.print(allocator, "  \"subagent_concurrency\": {d},\n", .{settings.subagent_concurrency}) catch {};
-    buf.print(allocator, "  \"auto_fix\": {},\n", .{settings.auto_fix}) catch {};
-    buf.print(allocator, "  \"auto_deep_compact\": {},\n", .{settings.auto_deep_compact}) catch {};
-    buf.print(allocator, "  \"related_memory_retrieval\": {},\n", .{settings.related_memory_retrieval}) catch {};
-    buf.print(allocator, "  \"agent_loop_limit\": {d},\n", .{settings.agent_loop_limit}) catch {};
-    buf.print(allocator, "  \"context_window\": {d},\n", .{settings.context_window}) catch {};
-    buf.print(allocator, "  \"max_snapshots\": {d},\n", .{settings.max_snapshots}) catch {};
-    // checkpointing_enabled
-    buf.print(allocator, "  \"checkpointing_enabled\": {},\n", .{settings.checkpointing_enabled}) catch {};
-    buf.print(allocator, "  \"mcp_autostart\": {},\n", .{settings.mcp_autostart}) catch {};
-    buf.print(allocator, "  \"mcp_trust_readonly_hint\": {},\n", .{settings.mcp_trust_readonly_hint}) catch {};
-    buf.print(allocator, "  \"output_style\": \"{s}\",\n", .{settings.output_style}) catch {};
-    buf.print(allocator, "  \"tool_output_display\": \"{s}\",\n", .{settings.tool_output_display}) catch {};
+    if (u(settings, .default_model)) writeJsonTopField(allocator, &buf, "default_model", settings.default_model);
+    if (u(settings, .max_tokens)) buf.print(allocator, "  \"max_tokens\": {d},\n", .{settings.max_tokens}) catch {};
+    if (u(settings, .memory_budget_tokens)) buf.print(allocator, "  \"memory_budget_tokens\": {d},\n", .{settings.memory_budget_tokens}) catch {};
+    if (u(settings, .subagent_concurrency)) buf.print(allocator, "  \"subagent_concurrency\": {d},\n", .{settings.subagent_concurrency}) catch {};
+    if (u(settings, .auto_fix)) buf.print(allocator, "  \"auto_fix\": {},\n", .{settings.auto_fix}) catch {};
+    if (u(settings, .auto_deep_compact)) buf.print(allocator, "  \"auto_deep_compact\": {},\n", .{settings.auto_deep_compact}) catch {};
+    if (u(settings, .related_memory_retrieval)) buf.print(allocator, "  \"related_memory_retrieval\": {},\n", .{settings.related_memory_retrieval}) catch {};
+    if (u(settings, .agent_loop_limit)) buf.print(allocator, "  \"agent_loop_limit\": {d},\n", .{settings.agent_loop_limit}) catch {};
+    if (u(settings, .context_window)) buf.print(allocator, "  \"context_window\": {d},\n", .{settings.context_window}) catch {};
+    if (u(settings, .max_snapshots)) buf.print(allocator, "  \"max_snapshots\": {d},\n", .{settings.max_snapshots}) catch {};
+    if (u(settings, .checkpointing_enabled)) buf.print(allocator, "  \"checkpointing_enabled\": {},\n", .{settings.checkpointing_enabled}) catch {};
+    if (u(settings, .mcp_autostart)) buf.print(allocator, "  \"mcp_autostart\": {},\n", .{settings.mcp_autostart}) catch {};
+    if (u(settings, .mcp_trust_readonly_hint)) buf.print(allocator, "  \"mcp_trust_readonly_hint\": {},\n", .{settings.mcp_trust_readonly_hint}) catch {};
+    if (u(settings, .output_style)) buf.print(allocator, "  \"output_style\": \"{s}\",\n", .{settings.output_style}) catch {};
+    if (u(settings, .tool_output_display)) buf.print(allocator, "  \"tool_output_display\": \"{s}\",\n", .{settings.tool_output_display}) catch {};
     // reasoning_effort（受控词表，无需转义）
-    buf.print(allocator, "  \"reasoning_effort\": \"{s}\",\n", .{settings.reasoning_effort}) catch {};
+    if (u(settings, .reasoning_effort)) buf.print(allocator, "  \"reasoning_effort\": \"{s}\",\n", .{settings.reasoning_effort}) catch {};
     // permission_mode
-    const mode_str = @tagName(settings.permission_mode);
-    buf.print(allocator, "  \"permission_mode\": \"{s}\",\n", .{mode_str}) catch {};
+    if (u(settings, .permission_mode)) {
+        const mode_str = @tagName(settings.permission_mode);
+        buf.print(allocator, "  \"permission_mode\": \"{s}\",\n", .{mode_str}) catch {};
+    }
     if (settings.default_backend) |b| {
-        writeJsonTopField(allocator, &buf, "default_backend", b);
+        if (u(settings, .default_backend)) writeJsonTopField(allocator, &buf, "default_backend", b);
     }
 
     // system_prompt
     if (settings.system_prompt) |sp| {
-        buf.appendSlice(allocator, "  \"system_prompt\": \"") catch {};
-        // Simple escaping for JSON string
-        for (sp) |ch| {
-            switch (ch) {
-                '"' => buf.appendSlice(allocator, "\\\"") catch {},
-                '\\' => buf.appendSlice(allocator, "\\\\") catch {},
-                '\n' => buf.appendSlice(allocator, "\\n") catch {},
-                '\r' => buf.appendSlice(allocator, "\\r") catch {},
-                '\t' => buf.appendSlice(allocator, "\\t") catch {},
-                else => buf.append(allocator, ch) catch {},
+        if (u(settings, .system_prompt)) {
+            buf.appendSlice(allocator, "  \"system_prompt\": \"") catch {};
+            // Simple escaping for JSON string
+            for (sp) |ch| {
+                switch (ch) {
+                    '"' => buf.appendSlice(allocator, "\\\"") catch {},
+                    '\\' => buf.appendSlice(allocator, "\\\\") catch {},
+                    '\n' => buf.appendSlice(allocator, "\\n") catch {},
+                    '\r' => buf.appendSlice(allocator, "\\r") catch {},
+                    '\t' => buf.appendSlice(allocator, "\\t") catch {},
+                    else => buf.append(allocator, ch) catch {},
+                }
             }
+            buf.appendSlice(allocator, "\",\n") catch {};
         }
-        buf.appendSlice(allocator, "\",\n") catch {};
     }
 
     // api_keys (escaped: a quote/backslash in a key would corrupt the file
@@ -738,42 +921,168 @@ pub fn saveSettings(settings: *const Settings, allocator: std.mem.Allocator, io:
     buf.appendSlice(allocator, "  \"api_keys\": {\n") catch {};
     // Env-sourced keys/URLs are transient and may be secrets — never
     // persist them to disk on autoSave.
-    if (settings.api_keys.openai != null and !settings.env_sourced.openai) {
+    if (settings.api_keys.openai != null and !settings.env_sourced.openai and u(settings, .openai)) {
         writeJsonStringField(allocator, &buf, "openai", settings.api_keys.openai.?);
     }
-    if (settings.api_keys.openai_base_url != null and !settings.env_sourced.openai_base_url) {
+    if (settings.api_keys.openai_base_url != null and !settings.env_sourced.openai_base_url and u(settings, .openai_base_url)) {
         writeJsonStringField(allocator, &buf, "openai_base_url", settings.api_keys.openai_base_url.?);
     }
-    if (settings.api_keys.anthropic != null and !settings.env_sourced.anthropic) {
+    if (settings.api_keys.anthropic != null and !settings.env_sourced.anthropic and u(settings, .anthropic)) {
         writeJsonStringField(allocator, &buf, "anthropic", settings.api_keys.anthropic.?);
     }
-    if (settings.api_keys.anthropic_base_url != null and !settings.env_sourced.anthropic_base_url) {
+    if (settings.api_keys.anthropic_base_url != null and !settings.env_sourced.anthropic_base_url and u(settings, .anthropic_base_url)) {
         writeJsonStringField(allocator, &buf, "anthropic_base_url", settings.api_keys.anthropic_base_url.?);
     }
-    if (settings.api_keys.brave_api_key != null and !settings.env_sourced.brave) {
+    if (settings.api_keys.brave_api_key != null and !settings.env_sourced.brave and u(settings, .brave)) {
         writeJsonStringField(allocator, &buf, "brave", settings.api_keys.brave_api_key.?);
     }
-    writeJsonNestedField(allocator, &buf, "ollama_host", settings.api_keys.ollama_host);
+    if (u(settings, .ollama_host)) writeJsonStringField(allocator, &buf, "ollama_host", settings.api_keys.ollama_host);
+    // api_keys 里不认识的子键：原样保留。
+    if (existing) |doc| {
+        if (doc.object.get("api_keys")) |ak| {
+            if (ak == .object) {
+                writeUnknownEntries(allocator, &buf, "    ", ak.object, isManagedApiSubkey);
+            }
+        }
+    }
+    endLastField(&buf);
     buf.appendSlice(allocator, "  }\n") catch {};
 
-    // Permission rule lists (symmetric with the load side)
-    writeRuleArray(allocator, &buf, "allow_rules", settings.allow_rules);
-    writeRuleArray(allocator, &buf, "deny_rules", settings.deny_rules);
-    writeRuleArray(allocator, &buf, "ask_rules", settings.ask_rules);
+    // Permission rule lists (symmetric with the load side) —— 只写用户层来源的
+    // 条目：三层的表现在是合并的，项目层的规则归项目文件。
+    {
+        var oa = false;
+        var od = false;
+        var ok = false;
+        const ua = userOriginRules(allocator, settings.allow_rules, &oa);
+        defer if (oa) allocator.free(@constCast(ua));
+        const ud = userOriginRules(allocator, settings.deny_rules, &od);
+        defer if (od) allocator.free(@constCast(ud));
+        const uk = userOriginRules(allocator, settings.ask_rules, &ok);
+        defer if (ok) allocator.free(@constCast(uk));
+        writeRuleArray(allocator, &buf, "allow_rules", ua);
+        writeRuleArray(allocator, &buf, "deny_rules", ud);
+        writeRuleArray(allocator, &buf, "ask_rules", uk);
+    }
 
     // M6 hooks（symmetric with the load side——漏写会让任何一次
-    // autoSaveSettings 静默清掉用户钩子）
-    writeHooks(allocator, &buf, settings);
+    // autoSaveSettings 静默清掉用户钩子）——同样只写用户层来源的。
+    {
+        var hs = settings.*;
+        var o1 = false;
+        var o2 = false;
+        var o3 = false;
+        var o4 = false;
+        var o5 = false;
+        const pre = userOriginHooks(allocator, settings.hooks_pre, &o1);
+        defer if (o1) allocator.free(@constCast(pre));
+        const post = userOriginHooks(allocator, settings.hooks_post, &o2);
+        defer if (o2) allocator.free(@constCast(post));
+        const stop = userOriginHooks(allocator, settings.hooks_stop, &o3);
+        defer if (o3) allocator.free(@constCast(stop));
+        const pc = userOriginHooks(allocator, settings.hooks_pre_compact, &o4);
+        defer if (o4) allocator.free(@constCast(pc));
+        const ss = userOriginHooks(allocator, settings.hooks_session_start, &o5);
+        defer if (o5) allocator.free(@constCast(ss));
+        hs.hooks_pre = pre;
+        hs.hooks_post = post;
+        hs.hooks_stop = stop;
+        hs.hooks_pre_compact = pc;
+        hs.hooks_session_start = ss;
+        writeHooks(allocator, &buf, &hs);
+    }
 
+    // 顶层不认识的键：原样保留（接在受管键之后）。
+    if (existing) |doc| {
+        writeUnknownEntries(allocator, &buf, "  ", doc.object, isManagedTopLevel);
+    }
+
+    // 未知键每个都以 ",\n" 结尾：收尾前把最后一个的逗号去掉。
+    endLastField(&buf);
     buf.appendSlice(allocator, "}\n") catch {};
 
     // Write file（F2 原子落盘——见 writeFileAtomic 注释）
     writeFileAtomic(io, path, buf.items, allocator) catch |err| return err;
-    // 用户层写完之后：被项目 / 本地层覆盖的键同步写回那一层（否则下次热重载
-    // 又被盖回去——见 syncOverriddenLayersAt）。
-    var paths_buf: [2][std.fs.max_path_bytes]u8 = undefined;
-    syncOverriddenLayersAt(settings, allocator, io, zivroot.sub(&paths_buf[0], "settings.json"), zivroot.sub(&paths_buf[1], "settings.local.json"));
 }
+
+/// 最后一个字段后面的 ",\n" 换成 " \n"（对象的最后一个字段不能带逗号；
+/// 用空格而不是删字符，列对齐不变——与 writeJsonNestedField 同一做法）。
+fn endLastField(buf: *std.ArrayList(u8)) void {
+    if (buf.items.len >= 2 and buf.items[buf.items.len - 2] == ',') {
+        buf.items[buf.items.len - 2] = ' ';
+    }
+}
+
+/// 把 `obj` 里 `managed(name)` 判为「不归我管」的键按 `"name": <值>,\n` 追加
+/// （值的写法用 Stringify 的紧凑写法）。受管键一个都不动——它们由调用方写。
+fn writeUnknownEntries(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), indent: []const u8, obj: std.json.ObjectMap, managed: *const fn ([]const u8) bool) void {
+    var spliced = false;
+    var it = obj.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        if (managed(key)) continue;
+        if (!spliced) {
+            // 接在前一个字段后面：前一字段以 } / ] 收尾的话要补逗号（字符串
+            // 字段自带 ",\n"；对象刚开、还没写字段时以 { 收尾——都不用补）。
+            spliced = true;
+            const tail = std.mem.trim(u8, buf.items, " \t\n");
+            if (std.mem.endsWith(u8, tail, "}") or std.mem.endsWith(u8, tail, "]")) {
+                buf.items[buf.items.len - 1] = ',';
+            }
+        }
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        aw.writer.writeAll(indent) catch return;
+        aw.writer.writeAll("\"") catch return;
+        writeJsonEscapedTo(&aw.writer, key) catch return;
+        aw.writer.writeAll("\": ") catch return;
+        std.json.Stringify.value(e.value_ptr.*, .{}, &aw.writer) catch return;
+        aw.writer.writeAll(",\n") catch return;
+        buf.appendSlice(allocator, aw.written()) catch return;
+    }
+}
+
+/// 规则表里归用户层的那些。全是用户层来源时**原样返回借用切片**（`owned` =
+/// false，调用方不要释放）；否则浅拷贝一份（结构体数组新分配，字符串共用）。
+fn userOriginRules(allocator: std.mem.Allocator, rules: []const auth_mode.PermissionRule, owned: *bool) []const auth_mode.PermissionRule {
+    owned.* = false;
+    var n: usize = 0;
+    for (rules) |r| {
+        if (r.origin_layer == .user_settings) n += 1;
+    }
+    if (n == rules.len) return rules;
+    const out = allocator.alloc(auth_mode.PermissionRule, n) catch return &.{};
+    owned.* = true;
+    var k: usize = 0;
+    for (rules) |r| {
+        if (r.origin_layer == .user_settings) {
+            out[k] = r;
+            k += 1;
+        }
+    }
+    return out;
+}
+
+/// 同 userOriginRules。
+fn userOriginHooks(allocator: std.mem.Allocator, entries: []const hooks_mod.HookEntry, owned: *bool) []const hooks_mod.HookEntry {
+    owned.* = false;
+    var n: usize = 0;
+    for (entries) |e| {
+        if (e.origin_layer == .user_settings) n += 1;
+    }
+    if (n == entries.len) return entries;
+    const out = allocator.alloc(hooks_mod.HookEntry, n) catch return &.{};
+    owned.* = true;
+    var k: usize = 0;
+    for (entries) |e| {
+        if (e.origin_layer == .user_settings) {
+            out[k] = e;
+            k += 1;
+        }
+    }
+    return out;
+}
+
 
 // ─── 被高优先级层覆盖的键：写回那一层（2026-12-10，TODO P52 缺陷 3）──────────
 //
@@ -1199,12 +1508,12 @@ test "api_keys.ollama_host is read back on load; an empty value keeps the defaul
 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{\"api_keys\":{\"ollama_host\":\"http://nas.local:11434\"}}" });
     var settings = Settings{};
-    try loadJsonIntoSettings(&settings, a, io, path);
+    try loadJsonIntoSettings(&settings, a, io, path, .user_settings);
     try std.testing.expectEqualStrings("http://nas.local:11434", settings.api_keys.ollama_host);
 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{\"api_keys\":{\"ollama_host\":\"\"}}" });
     var empty = Settings{};
-    try loadJsonIntoSettings(&empty, a, io, path);
+    try loadJsonIntoSettings(&empty, a, io, path, .user_settings);
     try std.testing.expectEqualStrings("http://localhost:11434", empty.api_keys.ollama_host);
 }
 
@@ -1230,11 +1539,11 @@ test "a broken settings file is reported and moved to .broken; a missing one is 
     defer quarantine_fresh_ms = saved_fresh;
     // ① 不存在：常态，不算损坏。
     broken_n = 0;
-    try loadJsonIntoSettings(&settings, a, io, path);
+    try loadJsonIntoSettings(&settings, a, io, path, .user_settings);
     try std.testing.expectEqual(@as(usize, 0), brokenSettingsFiles().len);
     // ② 非法 JSON（少个逗号）。
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{\"permission_mode\": \"plan\" \"max_tokens\": 99}" });
-    try loadJsonIntoSettings(&settings, a, io, path);
+    try loadJsonIntoSettings(&settings, a, io, path, .user_settings);
     try std.testing.expectEqual(@as(usize, 1), brokenSettingsFiles().len);
     try std.testing.expect(brokenSettingsFiles()[0].kind == .invalid_json);
     try std.testing.expectEqualStrings(path, brokenSettingsFiles()[0].path);
@@ -1246,7 +1555,7 @@ test "a broken settings file is reported and moved to .broken; a missing one is 
     try std.testing.expectEqual(@as(usize, 0), quarantineBrokenSettings(a, io));
     // ③ 合法 JSON 但不是对象：同样一份配置都没读进去。
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "[1, 2, 3]" });
-    try loadJsonIntoSettings(&settings, a, io, path);
+    try loadJsonIntoSettings(&settings, a, io, path, .user_settings);
     try std.testing.expectEqual(@as(usize, 1), brokenSettingsFiles().len);
     try std.testing.expect(brokenSettingsFiles()[0].kind == .invalid_json);
     broken_n = 0;
@@ -1254,7 +1563,7 @@ test "a broken settings file is reported and moved to .broken; a missing one is 
     const big = try a.alloc(u8, 1024 * 1024 + 16);
     @memset(big, ' ');
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = big });
-    try loadJsonIntoSettings(&settings, a, io, path);
+    try loadJsonIntoSettings(&settings, a, io, path, .user_settings);
     try std.testing.expectEqual(@as(usize, 1), brokenSettingsFiles().len);
     try std.testing.expect(brokenSettingsFiles()[0].kind == .too_large);
     broken_n = 0;
@@ -1263,7 +1572,7 @@ test "a broken settings file is reported and moved to .broken; a missing one is 
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
     std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, path) catch {};
     defer std.Io.Dir.cwd().deleteDir(io, path) catch {};
-    try loadJsonIntoSettings(&settings, a, io, path);
+    try loadJsonIntoSettings(&settings, a, io, path, .user_settings);
     try std.testing.expectEqual(@as(usize, 1), brokenSettingsFiles().len);
     try std.testing.expect(brokenSettingsFiles()[0].kind == .unreadable);
     // 读不出来的**不挪**：内容可能完好，只是此刻读不到。
@@ -1276,12 +1585,12 @@ test "a broken settings file is reported and moved to .broken; a missing one is 
     //    而且已有的 .broken 不被盖掉——新备份带时间后缀。
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "{oops}" }) catch {};
     quarantine_fresh_ms = 60_000;
-    try loadJsonIntoSettings(&settings, a, io, path);
+    try loadJsonIntoSettings(&settings, a, io, path, .user_settings);
     try std.testing.expectEqual(@as(usize, 0), quarantineBrokenSettings(a, io));
     try std.testing.expect(fileExists(io, path));
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = backup, .data = "older incident" }) catch {};
     quarantine_fresh_ms = 0;
-    try loadJsonIntoSettings(&settings, a, io, path);
+    try loadJsonIntoSettings(&settings, a, io, path, .user_settings);
     try std.testing.expectEqual(@as(usize, 1), quarantineBrokenSettings(a, io));
     try std.testing.expect(!fileExists(io, path));
     // 旧的 .broken 原样在，新备份另存。
@@ -1327,7 +1636,7 @@ test "parseRuleArray parses Tool(pattern) rule strings" {
         .{ .string = "FileRead" },
         .{ .string = "bad rule (unclosed" },
     };
-    const rules = try parseRuleArray(alloc, &input_items, .deny);
+    const rules = try parseRuleArray(alloc, &input_items, .deny, .user_settings);
     defer {
         for (rules) |r| {
             alloc.free(r.tool_name);
@@ -1358,7 +1667,7 @@ test "hooks: parse + serialize round-trip survives a settings save" {
     const parsed = json_helpers.parse(alloc, json_src) catch return error.ParseFailed;
     defer parsed.deinit();
     var settings = Settings{};
-    applyHooksJson(&settings, alloc, parsed.value);
+    applyHooksJson(&settings, alloc, parsed.value, .user_settings);
     defer {
         for (settings.hooks_pre) |e| {
             alloc.free(e.matcher);
@@ -1574,7 +1883,7 @@ test "T5.1 lifecycle hooks round-trip: Stop/PreCompact/SessionStart survive save
     const parsed = json_helpers.parse(alloc, json_src) catch return error.ParseFailed;
     defer parsed.deinit();
     var settings = Settings{};
-    applyHooksJson(&settings, alloc, parsed.value);
+    applyHooksJson(&settings, alloc, parsed.value, .user_settings);
     defer {
         for (settings.hooks_stop) |e| {
             alloc.free(e.matcher);
@@ -1610,4 +1919,102 @@ test "T5.1 lifecycle hooks round-trip: Stop/PreCompact/SessionStart survive save
     try std.testing.expect(h.object.get("PreCompact") != null);
     try std.testing.expect(h.object.get("SessionStart") != null);
     try std.testing.expectEqualStrings("./check_done.sh", h.object.get("Stop").?.array.items[0].object.get("command").?.string);
+}
+
+test "three layers: rules and hooks merge; saving the user layer keeps only what is the user's (2026-12-15)" {
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const dir = ".zig-cache/t-layers-merge";
+    std.Io.Dir.cwd().createDirPath(io, dir) catch return error.TestSetup;
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const user_f = dir ++ "/user.json";
+    const proj_f = dir ++ "/proj.json";
+
+    // ── 加载：规则与钩子合并，标量键后层覆盖并记来源 ──
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = user_f, .data =
+        \\{"deny_rules": ["Bash(rm -rf /tmp/a*)"], "permission_mode": "default", "max_tokens": 9000,
+        \\ "hooks": {"PreToolUse": [{"matcher": "Bash", "command": "./user-guard.sh"}]}}
+    });
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = proj_f, .data =
+        \\{"deny_rules": ["FileRead(.env*)"], "permission_mode": "plan",
+        \\ "hooks": {"PreToolUse": [{"matcher": "FileWrite", "command": "./proj-guard.sh"}]}}
+    });
+    var settings = Settings{};
+    defer {
+        for (settings.deny_rules) |r| {
+            alloc.free(r.tool_name);
+            if (r.content_pattern) |p| alloc.free(p);
+        }
+        if (settings.deny_rules.len > 0) alloc.free(@constCast(settings.deny_rules));
+        for (settings.hooks_pre) |h| {
+            alloc.free(h.matcher);
+            alloc.free(h.command);
+        }
+        if (settings.hooks_pre.len > 0) alloc.free(@constCast(settings.hooks_pre));
+    }
+    try loadJsonIntoSettings(&settings, alloc, io, user_f, .user_settings);
+    try loadJsonIntoSettings(&settings, alloc, io, proj_f, .project_settings);
+    // 规则表：两条都在（此前项目层的表把用户层的整表顶掉）。
+    try std.testing.expectEqual(@as(usize, 2), settings.deny_rules.len);
+    try std.testing.expect(settings.deny_rules[0].origin_layer == .user_settings);
+    try std.testing.expect(settings.deny_rules[1].origin_layer == .project_settings);
+    // 钩子同样合并。
+    try std.testing.expectEqual(@as(usize, 2), settings.hooks_pre.len);
+    try std.testing.expectEqualStrings("./user-guard.sh", settings.hooks_pre[0].command);
+    try std.testing.expectEqualStrings("./proj-guard.sh", settings.hooks_pre[1].command);
+    try std.testing.expect(settings.hooks_pre[1].origin_layer == .project_settings);
+    // 标量：后层覆盖 + 来源。
+    try std.testing.expect(settings.permission_mode == .plan);
+    try std.testing.expect(!settings.ownedByUserLayer(.permission_mode));
+    try std.testing.expectEqual(@as(u32, 9000), settings.max_tokens); // 项目层没写 → 用户层的
+    try std.testing.expect(settings.ownedByUserLayer(.max_tokens));
+
+    // ── 保存用户层 ──
+    // 用户文件里先放一个不认识的顶层键与一个不认识的 api_keys 子键。
+    try std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = user_f, .data =
+        \\{"custom_top": [1, 2], "api_keys": {"vendor_x": "keep-me"}}
+    });
+    // 运行时把「被项目层覆盖的 permission_mode」改掉：不进用户文件。
+    settings.permission_mode = .accept_edits;
+    // 学到的一条 allow 规则（origin = user）。
+    const learned = [_]auth_mode.PermissionRule{.{ .source = .local_settings, .origin_layer = .user_settings, .behavior = .allow, .tool_name = "Bash", .content_pattern = "npm test*" }};
+    const prev_allow = settings.allow_rules;
+    settings.allow_rules = &learned;
+    defer settings.allow_rules = prev_allow;
+    try saveSettingsAt(&settings, alloc, io, user_f);
+    const text = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, user_f, alloc, .limited(64 * 1024));
+    defer alloc.free(text);
+    const doc = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    defer doc.deinit();
+    const obj = doc.value.object;
+    // 不认识的键、子键都在。
+    try std.testing.expectEqual(@as(usize, 2), obj.get("custom_top").?.array.items.len);
+    try std.testing.expectEqualStrings("keep-me", obj.get("api_keys").?.object.get("vendor_x").?.string);
+    // 被项目层给出的键不写。
+    try std.testing.expect(obj.get("permission_mode") == null);
+    // 归用户层的键照写。
+    try std.testing.expectEqual(@as(i64, 9000), obj.get("max_tokens").?.integer);
+    // 规则：只有用户层的（项目层的 deny、allow 里没有的东西都不进来）。
+    const denies = obj.get("deny_rules").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), denies.len);
+    try std.testing.expectEqualStrings("Bash(rm -rf /tmp/a*)", denies[0].string);
+    const allows = obj.get("allow_rules").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), allows.len);
+    try std.testing.expectEqualStrings("Bash(npm test*)", allows[0].string);
+    // 钩子：只有用户层的那条。
+    const hooks = obj.get("hooks").?.object.get("PreToolUse").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), hooks.len);
+    try std.testing.expectEqualStrings("./user-guard.sh", hooks[0].object.get("command").?.string);
+
+    // 写出去的文件能原样再读回来（没有尾逗号之类的语法错）。
+    var again = Settings{};
+    var a2 = std.heap.ArenaAllocator.init(alloc);
+    defer a2.deinit(); // 读进来的字符串 / 表都挂在 arena 上
+    try loadJsonIntoSettings(&again, a2.allocator(), io, user_f, .user_settings);
+    try std.testing.expectEqual(@as(usize, 1), again.deny_rules.len);
+    try std.testing.expectEqual(@as(usize, 1), again.allow_rules.len);
+    try std.testing.expectEqual(@as(usize, 1), again.hooks_pre.len);
+    try std.testing.expect(again.permission_mode == .default); // 用户层自己的值没被动过
 }

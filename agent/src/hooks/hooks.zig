@@ -38,9 +38,14 @@ const PAYLOAD_CAP: usize = 32 * 1024;
 const STDERR_CAP: usize = 4 * 1024;
 const STDOUT_CAP: usize = 16 * 1024;
 
+pub const HookOrigin = enum { user_settings, project_settings, local_settings, session };
+
 pub const HookEntry = struct {
     matcher: []const u8 = "",
     command: []const u8 = "",
+    /// 这条钩子来自哪一层配置（2026-12-15；三层的钩子是**合并**的）。保存
+    /// 用户层时只写 origin_layer == .user_settings 的。
+    origin_layer: HookOrigin = .user_settings,
 };
 
 pub const HookConfig = struct {
