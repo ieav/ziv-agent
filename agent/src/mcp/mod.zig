@@ -120,7 +120,8 @@ test "MCP real handshake: Playwright server lists browser tools" {
 }
 
 // M5: HTTP transport against a mock Streamable-HTTP server. Env-gated
-// (ZIV_MCP_HTTP_MOCK=<port>) so normal runs need no python.
+// (ZIV_MCP_HTTP_MOCK=<port>, server = scripts/mcp_http_mock.py) so normal
+// runs need no python.
 test "MCP HTTP transport: initialize, tools/list, tools/call" {
     const env_mod = @import("../util/env.zig");
     const port_str = env_mod.get("ZIV_MCP_HTTP_MOCK") orelse return error.SkipZigTest;
@@ -132,7 +133,10 @@ test "MCP HTTP transport: initialize, tools/list, tools/call" {
     const url = try std.testing.allocator.print("http://127.0.0.1:{s}/mcp", .{port_str});
     defer std.testing.allocator.free(url);
 
-    const t = try http.HttpTransport.spawn(std.testing.allocator, io, url, &.{});
+    // mcp.json 的 headers（鉴权 Token 等）：服务器用 echo_header 原样回给我们。
+    const t = try http.HttpTransport.spawn(std.testing.allocator, io, url, &.{
+        .{ .name = "Authorization", .value = "Bearer ziv-test-token" },
+    });
     defer t.deinit();
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -152,6 +156,11 @@ test "MCP HTTP transport: initialize, tools/list, tools/call" {
         "{\"name\":\"fetch_weather\",\"arguments\":{\"city\":\"Beijing\"}}")) orelse return error.NoCallReply;
     const text = call_reply.result.?.object.get("content").?.array.items[0].object.get("text").?.string;
     try std.testing.expectEqualStrings("sunny in Beijing", text);
+
+    const hdr_reply = (try t.roundTrip(arena.allocator(), "tools/call",
+        "{\"name\":\"echo_header\",\"arguments\":{\"name\":\"Authorization\"}}")) orelse return error.NoHeaderReply;
+    const hdr = hdr_reply.result.?.object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expectEqualStrings("Bearer ziv-test-token", hdr);
 }
 
 // Watchdog regression: a server that never answers must fail connect()

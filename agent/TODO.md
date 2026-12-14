@@ -1626,14 +1626,20 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 | 14 | **FileRead ≥1 MiB 无法分页；Grep 的报错 / `-` 开头搜索词被说成「没有命中」** | 分页读改流式（边读边数行，总行数最多再扫 64 MiB，再大如实说未扫描）；整读超限的报错指路分页。Grep：`-e <pattern> -- <path>`；后端退出码 ≥ 2 带 stderr 首行如实报错；`maxResults` 截断带提示 | 单测（30,000 行 / 1.8 MiB 的文件分页读、末行无换行、越过末尾；`search` 对 `-` 模式 / 坏正则 / 不存在的路径） |
 | 15 | **MCP HTTP 取错回复；`mcp.json` 能力缺口** | SSE 回复按请求 id 找（此前拿第一条 `data:` 当回复）；通知不带 id（`HttpTransport.notify`）；mcp.json 认 `args` / `env` / `headers` / `timeout_ms`，命令切分认引号，保存改读—改—写 | 单测（SSE 选回复、mcp.json 往返保留未知键） |
 
-**没验的（如实）**
+**没验的 → 补验（2026-12-15 第二轮，用户要求按计划验一遍）**
 
-- #1 的公网域名放行用例要联网，没跑（`checkHost("localhost")` 的 DNS 路径跑过）；`/etc/hosts` 解析不了的环境会跳过。
-- #4、#7、#8b、#13 没有端到端锚点（分别是压缩后的真实网关、空闲提示符下的唤醒、真实 Esc 时序、真实模型的截断形状）。
-- #8a 的真 MCP 服务器（Playwright、npx 形态）没跑，只有 sh 写的假服务器。
-- #15 的 HTTP 部分只有解析层单测，没对真实 Streamable HTTP 服务器跑过。
-- 11a 的两步口径只验了 auto 模式交互路径；无头路径（`-p`、子代理）的「恒拒」是读码。
-- mcp.json 的 `env` / `headers` 透传只有单元级覆盖（`env` 经 #8a 的假服务器、`headers` 只有配置往返）。
+- #1 WebFetch 公网域名放行：联网用例 `WebFetch public host resolves, is allowed and fetches (ZIV_NET=1)`（`ZIV_NET=1 zig build test`）——example.com 解析、放行、真取回正文。已跑通。
+- #8a 真 MCP 服务器：`MCP real server via npx (ZIV_MCP_REAL_FS=1)`——`npx -y @modelcontextprotocol/server-filesystem`，握手 / tools/list / tools/call 通，杀掉进程组（npx → node 两层）后下一次调用 1.3s 内自动重连。已跑通。Playwright 仍没跑（`ZIV_MCP_REAL` 那条在 Zig 直接 spawn 下握手挂起是 T9 的既有已知问题）。
+- #15 HTTP：新增 `scripts/mcp_http_mock.py`（Streamable HTTP 假服务器），`ZIV_MCP_HTTP_MOCK=<port> zig build test` 跑完整的 initialize / tools/list / tools/call；mcp.json 的 `headers` 经 `echo_header` 原样回显验到。已跑通。
+- 11a 无头路径：pty **S86**——`-p` + auto 模式，破坏性命令两次都拒、不等确认、目标完好。
+- #13 截断调用：pty **S83**——网关回 `finish_reason=length` + 半截 JSON 参数：不执行、文件不出现、提示如实、重试的请求里没有那个调用的痕迹。
+- #7 唤醒：pty **S84**——装 120s 唤醒后空闲 4 秒内网关零请求。
+- #8b Esc 取消在飞子代理：pty **S85**——两个子代理的请求挂在网关上（25s 不回），Esc 后 0.1s 内回合结束，报告「已按用户中断取消」、两个子任务都是 `(canceled by user)`。
+- #4 压缩切点：按用户裁定不补端到端，保留单测。
+
+补验时顺带发现、**未修**：`/run` 在主线程同步执行工具，没有 Esc 轮询——`/run Bash {"command":"sleep 100"}`、`/run agent …` 跑起来后 Esc 无效（S85 起初走 /run 时暴露，改成经模型发起才测到取消路径）。
 
 **验证**：单测 **691 pass / 5 skip / 0 fail**（696，较 P60 新增 18 条）；pty **82/82 ALL GREEN**（S10 改契约、S64 ① 改读项目层、新增 S79–S82；S10 / S79 / S80 / S81 / S82 都在修复前的二进制上复现失败）。
+
+第二轮（补验 + 只读子代理继承 allow 规则）：单测 **692 pass / 7 skip / 0 fail**（699；新增只读上下文的 allow 例外、两条联网门控用例）；pty **86/86 ALL GREEN**（新增 S83–S86）。
 

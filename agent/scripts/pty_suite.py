@@ -3349,6 +3349,7 @@ class _ScriptedGateway:
                 burn = False  # reasoning burns the whole output cap, no content
                 burn_sliver = False  # same, but with a two-token text left over
                 runaway_hold = False  # stream reasoning past the cut budget until cancelled
+                trunc_call = False  # a tool call whose arguments were cut by max_tokens (S83)
                 if mock.mode == "tool_then_final" and last_role != "tool":
                     call = probe
                 elif mock.mode == "agent_once" and streaming and last_role != "tool":
@@ -3370,6 +3371,8 @@ class _ScriptedGateway:
                     call = ("NoSuchTool", {})
                 elif mock.mode == "tool_then_slow" and streaming and mock.steps == 1:
                     call = probe
+                elif mock.mode == "truncated_call" and streaming and mock.steps == 0:
+                    trunc_call = True
                 elif mock.mode == "burn_budget_second" and streaming and mock.steps == 0:
                     call = probe  # 工具轮 → 续轮把预算吃光（S48 的后半：续轮的提醒才是"落地改动"）
                 elif mock.mode == "burn_budget_second" and streaming and mock.steps == 1:
@@ -3393,6 +3396,11 @@ class _ScriptedGateway:
                     return self._sse([{"role": "assistant"}], "length",
                                      {"prompt_tokens": 10, "completion_tokens": 64,
                                       "completion_tokens_details": {"reasoning_tokens": 60}})
+                if trunc_call:
+                    # finish_reason=length + 一段截在半截的 JSON 参数。
+                    return self._sse([{"tool_calls": [{"index": 0, "id": "ctrunc", "type": "function", "function": {
+                        "name": "FileWrite", "arguments": '{"path":"ziv_s83.txt","con'}}]}], "length",
+                        {"prompt_tokens": 10, "completion_tokens": 64, "completion_tokens_details": {"reasoning_tokens": 0}})
                 if burn_sliver:
                     return self._sse([{"role": "assistant"}, {"content": "状态"}], "length",
                                      {"prompt_tokens": 10, "completion_tokens": 64,
@@ -6198,6 +6206,247 @@ def s74_supersede_on_wire():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s83_truncated_call_not_executed():
+    """被输出上限截断的工具调用（2026-12-15，#13）：三个后端此前把解析失败的
+    参数悄悄换成 {} 再执行——FileWrite 少了 content 照样落一个空文件。现在：
+    不执行、如实说、按预算耗尽走恢复梯子；文件不出现，重发的请求里没有那个
+    调用的 tool_calls / tool 消息。"""
+    mock = _ScriptedGateway("truncated_call")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            mock.mode = "truncated_call"
+            mock.steps = 0
+            mock.bodies.clear()
+            z.send("write that file\r")
+            out = z.read_until_seen("完成", 30)
+            z.drain(0.5)
+            if "被输出上限截断" not in out or "未执行" not in out:
+                raise Fail("no honest notice about the truncated call: " + out[-500:])
+            if os.path.exists(os.path.join(d, "ziv_s83.txt")):
+                raise Fail("a truncated FileWrite was executed (file exists)")
+            if not mock.bodies:
+                raise Fail("no request reached the gateway")
+            first = True
+            for b in mock.bodies:
+                msgs = b.get("messages") or []
+                if first:
+                    first = False  # 首个请求：模型还没发过调用
+                    continue
+                for m in msgs:
+                    if m.get("role") == "assistant" and m.get("tool_calls"):
+                        raise Fail("the truncated tool_call leaked into a later request")
+                    if m.get("role") == "tool":
+                        raise Fail("a tool result for the truncated call leaked into a later request")
+            if len(mock.bodies) < 2:
+                raise Fail("no retry after the truncated call (auto effort must retry at low)")
+            quit_and_wait(z)
+            return "truncated tool call: not executed, said so, retried clean ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s84_wakeup_waits_full_delay():
+    """ScheduleWakeup（2026-12-15，#7）：last_run = 0 被 cron 当作立刻到期——
+    装上 ~1 秒就触发。现在装一个 120s 的唤醒，空闲 4 秒内网关不得收到任何
+    请求；工具回话说的是 ~120s。"""
+    mock = _ScriptedGateway("script")
+    mock.script = [("ScheduleWakeup", {"prompt": "wake up and check", "delay_seconds": 120})]
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            mock.mode = "script"
+            mock.steps = 0
+            z.send("wake me in two minutes\r")
+            out = z.read_until_seen("完成", 20)
+            z.drain(0.5)
+            if "~120s" not in out:
+                raise Fail("the tool did not report the requested delay: " + out[-400:])
+            n = len(mock.request_times)
+            # 空闲等 4 秒（期间持续读 pty）：没有到期、没有新请求。
+            end = time.time() + 4
+            while time.time() < end:
+                z.drain(0.2)
+            if len(mock.request_times) != n:
+                raise Fail(f"the wakeup fired early: {len(mock.request_times) - n} request(s) within 4s of a 120s delay")
+            if "ScheduleWakeup" in z.buf.decode("utf-8", "replace").split("wake me in two minutes")[-1].split("完成")[-1]:
+                raise Fail("the scheduled prompt was injected at the idle prompt")
+            quit_and_wait(z)
+            return "wakeup: 120s delay honored, nothing fired within 4s ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s85_esc_cancels_dispatch():
+    """Esc 取消在飞的子代理（2026-12-15，#8b）：派发期间子代理的请求挂在网关
+    上（25s 不回）。Esc 之后提示符必须在几秒内回来（此前要等子代理跑完为止），
+    报告带着「已按用户中断取消」。"""
+    import threading, http.server, json as _json, time as _time
+    # 经模型发起派发（不走 /run：/run 在主线程同步执行，没有 Esc 轮询——
+    # 这是 /run 自己的既有缺口，不在本场景范围）。
+    state = {"sub_reqs": 0, "sub_open": 0, "main_reqs": 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            def sys_text(m):
+                c = m.get("content")
+                return c if isinstance(c, str) else _json.dumps(c)
+            # 主系统提示的 Parallel work 段也含 "focused subagents" 字样（S16 的教训）：
+            # 必须精确匹配无头子代理提示的开头句。
+            is_sub = any(m.get("role") == "system" and "You are a focused subagent" in sys_text(m) for m in body.get("messages", []))
+            if is_sub:
+                state["sub_reqs"] += 1
+                state["sub_open"] += 1
+                try:
+                    _time.sleep(25)  # 挂住；客户端取消会断开
+                    resp = _json.dumps({"choices": [{"message": {"role": "assistant", "content": "late"}, "finish_reason": "stop"}]}).encode()
+                    self.send_response(200); self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(resp))); self.end_headers(); self.wfile.write(resp)
+                except OSError:
+                    pass
+                finally:
+                    state["sub_open"] -= 1
+                return
+            state["main_reqs"] = state.get("main_reqs", 0) + 1
+            # 主会话的请求是流式的：回 SSE。第一轮发起两个只读子任务的派发，
+            # 之后（取消后的续轮）直接收尾。
+            if state["main_reqs"] == 1:
+                deltas = [{"tool_calls": [{"index": 0, "id": "disp1", "type": "function", "function": {
+                    "name": "agent", "arguments": _json.dumps({"tasks": ["probe one", "probe two"]})}}]}]
+                finish = "tool_calls"
+            else:
+                deltas, finish = [{"content": "after cancel"}], "stop"
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            for d in deltas:
+                self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': d}]})}\n\n".encode())
+            fin = _json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                               "usage": {"prompt_tokens": 10, "completion_tokens": 2}})
+            self.wfile.write(f"data: {fin}\n\ndata: [DONE]\n\n".encode())
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s85-")
+    try:
+        settings = _json.dumps({"permission_mode": "default",
+                                "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{port}/v1"}})
+        z = ZivSession(reuse_dir=d, settings=settings)
+        try:
+            z.wait_prompt()
+            z.send("dispatch two probes\r")
+            try:  # default 模式下 agent 工具本身要过门：替操作员答 y
+                z.read_until("Allow?", 10)
+                z.send("y\r")
+            except Exception:
+                pass
+            deadline = time.time() + 20
+            while time.time() < deadline and state["sub_reqs"] < 2:
+                z.drain(0.1)
+            if state["sub_reqs"] < 2:
+                raise Fail(f"the subagents never reached the gateway ({state['sub_reqs']} request(s))")
+            z.clear_buf()
+            t0 = time.time()
+            z.send("\x1b")
+            # Esc 取消工具批次 = 回合直接结束（不再续轮），提示符回来。
+            out = z.read_until_seen("回合结束", 12)
+            elapsed = time.time() - t0
+            z.drain(0.5)
+            if elapsed > 8:
+                raise Fail(f"Esc did not cut the dispatch short: {elapsed:.1f}s (subagents hang for 25s)")
+            if "已按用户中断取消" not in out:
+                raise Fail("the dispatch report does not say it was canceled: " + out[-400:])
+            if out.count("(canceled by user)") < 2:
+                raise Fail(f"both in-flight subagents must come back canceled: {out[-600:]}")
+            quit_and_wait(z)
+            return f"Esc during dispatch: prompt work resumed in {elapsed:.1f}s, report says canceled ✓"
+        finally:
+            z.close()
+    finally:
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s86_headless_destructive_denied():
+    """`-p` 下的破坏性命令（2026-12-15，#11）：auto 模式的两步口径在无头路径
+    恒拒——第一次直接拒；模型原样重发也没有人可问，再拒；不卡在等确认上。
+    目标目录完好。"""
+    import subprocess, threading, http.server, json as _json
+    reqs = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            reqs.append(body)
+            if len(reqs) <= 2:  # 两次都发同一条 rm：第一次拒，第二次「原样重发」也拒
+                msg = {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": f"c{len(reqs)}", "type": "function", "function": {
+                        "name": "Bash", "arguments": _json.dumps({"command": "rm -rf ziv_s86_dir"})}}]}
+            else:
+                msg = {"role": "assistant", "content": "ONE-SHOT-ANSWER-86", "tool_calls": None}
+            resp = _json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(resp))); self.end_headers(); self.wfile.write(resp)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    d = tempfile.mkdtemp(prefix="ziv-s86-")
+    try:
+        os.makedirs(os.path.join(d, ".ziv"))
+        with open(os.path.join(d, ".ziv", "settings.json"), "w") as f:
+            f.write(_json.dumps({"api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{port}/v1"},
+                                 "permission_mode": "auto"}))
+        victim = os.path.join(d, "ziv_s86_dir")
+        os.makedirs(victim)
+        with open(os.path.join(victim, "keep.txt"), "w") as f:
+            f.write("still here\n")
+        env = dict(os.environ)
+        env["HOME"] = d  # hermetic
+        for k in list(env):
+            if k.startswith(("OPENAI_", "ANTHROPIC_", "OLLAMA_")):
+                env.pop(k)
+        t0 = time.time()
+        r = subprocess.run([BIN, "-p", "clean that directory"], cwd=d, env=env, capture_output=True, timeout=60)
+        elapsed = time.time() - t0
+        if r.returncode != 0:
+            raise Fail(f"-p exited {r.returncode}; stderr={r.stderr[:300]!r}")
+        if elapsed > 25:
+            raise Fail(f"-p took {elapsed:.1f}s — it waited instead of denying (headless destructive must deny)")
+        if b"ONE-SHOT-ANSWER-86" not in r.stdout:
+            raise Fail(f"final text missing: {r.stdout[:300]!r}")
+        if not os.path.exists(os.path.join(victim, "keep.txt")):
+            raise Fail("the destructive rm -rf ran under -p")
+        if len(reqs) < 3:
+            raise Fail(f"expected deny → repeat → deny → answer, saw {len(reqs)} request(s)")
+        third = _json.dumps(reqs[2].get("messages", []))
+        if "rm -rf ziv_s86_dir" not in third:
+            raise Fail("the model did not resend the exact command")
+        if "permission denied" not in third.lower() and "denied" not in third.lower():
+            raise Fail(f"the repeat's denial did not reach the model: {third[-400:]}")
+        return "headless auto: destructive denied twice, never waited, victim intact ✓"
+    finally:
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -6281,6 +6530,10 @@ SCENARIOS = [
     ("S80 /rewind keeps files and dialogue in step", s80_rewind_keeps_files_and_dialogue_in_step),
     ("S81 user settings stay the user's (layered project)", s81_user_settings_stay_the_users),
     ("S82 auto mode: destructive commands are refused, then asked on an exact repeat", s82_destructive_two_step),
+    ("S83 a tool call truncated by max_tokens is not executed; the retry is clean", s83_truncated_call_not_executed),
+    ("S84 ScheduleWakeup honors its delay (nothing fires within 4s of a 120s delay)", s84_wakeup_waits_full_delay),
+    ("S85 Esc during a dispatch cancels the in-flight subagents", s85_esc_cancels_dispatch),
+    ("S86 headless auto mode: destructive commands are denied without waiting", s86_headless_destructive_denied),
 ]
 
 

@@ -268,3 +268,23 @@ test "T6.2 hostHopAllowed: same host, www add/drop ok, cross-origin rejected" {
     try std.testing.expect(!hostHopAllowed("example.com", "sub.example.com"));
     try std.testing.expect(!hostHopAllowed("notwww.example.com", "example.com"));
 }
+
+// 联网用例（ZIV_NET=1 才跑）：#1 修复的另一半——公网域名解析得到地址且放行，
+// 真取回内容。不联网的环境里 checkHost 只能验「内网被拒」这一侧。
+test "WebFetch public host resolves, is allowed and fetches (ZIV_NET=1)" {
+    const env_mod = @import("../util/env.zig");
+    if (env_mod.get("ZIV_NET") == null) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    try std.testing.expectEqual(ssrf.HostCheck.allowed, ssrf.checkHost(io, "example.com"));
+    var input: std.json.ObjectMap = .empty;
+    try input.put(arena.allocator(), "url", .{ .string = "https://example.com/" });
+    const res = try execute(arena.allocator(), .{ .object = input }, io);
+    if (res.is_error) std.debug.print("fetch error: {s}\n", .{res.output});
+    try std.testing.expect(!res.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, res.output, "Example Domain") != null);
+    std.debug.print("WebFetch public: example.com allowed and fetched ({d} bytes)\n", .{res.output.len});
+}

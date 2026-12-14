@@ -799,6 +799,59 @@ test "MCP call watchdog: a hung tools/call is cut, Esc cancels it, the next call
     }
 }
 
+// 真服务器（ZIV_MCP_REAL_FS=1 才跑，要联网）：npx 形态的 MCP 服务器——
+// 上面的假服务器是 sh 写的，这里换 @modelcontextprotocol/server-filesystem，
+// 验的是 ① npx → node 两层进程下握手 / tools/list / tools/call 真的通；
+// ② 杀掉进程组之后下一次调用自动重连（npx 的慢启动：握手超时给 60s）。
+test "MCP real server via npx: call, kill, next call reconnects (ZIV_MCP_REAL_FS=1)" {
+    if (@import("../util/env.zig").get("ZIV_MCP_REAL_FS") == null) return error.SkipZigTest;
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const fs_ops = @import("../util/fs_ops.zig");
+    const util_time2 = @import("../util/time.zig");
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var dbuf: [128]u8 = undefined;
+    const dir = try std.mem.print(&dbuf, "/tmp/ziv_mcpfs_{d}", .{util_time2.nowMillis()});
+    try fs_ops.ensureDir(dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    var pbuf: [160]u8 = undefined;
+    try fs_ops.writeFile(try std.mem.print(&pbuf, "{s}/hello.txt", .{dir}), "real-mcp");
+    var cbuf: [256]u8 = undefined;
+    const cmd = try std.mem.print(&cbuf, "npx -y @modelcontextprotocol/server-filesystem {s}", .{dir});
+
+    var sess = McpSession{ .allocator = alloc, .name = "fs", .allocator_io = io };
+    defer sess.deinit();
+    defer sess.disconnect(io); // deinit 不收 transport（进程退出路径由调用方先 disconnect）
+    var t0 = util_time2.nowMillis();
+    try sess.connect(io, .{ .name = "fs", .argv = &.{ "/bin/sh", "-c", cmd }, .handshake_timeout_ms = 60_000, .call_timeout_ms = 30_000 });
+    var elapsed = util_time2.nowMillis() - t0;
+    try std.testing.expect(sess.connected);
+    try std.testing.expect(sess.tool_names.items.len >= 3);
+    {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const r = try sess.callTool(io, arena.allocator(), "read_file", "{\"path\":\"hello.txt\"}");
+        try std.testing.expect(std.mem.indexOf(u8, r.text, "real-mcp") != null);
+    }
+    // 杀掉整个进程组（看门狗的做法）：npx 和它拉起的 node 一起没。
+    // 看门狗掐断后的状态：掉线、等下一次调用重连。disconnect 杀整个进程组
+    // （npx 和它拉起的 node 一起没）并收掉旧 transport——与超时路径同一条收尾。
+    sess.disconnect(io);
+    try std.testing.expect(!sess.connected);
+    t0 = util_time2.nowMillis();
+    {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const r = try sess.callTool(io, arena.allocator(), "read_file", "{\"path\":\"hello.txt\"}");
+        try std.testing.expect(std.mem.indexOf(u8, r.text, "real-mcp") != null);
+    }
+    elapsed = util_time2.nowMillis() - t0;
+    try std.testing.expect(sess.connected);
+    std.debug.print("MCP real npx server: call ok, reconnected in {d} ms\n", .{elapsed});
+}
+
 /// 上面测试里「只关心错误、不读结果」的调用用的一次性 arena（进程级分配器，
 /// 调用结束即弃——测试不审计这块）。
 var scratch_arena_state: ?std.heap.ArenaAllocator = null;
