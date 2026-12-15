@@ -208,6 +208,8 @@ pub const ModelSwitcher = struct {
                     p.* = llm.OllamaProvider.init(allocator, self.io, .{
                         .model = self.modelName(),
                         .base_url = self.settings.api_keys.ollama_host,
+                        // 服务端上下文 = ziv 的有效窗口（切换模型时 provider 重建，随之更新）。
+                        .num_ctx = llm.provider.effectiveContextWindow(self.modelName(), .ollama, self.settings.context_window),
                     });
                     self.ollama_provider = p;
                 }

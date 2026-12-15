@@ -13,7 +13,17 @@ pub const OllamaConfig = struct {
     model: []const u8 = "llama3.2",
     base_url: []const u8 = "http://localhost:11434",
     keep_alive: []const u8 = "5m",
+    /// 请求里带 `options.num_ctx`（2026-12-15）：Ollama 服务端按自己的默认值
+    /// 开上下文（新版 4096、老版 2048），ziv 却按 8192 估——对话过了服务端的
+    /// 上限，开头被悄悄截掉，ziv 这边还没到压缩线。带上它两端才一致。
+    /// 0 = 不发（由 provider.effectiveContextWindow 算出有效窗口的调用方填）。
+    num_ctx: u32 = 0,
 };
+
+/// Ollama 的工具调用没有 id，这里给它们编**进程内唯一**的 `ot_N`。
+/// 此前每次响应从 0 重编：第二轮工具起 `tool_result` 的 tool_use_id 与第一轮
+/// 重名，按 id 反查名字全张冠李戴（见 buildRequestBody 的 id_names）。
+var tool_seq: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 
 pub const OllamaProvider = struct {
     allocator: std.mem.Allocator,
@@ -334,6 +344,10 @@ pub const OllamaProvider = struct {
 
         try writer.writeAll(",\"options\":{\"num_predict\":");
         try writer.print("{d}", .{opts.max_tokens});
+        if (self.config.num_ctx > 0) {
+            try writer.writeAll(",\"num_ctx\":");
+            try writer.print("{d}", .{self.config.num_ctx});
+        }
         try writer.writeAll(",\"temperature\":");
         try writer.print("{d:.2}", .{opts.temperature});
         try writer.writeAll("}");
@@ -385,10 +399,9 @@ pub const OllamaProvider = struct {
             return provider.failRequest(self.allocator, "Ollama API", &response);
         }
 
-        // 64 KiB I/O buffer instead of a 1 MiB stack array — see openai.zig.
-        var body_buf: [64 * 1024]u8 = undefined;
-        const reader = response.reader(&body_buf);
-        return reader.allocRemaining(self.allocator, .limited(1024 * 1024)) catch |e| {
+        // 按协商编码解压（2026-12-15，与 openai / claude 同一处修）：前面挂了会
+        // 压缩的代理时，非流式的 JSON 此前是压缩字节——解析静默失败。
+        return provider.readBodyPlain(self.allocator, &response, .limited(1024 * 1024)) catch |e| {
             if (wd.cancelledKilled()) return error.EscCancelled;
             return e;
         };
@@ -425,7 +438,7 @@ pub const OllamaProvider = struct {
                 if (msg.object.get("tool_calls")) |tool_calls| {
                     if (tool_calls == .array) {
                         for (tool_calls.array.items) |tc| {
-                            const tu = parseToolCall(arena.allocator(), tc, tool_count, &truncated_calls) orelse continue;
+                            const tu = parseToolCall(arena.allocator(), tc, &truncated_calls) orelse continue;
                             tool_count += 1;
                             try content_blocks.append(self.allocator, .{ .tool_use = tu });
                         }
@@ -555,12 +568,12 @@ pub const OllamaProvider = struct {
             if (tool_calls == .array) {
                 // 两遍：先数有没有被截断的，有就一个都不发（与其它后端同一规则）。
                 var truncated: u32 = 0;
-                for (tool_calls.array.items, 0..) |tc, seq| {
-                    _ = parseToolCall(line_arena.allocator(), tc, seq, &truncated);
+                for (tool_calls.array.items) |tc| {
+                    _ = parseToolCallInto(line_arena.allocator(), tc, &truncated, false);
                 }
                 if (truncated > 0) return .{ .truncated = truncated };
-                for (tool_calls.array.items, 0..) |tc, seq| {
-                    const tu = parseToolCall(line_arena.allocator(), tc, seq, &truncated) orelse continue;
+                for (tool_calls.array.items) |tc| {
+                    const tu = parseToolCall(line_arena.allocator(), tc, &truncated) orelse continue;
                     try cb(ctx, .{ .tool_call = tu });
                 }
             }
@@ -580,11 +593,16 @@ pub const OllamaProvider = struct {
         return "";
     }
 
-    /// Parse one OpenAI-style tool_call entry into a ToolUseBlock. `seq`
-    /// disambiguates synthesized ids (Ollama carries no call ids).
+    /// Parse one OpenAI-style tool_call entry into a ToolUseBlock. The id is
+    /// synthesized from the process-wide counter (Ollama carries no call ids).
     /// `truncated`：参数非空却解析不出 JSON 时 +1 并返回 null（被输出上限
     /// 截断的调用不发出——见 provider.parseToolArguments）。
-    fn parseToolCall(a: std.mem.Allocator, tc: std.json.Value, seq: usize, truncated: *u32) ?provider.ToolUseBlock {
+    fn parseToolCall(a: std.mem.Allocator, tc: std.json.Value, truncated: *u32) ?provider.ToolUseBlock {
+        return parseToolCallInto(a, tc, truncated, true);
+    }
+
+    /// `with_id = false`：只校验 / 数截断，不消耗 id（流式路径先数一遍再发）。
+    fn parseToolCallInto(a: std.mem.Allocator, tc: std.json.Value, truncated: *u32, with_id: bool) ?provider.ToolUseBlock {
         if (tc != .object) return null;
         const func = tc.object.get("function") orelse return null;
         if (func != .object) return null;
@@ -604,6 +622,7 @@ pub const OllamaProvider = struct {
                 else => break :blk std.json.Value{ .object = .empty },
             }
         };
+        const seq = if (with_id) tool_seq.fetchAdd(1, .monotonic) else 0;
         const id = a.print("ot_{d}", .{seq}) catch return null;
         return .{ .id = id, .name = name.string, .input = input };
     }
@@ -718,9 +737,11 @@ test "Ollama parseChatResponse tool_calls are arena-owned with unique ids" {
 
     try std.testing.expectEqual(@as(usize, 2), resp.content.len);
     try std.testing.expectEqual(provider.CompleteResponse.StopReason.tool_use, resp.stop_reason);
-    try std.testing.expectEqualStrings("ot_0", resp.content[0].tool_use.id);
+    // id 是进程内递增的 ot_N：同一份响应里互不相同、都带前缀（不再从 0 重编）。
     try std.testing.expectEqualStrings("FileRead", resp.content[0].tool_use.name);
-    try std.testing.expectEqualStrings("ot_1", resp.content[1].tool_use.id);
+    try std.testing.expect(std.mem.startsWith(u8, resp.content[0].tool_use.id, "ot_"));
+    try std.testing.expect(std.mem.startsWith(u8, resp.content[1].tool_use.id, "ot_"));
+    try std.testing.expect(!std.mem.eql(u8, resp.content[0].tool_use.id, resp.content[1].tool_use.id));
     try std.testing.expect(resp.dom_arena != null);
     try std.testing.expectEqual(@as(u32, 5), resp.usage.input_tokens);
     try std.testing.expectEqual(@as(u32, 3), resp.usage.output_tokens);
@@ -772,4 +793,83 @@ test "Ollama parseChatResponse reports a length-capped reply as max_tokens (复�
     const resp4 = try p.parseChatResponse(tools);
     defer resp4.free(std.testing.allocator);
     try std.testing.expectEqual(provider.CompleteResponse.StopReason.tool_use, resp4.stop_reason);
+}
+
+test "Ollama two rounds of tool calls: tool results carry their own tool's name (2026-12-15)" {
+    const config = OllamaConfig{ .model = "llama3.2", .num_ctx = 16000 };
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = OllamaProvider.init(std.testing.allocator, io_state.io(), config);
+    defer p.deinit();
+
+    // 两轮响应：第一轮 FileRead + Grep，第二轮 FileEdit。旧的每响应从 0 重编
+    // 的 id 在这里会是 ot_0, ot_1, ot_0——第三条结果按 id 反查命中的是 FileRead。
+    const round1 =
+        \\{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"FileRead","arguments":{"path":"/a"}}},{"function":{"name":"Grep","arguments":{"pattern":"x"}}}]},"done":true}
+    ;
+    const round2 =
+        \\{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"FileEdit","arguments":{"path":"/b"}}}]},"done":true}
+    ;
+    const r1 = try p.parseChatResponse(round1);
+    defer r1.free(std.testing.allocator);
+    const r2 = try p.parseChatResponse(round2);
+    defer r2.free(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), r1.content.len);
+    try std.testing.expectEqual(@as(usize, 1), r2.content.len);
+
+    // 拼成历史：assistant(tool_use) / user(tool_result) 交替，结果正文写明自己是谁的。
+    var input_obj: std.json.ObjectMap = .empty;
+    defer input_obj.deinit(std.testing.allocator);
+    try input_obj.put(std.testing.allocator, "path", .{ .string = "/a" });
+    var res1: [3]u8 = undefined;
+    var res2: [3]u8 = undefined;
+    var res3: [3]u8 = undefined;
+    var tr1: provider.ContentBlock = .{ .tool_result = .{ .tool_use_id = r1.content[0].tool_use.id, .content = try std.mem.print(&res1, "R{d}", .{1}) } };
+    var tr2: provider.ContentBlock = .{ .tool_result = .{ .tool_use_id = r1.content[1].tool_use.id, .content = try std.mem.print(&res2, "R{d}", .{2}) } };
+    var tr3: provider.ContentBlock = .{ .tool_result = .{ .tool_use_id = r2.content[0].tool_use.id, .content = try std.mem.print(&res3, "R{d}", .{3}) } };
+    _ = &tr1;
+    _ = &tr2;
+    _ = &tr3;
+    const msgs = [_]provider.Message{
+        .{ .role = .user, .content = &.{.{ .text = "go" }}, .timestamp = 0 },
+        .{ .role = .assistant, .content = r1.content, .timestamp = 0 },
+        .{ .role = .user, .content = &.{ tr1, tr2 }, .timestamp = 0 },
+        .{ .role = .assistant, .content = r2.content, .timestamp = 0 },
+        .{ .role = .user, .content = &.{tr3}, .timestamp = 0 },
+    };
+    const body = try p.buildRequestBody(&msgs, .{}, false);
+    defer std.testing.allocator.free(body);
+    const e1 =
+        \\{"role":"tool","tool_name":"FileRead","content":"R1"}
+    ;
+    const e2 =
+        \\{"role":"tool","tool_name":"Grep","content":"R2"}
+    ;
+    const e3 =
+        \\{"role":"tool","tool_name":"FileEdit","content":"R3"}
+    ;
+    const expect = [_][]const u8{ e1, e2, e3 };
+    var at: usize = 0;
+    for (expect) |e| {
+        const k = std.mem.indexOfPos(u8, body, at, e) orelse {
+            std.debug.print("missing/wrong tool result message: {s}\nbody: {s}\n", .{ e, body });
+            return error.TestUnexpectedResult;
+        };
+        at = k + e.len;
+    }
+    // num_ctx 跟着配置走：两端窗口一致。
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"num_ctx\":16000") != null);
+}
+
+test "Ollama num_ctx: omitted by default, sent when configured" {
+    const config = OllamaConfig{ .model = "llama3.2" };
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = OllamaProvider.init(std.testing.allocator, io_state.io(), config);
+    defer p.deinit();
+    const msgs = [_]provider.Message{.{ .role = .user, .content = &.{.{ .text = "hi" }}, .timestamp = 0 }};
+    const body = try p.buildRequestBody(&msgs, .{}, false);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "num_ctx") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"num_predict\":") != null);
 }

@@ -542,8 +542,7 @@ fn freeCodeContextOverlay(alloc: std.mem.Allocator, overlay: []llm.Message) void
 /// pub（2026-11-27）：/context 的显示也走它——此前 /context 按写死的 128K
 /// 算占用，和提示符里的百分比、压缩梯子两套口径。
 pub fn effectiveContextCeiling(switcher: *ModelSwitcher) u32 {
-    if (switcher.settings.context_window > 0) return switcher.settings.context_window;
-    return llm.provider.contextEstimate(switcher.modelName(), switcher.backend);
+    return llm.provider.effectiveContextWindow(switcher.modelName(), switcher.backend, switcher.settings.context_window);
 }
 
 /// 记忆块注入（2026-11-27 记忆修复批次 #8）。取最近 1000 条做候选，按

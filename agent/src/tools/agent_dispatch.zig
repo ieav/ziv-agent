@@ -688,10 +688,14 @@ fn makeProviderInto(ctx: *DispatchCtx, job_io: std.Io, storage: *ProviderStorage
             .model = ctx.model,
             .base_url = ctx.base_url orelse "https://api.anthropic.com",
         }) },
-        .ollama => storage.* = .{ .ollama = ollama.OllamaProvider.init(ctx.alloc, job_io, .{
-            .model = ctx.model,
-            .base_url = ctx.ollama_host,
-        }) },
+        .ollama => storage.* = .{
+            .ollama = ollama.OllamaProvider.init(ctx.alloc, job_io, .{
+                .model = ctx.model,
+                .base_url = ctx.ollama_host,
+                // 与主会话同一个有效窗口（settings.context_window 覆盖时跟着走）。
+                .num_ctx = llm.provider.effectiveContextWindow(ctx.model, .ollama, if (ctx.source) |sw| sw.settings.context_window else 0),
+            }),
+        },
     }
     return storage.provider();
 }

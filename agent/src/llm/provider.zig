@@ -529,6 +529,7 @@ pub fn failRequest(alloc: std.mem.Allocator, tag: []const u8, response: anytype)
 /// memory-budget scaler; being off by 2x only shifts the budget one notch.
 pub fn contextEstimate(model: []const u8, backend: anytype) u32 {
     if (backend == .ollama) return 8192; // local models: assume the small end
+    // (effectiveContextWindow below lets settings.context_window override it)
     var buf: [128]u8 = undefined;
     if (model.len > buf.len) return 32_768; // absurd name: default, no assert panic
     const name = std.ascii.lowerString(&buf, model);
@@ -542,6 +543,15 @@ pub fn contextEstimate(model: []const u8, backend: anytype) u32 {
         std.mem.indexOf(u8, name, "kimi") != null or
         std.mem.indexOf(u8, name, "moonshot") != null) return 131_072;
     return 32_768;
+}
+
+/// 有效上下文窗口（2026-12-15）：settings.context_window > 0 时优先于静态表
+/// ——用户显式配置的窗口永远最准。repl.effectiveContextCeiling 是同一口径的
+/// 早期实现（显示 / 压缩梯子），Ollama 请求的 `num_ctx` 也从这里取：两端的
+/// 窗口一致，服务端才不会在 ziv 的压缩线之前悄悄截掉开头。
+pub fn effectiveContextWindow(model: []const u8, backend: anytype, settings_window: u32) u32 {
+    if (settings_window > 0) return settings_window;
+    return contextEstimate(model, backend);
 }
 
 /// Model capability tier (T2.1): gates the memory flywheel's auxiliary

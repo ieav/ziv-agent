@@ -3751,6 +3751,8 @@ fn makeBackgroundProviderInto(alloc: std.mem.Allocator, io: std.Io, backend: llm
         .ollama => storage.* = .{ .ollama = llm.OllamaProvider.init(alloc, io, .{
             .model = model,
             .base_url = ollama_host,
+            // 辅助调用（提取 / 分类）的提示词远小于窗口：按默认窗口带 num_ctx。
+            .num_ctx = llm.provider.effectiveContextWindow(model, .ollama, 0),
         }) },
     }
     return storage.provider();
