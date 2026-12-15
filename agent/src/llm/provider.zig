@@ -646,6 +646,47 @@ pub fn contextEstimate(model: []const u8, backend: anytype) u32 {
     return 32_768;
 }
 
+/// 模型支不支持图片输入（2026-12-16，TODO P63）。三态：`.yes` 名单里明确支持；
+/// `.no` 名单里明确不支持；`.unknown` 判不出——调用方按"试一次"处理，网关 400
+/// 再去掉图重发（见 repl 的图片回退）。
+pub const ImageSupport = enum { yes, no, unknown };
+
+pub fn imageSupport(model: []const u8, backend: anytype) ImageSupport {
+    if (backend == .claude) return .yes;
+    var buf: [160]u8 = undefined;
+    if (model.len > buf.len) return .unknown;
+    const name = std.ascii.lowerString(&buf, model);
+    // 明确支持的（云端多模态 + 本地视觉模型家族）。
+    const yes_marks = [_][]const u8{
+        "glm-4.5v", "glm-4.6v", "glm-4.1v", "glm-5", "gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "o3", "o4",
+        "gemini",      "-vl",           "vl:",         "vision",  "pixtral", "llava",  "minicpm-v", "moondream", "gemma3",
+        "qwen2.5-vl",  "qwen3-vl",     "qwen2.5vl",   "qwen3vl", "internvl", "cogvlm",  "florence",
+    };
+    for (yes_marks) |m| if (std.mem.indexOf(u8, name, m) != null) return .yes;
+    // 明确不支持的（本地常见纯文本家族）。
+    const no_marks = [_][]const u8{
+        "qwen3-coder", "qwen2.5-coder", "codegeex",   "gemma2",  "deepseek-coder", "deepseek-r1",
+        "llama3.2",    "llama3.1",      "llama3",     "mistral", "phi-3",          "phi-4",
+        "qwen2.5",     "qwen3",         "nemotron",   "smollm",
+    };
+    for (no_marks) |m| if (std.mem.indexOf(u8, name, m) != null) return .no;
+    return .unknown;
+}
+
+test "imageSupport: known vision / text-only families, unknown for the rest (2026-12-16)" {
+    try std.testing.expectEqual(ImageSupport.yes, imageSupport("glm-5.4", .openai));
+    try std.testing.expectEqual(ImageSupport.yes, imageSupport("glm-4.6v", .openai));
+    try std.testing.expectEqual(ImageSupport.yes, imageSupport("gpt-4o", .openai));
+    try std.testing.expectEqual(ImageSupport.yes, imageSupport("qwen2.5vl:7b", .ollama));
+    try std.testing.expectEqual(ImageSupport.yes, imageSupport("llava:7b", .ollama));
+    try std.testing.expectEqual(ImageSupport.yes, imageSupport("claude-sonnet-4-6", .claude));
+    try std.testing.expectEqual(ImageSupport.no, imageSupport("freehuntx/qwen3-coder:14b", .ollama));
+    try std.testing.expectEqual(ImageSupport.no, imageSupport("qwen2.5-coder:7b", .ollama));
+    try std.testing.expectEqual(ImageSupport.no, imageSupport("codegeex4:latest", .ollama));
+    try std.testing.expectEqual(ImageSupport.no, imageSupport("mannix/gemma2-9b:q6_k", .ollama));
+    try std.testing.expectEqual(ImageSupport.unknown, imageSupport("some-custom-model", .openai));
+}
+
 /// 有效上下文窗口（2026-12-15）：settings.context_window > 0 时优先于静态表
 /// ——用户显式配置的窗口永远最准。repl.effectiveContextCeiling 是同一口径的
 /// 早期实现（显示 / 压缩梯子），Ollama 请求的 `num_ctx` 也从这里取：两端的

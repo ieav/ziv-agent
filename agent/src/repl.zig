@@ -1796,16 +1796,28 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             }
             // T7 @引用：用户行里的 @path[:行域] 展开为随行文件内容帧
             // （只读喂料不设询问；读不动的文件标注跳过）。先于异步通知。
-            if (at_ref.renderRefs(allocator, io, input)) |frame| {
-                const fb = try allocator.alloc(llm.ContentBlock, 1);
-                fb[0] = .{ .text = frame };
-                const ref_frame_at = util_time.nowMillis();
-                noteRegenerableFrame(ref_frame_at);
-                try history.append(allocator, .{
-                    .role = .user,
-                    .content = fb,
-                    .timestamp = ref_frame_at,
-                });
+            // 图片 ref（2026-12-16，TODO P63）：解码压缩成 JPEG，作为提问消息的
+            // 兄弟块入史（OpenAI 兼容格式要求图与文字在同一条 user 消息里）。
+            var prompt_images: []llm.provider.ImageBlock = &.{};
+            if (at_ref.renderRefsEx(allocator, io, input, switcher.imageSupport() != .no)) |rendered_in| {
+                var rendered = rendered_in;
+                defer rendered.deinit(allocator);
+                if (rendered.text) |frame| {
+                    const fb = try allocator.alloc(llm.ContentBlock, 1);
+                    fb[0] = .{ .text = frame };
+                    const ref_frame_at = util_time.nowMillis();
+                    noteRegenerableFrame(ref_frame_at);
+                    try history.append(allocator, .{
+                        .role = .user,
+                        .content = fb,
+                        .timestamp = ref_frame_at,
+                    });
+                }
+                for (rendered.notes) |n| {
+                    std.Io.Writer.print(ow, "\x1b[2m  [附图] {s}\x1b[0m\n", .{n}) catch {};
+                }
+                prompt_images = rendered.images;
+                rendered.images = &.{}; // 所有权移交到下面的 user_blocks
             }
             // T1.2 随行注入：用户行入史前一拍 drain 收件箱，合并为单帧
             // system-reminder user 消息——通知不触发回合，只在用户真的
@@ -1820,8 +1832,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     .timestamp = util_time.nowMillis(),
                 });
             }
-            var user_blocks = try allocator.alloc(llm.ContentBlock, 1);
+            var user_blocks = try allocator.alloc(llm.ContentBlock, 1 + prompt_images.len);
             user_blocks[0] = .{ .text = try allocator.dupe(u8, input) };
+            for (prompt_images, 0..) |img, i| user_blocks[1 + i] = .{ .image = img };
+            if (prompt_images.len > 0) allocator.free(prompt_images);
             const prompt_at = util_time.nowMillis();
             try history.append(allocator, .{
                 .role = .user,

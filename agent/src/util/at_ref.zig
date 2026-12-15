@@ -6,6 +6,8 @@
 //! @ 引用是只读喂料，与 FileRead 同级不设询问（CC 同款）。
 
 const std = @import("std");
+const llm = @import("../llm/mod.zig");
+const image_prep = @import("image_prep.zig");
 
 pub const MAX_LINES: usize = 200;
 pub const MAX_BYTES: usize = 16 * 1024;
@@ -60,10 +62,36 @@ pub fn scan(alloc: std.mem.Allocator, text: []const u8) ![]AtRef {
     return refs.toOwnedSlice(alloc);
 }
 
+/// 一次展开的结果（2026-12-16，TODO P63）：文本帧照旧是一帧 system-reminder；
+/// 图片 ref（.png/.jpg/.gif/.webp）不走文本通道——解码压缩成 JPEG 放进
+/// `images`，由调用方作为提问消息的兄弟块入史。两者都 alloc 持有。
+pub const Rendered = struct {
+    text: ?[]u8 = null,
+    images: []llm.provider.ImageBlock = &.{},
+    /// 给人看的一行一张图（"shot.png 1024×768 → JPEG 120 KB"），alloc 持有。
+    notes: [][]const u8 = &.{},
+
+    pub fn deinit(self: Rendered, alloc: std.mem.Allocator) void {
+        if (self.text) |t| alloc.free(t);
+        for (self.notes) |n| alloc.free(n);
+        if (self.notes.len > 0) alloc.free(self.notes);
+        // images 的字节由调用方移交 history 后才能释放——这里不动。
+        if (self.images.len > 0) alloc.free(self.images);
+    }
+};
+
 /// 读取并合并渲染全部 ref 为单帧 system-reminder 文本（null = 无 ref）。
 /// 读不动的 ref 标注错误行，不中断其余。返回文本 alloc 持有（调用方
 /// 随消息入史后移交 history；refs 的 path 由本函数释放）。
 pub fn renderRefs(alloc: std.mem.Allocator, io: std.Io, input_text: []const u8) ?[]u8 {
+    var r = renderRefsEx(alloc, io, input_text, false) orelse return null;
+    defer r.deinit(alloc);
+    return alloc.dupe(u8, r.text orelse return null) catch null;
+}
+
+/// `allow_images`：模型支持图片时为 true；否则图片 ref 只在 reminder 里标注
+/// 「当前模型不支持图片，已跳过」，不产出 image 块。
+pub fn renderRefsEx(alloc: std.mem.Allocator, io: std.Io, input_text: []const u8, allow_images: bool) ?Rendered {
     const refs = scan(alloc, input_text) catch return null;
     defer {
         for (refs) |r| alloc.free(r.path);
@@ -71,11 +99,19 @@ pub fn renderRefs(alloc: std.mem.Allocator, io: std.Io, input_text: []const u8) 
     }
     if (refs.len == 0) return null;
 
+    var images: std.ArrayList(llm.provider.ImageBlock) = .empty;
+    var notes: std.ArrayList([]const u8) = .empty;
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
     const w = &aw.writer;
     w.writeAll("<system-reminder>\n") catch return null;
     for (refs) |r| {
+        if (llm.provider.ImageMediaType.fromPath(r.path) != null) {
+            renderImage(alloc, io, w, r, allow_images, &images, &notes) catch {
+                w.print("<image {s}: 读取失败，已跳过>\n", .{r.path}) catch return null;
+            };
+            continue;
+        }
         renderOne(alloc, io, w, r) catch |err| {
             // 复审 🟢7：「太大」不是「读不动」——分型标注，模型才知道
             // 该改行域（@path:1-100）而不是放弃这个文件。
@@ -90,7 +126,46 @@ pub fn renderRefs(alloc: std.mem.Allocator, io: std.Io, input_text: []const u8) 
         };
     }
     w.writeAll("</system-reminder>") catch return null;
-    return alloc.dupe(u8, w.buffered()) catch null;
+    return .{
+        .text = alloc.dupe(u8, w.buffered()) catch null,
+        .images = images.toOwnedSlice(alloc) catch &.{},
+        .notes = notes.toOwnedSlice(alloc) catch &.{},
+    };
+}
+
+/// 图片 ref：常规文件 + 源文件上限 + 预处理（解码 / 缩放 / JPEG）→ ImageBlock。
+/// reminder 里留一行说明，让模型知道紧接着有图；`notes` 是给人看的。
+fn renderImage(alloc: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, r: AtRef, allow_images: bool, images: *std.ArrayList(llm.provider.ImageBlock), notes: *std.ArrayList([]const u8)) !void {
+    if (!allow_images) {
+        try w.print("<image {s}: 当前模型不支持图片，已跳过>\n", .{r.path});
+        return;
+    }
+    const st = try std.Io.Dir.cwd().statFile(io, r.path, .{});
+    if (st.kind != .file) return error.NotRegularFile;
+    if (st.size > image_prep.MAX_SOURCE_BYTES) {
+        try w.print("<image {s}: 文件过大（{d} MB，上限 {d} MB），已跳过>\n", .{ r.path, st.size / (1024 * 1024), image_prep.MAX_SOURCE_BYTES / (1024 * 1024) });
+        return;
+    }
+    const bytes = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, r.path, alloc, .limited(image_prep.MAX_SOURCE_BYTES)) catch return error.ReadFailed;
+    defer alloc.free(bytes);
+    const prep = image_prep.prepare(alloc, bytes) catch |err| {
+        const why: []const u8 = switch (err) {
+            error.NotAnImage => "不是可解码的图片",
+            error.TooLargePixels => "像素超过 8000×8000",
+            error.EncodeFailed => "转码失败",
+            else => "处理失败",
+        };
+        try w.print("<image {s}: {s}，已跳过>\n", .{ r.path, why });
+        return;
+    };
+    const source = try alloc.dupe(u8, r.path);
+    images.append(alloc, .{ .media_type = .jpeg, .data = prep.data, .width = prep.width, .height = prep.height, .source = source }) catch {
+        alloc.free(prep.data);
+        alloc.free(source);
+        return error.OutOfMemory;
+    };
+    try w.print("<image {s}: 已附带（{d}×{d}，JPEG {d} KB），紧随本帧>\n", .{ r.path, prep.width, prep.height, prep.data.len / 1024 });
+    notes.append(alloc, alloc.print("{s} {d}×{d} → JPEG {d} KB", .{ r.path, prep.width, prep.height, prep.data.len / 1024 }) catch return error.OutOfMemory) catch return error.OutOfMemory;
 }
 
 fn renderOne(alloc: std.mem.Allocator, io: std.Io, w: *std.Io.Writer, r: AtRef) !void {
@@ -202,4 +277,42 @@ test "T7.1 renderRefs: missing file degrades to note, no refs → null" {
     const frame4 = renderRefs(alloc, io, "see @/tmp") orelse return error.NoFrame;
     defer alloc.free(frame4);
     try std.testing.expect(std.mem.indexOf(u8, frame4, "非常规文件") != null);
+}
+
+test "at_ref: an image ref becomes an image block (or a skip line when the model can't see images) (2026-12-16)" {
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const path = "/tmp/ziv_atref_image_test.png";
+    const png = try image_prep.makePng(alloc, 100, 50, .{ 200, 40, 40 });
+    defer alloc.free(png);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    var r = (renderRefsEx(alloc, io, "look at @" ++ path ++ " please", true)) orelse return error.NoRender;
+    defer r.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), r.images.len);
+    try std.testing.expectEqual(@as(u32, 100), r.images[0].width);
+    try std.testing.expectEqual(@as(u32, 50), r.images[0].height);
+    try std.testing.expectEqual(llm.provider.ImageMediaType.jpeg, r.images[0].media_type);
+    try std.testing.expect(std.mem.indexOf(u8, r.text.?, "已附带（100×50") != null);
+    try std.testing.expectEqual(@as(usize, 1), r.notes.len);
+    for (r.images) |img| {
+        alloc.free(img.data);
+        alloc.free(img.source);
+    }
+    // 模型不支持图片：不产 image，reminder 里说明。
+    var r2 = (renderRefsEx(alloc, io, "look at @" ++ path, false)) orelse return error.NoRender;
+    defer r2.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), r2.images.len);
+    try std.testing.expect(std.mem.indexOf(u8, r2.text.?, "当前模型不支持图片") != null);
+    // 后缀是图片、内容不是：如实说。
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "definitely not an image" });
+    var r3 = (renderRefsEx(alloc, io, "@" ++ path, true)) orelse return error.NoRender;
+    defer r3.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), r3.images.len);
+    try std.testing.expect(std.mem.indexOf(u8, r3.text.?, "不是可解码的图片") != null);
+    // 老接口：只要文本帧，行为不变。
+    try std.testing.expect(renderRefs(alloc, io, "no refs here") == null);
 }

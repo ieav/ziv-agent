@@ -153,8 +153,8 @@ pub fn downscale(alloc: std.mem.Allocator, rgb: []const u8, sw: usize, sh: usize
 
 // ── tests ──────────────────────────────────────────────────────────────────
 
-/// 测试夹具：用「存储块」deflate 手搓一张 PNG（不需要压缩器）。
-fn makePng(alloc: std.mem.Allocator, w: usize, h: usize, rgb: [3]u8) ![]u8 {
+/// 测试夹具：用「存储块」deflate 手搓一张 PNG（不需要压缩器）。其它模块的测试也用。
+pub fn makePng(alloc: std.mem.Allocator, w: usize, h: usize, rgb: [3]u8) ![]u8 {
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(alloc);
     var y: usize = 0;

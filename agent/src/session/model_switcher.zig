@@ -44,6 +44,11 @@ pub const ModelSwitcher = struct {
         return self.model_name_buf[0..self.model_name_len];
     }
 
+    /// 当前模型支不支持图片（三态，见 provider.imageSupport）。
+    pub fn imageSupport(self: *const Self) llm.provider.ImageSupport {
+        return llm.provider.imageSupport(self.modelName(), self.backend);
+    }
+
     /// Park the current provider of `backend` into the retired slot instead
     /// of deinit-ing it (the slot is nulled either way, so getProvider
     /// rebuilds with the new model name — semantics unchanged).
