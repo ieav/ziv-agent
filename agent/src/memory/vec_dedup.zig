@@ -43,7 +43,43 @@ fn hexId(id: [16]u8, out: *[32]u8) []const u8 {
 
 /// 记忆入库后建索引（best-effort：失败不影响主流程）。
 pub fn indexMemory(db: *database.Database, id: [16]u8, content: []const u8) void {
-    if (!ensureTable(db)) return;
+    if (!indexMemoryRow(db, id, content)) return;
+    // 这条是按现在的算法算的：顺手把版本标记写上（正常入库路径）。
+    markIndexCurrent(db);
+}
+
+/// 只写行向量、不动版本标记——整张重建用（标记在 rebuild 全部写完后才打，
+/// 中途被杀下次启动才会重做；见 session/memory_ops.reindexVectorsIfNeeded）。
+pub fn indexMemoryNoMark(db: *database.Database, id: [16]u8, content: []const u8) void {
+    _ = indexMemoryRow(db, id, content);
+}
+
+/// 这一行有没有向量。
+pub fn isIndexed(db: *database.Database, id: [16]u8) bool {
+    if (!ensureTable(db)) return true; // 向量特性不可用：当作不缺
+    var hex_buf: [32]u8 = undefined;
+    const hex = hexId(id, &hex_buf);
+    var stmt: ?*c.sqlite3_stmt = null;
+    const sql = "SELECT 1 FROM vec_memories WHERE memory_id = ? LIMIT 1";
+    if (c.sqlite3_prepare_v2(db.db, sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return true;
+    defer _ = c.sqlite3_finalize(stmt);
+    _ = c.sqlite3_bind_text(stmt, 1, hex.ptr, 32, c.SQLITE_STATIC);
+    return c.sqlite3_step(stmt) == c.SQLITE_ROW;
+}
+
+/// `rows` 里还没有向量的行补建（best-effort），返回补了几条。
+pub fn indexMissingRows(db: *database.Database, rows: anytype) usize {
+    if (!db.vec_ready) return 0;
+    var n: usize = 0;
+    for (rows) |r| {
+        if (isIndexed(db, r.id)) continue;
+        if (indexMemoryRow(db, r.id, r.content)) n += 1;
+    }
+    return n;
+}
+
+fn indexMemoryRow(db: *database.Database, id: [16]u8, content: []const u8) bool {
+    if (!ensureTable(db)) return false;
     var vec: [embedding.DIMS]f32 = undefined;
     embedding.embedInto(&vec, content);
     var hex_buf: [32]u8 = undefined;
@@ -51,15 +87,12 @@ pub fn indexMemory(db: *database.Database, id: [16]u8, content: []const u8) void
 
     const ins_sql = "INSERT OR REPLACE INTO vec_memories(memory_id, embedding) VALUES (?, ?)";
     var stmt: ?*c.sqlite3_stmt = null;
-    if (c.sqlite3_prepare_v2(db.db, ins_sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return;
+    if (c.sqlite3_prepare_v2(db.db, ins_sql.ptr, -1, &stmt, null) != c.SQLITE_OK) return false;
     defer _ = c.sqlite3_finalize(stmt);
     _ = c.sqlite3_bind_text(stmt, 1, hex.ptr, 32, c.SQLITE_STATIC);
     const bytes = std.mem.sliceAsBytes(&vec);
     _ = c.sqlite3_bind_blob(stmt, 2, bytes.ptr, @intCast(bytes.len), c.SQLITE_STATIC);
-    _ = c.sqlite3_step(stmt);
-    // 这条是按现在的算法算的：顺手把版本标记写上（重建在启动时、先于本进程的
-    // 任何写入，所以不会把新旧向量混着标成"现在的"）。
-    markIndexCurrent(db);
+    return c.sqlite3_step(stmt) == c.SQLITE_DONE;
 }
 
 /// 库里的向量是不是按现在的嵌入算法算的（embedding.ALGO_VERSION）。向量特性

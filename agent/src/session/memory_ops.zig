@@ -310,6 +310,10 @@ var existing_prompt_alloc: ?std.mem.Allocator = null;
 pub fn refreshExistingPromptIfNeeded(alloc: std.mem.Allocator, ms: *memory_mod.MemorySystem) void {
     if (existing_prompt_built and existing_prompt_seq == landed_batches) return;
     if (pending_worker_busy.load(.acquire)) return;
+    // 同步提取档（ZIV_EXIT_EXTRACT_MS>0）超时后被弃的线程也读这份清单（拼提示词的
+    // 那几十微秒）：它不在 pending_worker_busy 的闸门里——还在跑就先不刷新，
+    // 等它收尾（state != 0）、被 reapAbandonedExtractions 回收后再说（2026-12-15）。
+    if (abandonedExtractionRunning()) return;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const entries = ms.retrieveTiersArena(arena.allocator(), 1000) catch {
@@ -1992,10 +1996,25 @@ pub fn reindexVectorsIfNeeded(ms: *memory_mod.MemorySystem) usize {
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const rows = st.retrieveAllArena(arena.allocator()) catch continue;
-        for (rows) |r| vec_dedup.indexMemory(st.db, r.id, r.content);
+        for (rows) |r| vec_dedup.indexMemoryNoMark(st.db, r.id, r.content);
+        // 整张写完才标「已是最新」（2026-12-15）：此前每写一行就顺手标，重建到一半
+        // 被杀（关机 / 强退）→ 标记已是最新、剩下的行永远不再建索引，还不报错。
+        // 现在中途被杀标记仍是旧值，下次启动重做。
         vec_dedup.markIndexCurrent(st.db);
         logger.info("memory: vector index rebuilt for the {s} store ({d} rows) — embedding algorithm changed", .{ @tagName(st.tier), rows.len });
         n += rows.len;
+    }
+    // 兜底：行在、向量不在（历史上任何原因漏建的）只补缺的，不走整张重建。
+    var bi: usize = 0;
+    while (ms.nthStore(bi)) |st| : (bi += 1) {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const rows = st.retrieveAllArena(arena.allocator()) catch continue;
+        const filled = vec_dedup.indexMissingRows(st.db, rows);
+        if (filled > 0) {
+            logger.info("memory: vector index backfilled {d} row(s) in the {s} store", .{ filled, @tagName(st.tier) });
+            n += filled;
+        }
     }
     return n;
 }
@@ -3357,7 +3376,15 @@ fn ingestPendingReply(
     var b: [PENDING_NAME_MAX + 16]u8 = undefined;
     const reply_name = sidecarName(&b, stem, ".reply") orelse return;
     // 读不出（损坏 / 超过读取上限）：这份回复没法用，等同解析失败。
-    const reply: []u8 = dir.readFileAlloc(io, reply_name, alloc, .limited(PENDING_FILE_LIMIT)) catch @constCast("");
+    // 例外（2026-12-15）：**文件不存在**——另一个 ziv 窗口刚把这份存档入库并删掉了
+    // .reply。此前也当空回复计一振，败者三振后打「连续 3 次拿到没法用的回复、放弃
+    // 存档」，其实事实早就入库了。别人收尾了就静默退出，不计振、不提示。
+    const reply: []u8 = read_reply: {
+        break :read_reply dir.readFileAlloc(io, reply_name, alloc, .limited(PENDING_FILE_LIMIT)) catch |e| {
+            if (e == error.FileNotFound) return;
+            break :read_reply @constCast("");
+        };
+    };
     defer if (reply.len > 0) alloc.free(reply);
     const parsed = parseExtractionReply(alloc, reply) catch |err| {
         // 内存不足一类的环境错误：不计振，下轮再说。
@@ -3540,6 +3567,16 @@ fn exitExtractWorker(slot: *ExitExtractSlot) void {
 var abandoned_extractions: [16]?*ExitExtractSlot = @splat(null);
 /// 已经回收掉的被弃提取个数（端到端测试据此断言"线程收尾后确实回收了"）。
 pub var abandoned_reaped: usize = 0;
+
+/// 登记表里是否还有**仍在跑**的被弃提取（state == 0）。主线程刷新「已有事实
+/// 清单」前要问：那些线程正在读旧清单。
+pub fn abandonedExtractionRunning() bool {
+    for (&abandoned_extractions) |*slot| {
+        const s = slot.* orelse continue;
+        if (s.state.load(.acquire) == 0) return true;
+    }
+    return false;
+}
 
 /// 登记表里还有多少个被弃提取（含仍在跑的）。测试用。
 pub fn abandonedExtractionCount() usize {
@@ -5710,6 +5747,39 @@ test "pending collect: an unparseable reply is dropped so the model is asked aga
     try std.testing.expect(try fx.tdb.db.checkIntegrity());
 }
 
+test "pending collect: a .reply that another window already ingested is not a strike (2026-12-15)" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var io_state = std.Io.Threaded.init(arena.allocator(), .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var fx: PendingFixture = undefined;
+    try fx.open(alloc, io, "nf");
+    defer fx.close();
+
+    // 另一个窗口刚入库并删掉了 .reply：这里只剩转录。直接走摄取（列出之后、
+    // 读之前文件没了的那个窗口）。
+    try pendingPut(io, PENDING_OLD_STEM ++ ".txt", PENDING_TRANSCRIPT);
+    var pdir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var dir = try std.Io.Dir.cwd().openDir(io, pendingDir(&pdir_buf), PENDING_OPEN);
+    defer dir.close(io);
+    ingestPendingReply(&fx.mem, null, null, &fx.aw.writer, alloc, io, dir, PENDING_OLD_STEM);
+    {
+        const files = try pendingListing(alloc, io);
+        defer alloc.free(files);
+        // 没有 .fails（不计振）、转录留着（下次照常处理）。
+        try std.testing.expectEqualStrings(PENDING_OLD_STEM ++ ".txt", files);
+    }
+    const out = try fx.seen(alloc);
+    defer alloc.free(out);
+    if (std.mem.indexOf(u8, out, "没法用的回复") != null) {
+        std.debug.print("a missing .reply was reported as an unparseable reply:\n{s}\n", .{out});
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(usize, 0), countMemories(&fx.mem));
+}
+
 test "pending collect: a worker gave-up marker gets the keyword fallback; the notice names the cause (复审 N-c)" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -6379,6 +6449,37 @@ fn pendingChmod(io: std.Io, mode: u32) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, pendingDir(&buf), PENDING_OPEN);
     defer dir.close(io);
     try dir.setPermissions(io, @enumFromInt(mode));
+}
+
+test "the existing-rows list is not rebuilt while an abandoned sync extraction still runs (2026-12-15)" {
+    const alloc = std.testing.allocator;
+    for (&abandoned_extractions) |*s| s.* = null;
+    defer {
+        for (&abandoned_extractions) |*s| s.* = null;
+    }
+    resetExistingPromptForTest();
+    defer resetExistingPromptForTest();
+    var tdb = try TestDb.open(alloc, "refreshguard");
+    defer tdb.close(alloc);
+    var mem = memory_mod.MemorySystem.init(alloc, &tdb.db);
+    defer mem.deinit();
+
+    // 一个被弃、仍在跑的提取线程：它正在读旧清单（或者马上要读）。
+    const running = try alloc.create(ExitExtractSlot);
+    defer alloc.destroy(running);
+    running.* = .{ .alloc = alloc, .transcript = try alloc.dupe(u8, "[user] transcript") };
+    defer alloc.free(running.transcript);
+    abandoned_extractions[9] = running;
+    existing_prompt_built = false;
+    refreshExistingPromptIfNeeded(alloc, &mem);
+    try std.testing.expect(abandonedExtractionRunning());
+    try std.testing.expect(!existing_prompt_built); // 没刷新
+
+    // 线程收尾（state != 0）：刷新放行。
+    running.state.store(1, .release);
+    try std.testing.expect(!abandonedExtractionRunning());
+    refreshExistingPromptIfNeeded(alloc, &mem);
+    try std.testing.expect(existing_prompt_built);
 }
 
 test "abandoned sync extractions are reaped once their thread is done (第三轮 I-1)" {
@@ -8204,6 +8305,23 @@ test "vector index is rebuilt when the rows were embedded by an older algorithm 
     const want_id: [16]u8 = @splat(4);
     try std.testing.expectEqual(want_id, hits[0].id);
     try std.testing.expectEqual(@as(usize, 0), reindexVectorsIfNeeded(&mem)); // 再跑一次：无事可做
+
+    // 重建到一半被杀的形状（2026-12-15）：标记是旧的、表清过、只写回了一部分行。
+    // indexMemoryNoMark 不动标记 → indexIsCurrent 仍为假 → 下次启动重做。
+    try tdb.db.exec("UPDATE vec_meta SET value = 'old-algo'");
+    vec_dedup.clearIndex(&tdb.db);
+    vec_dedup.indexMemoryNoMark(&tdb.db, @splat(4), "数据库统一用 WAL 模式，不要改成 delete 模式");
+    try std.testing.expect(!vec_dedup.indexIsCurrent(&tdb.db));
+    try std.testing.expectEqual(@as(usize, 1), reindexVectorsIfNeeded(&mem));
+    try std.testing.expect(vec_dedup.indexIsCurrent(&tdb.db));
+
+    // 兜底：标记是新的、但有一行没有向量（任何原因漏建的）→ 只补缺的那一行。
+    try tdb.db.exec("DELETE FROM vec_memories");
+    try std.testing.expect(!vec_dedup.isIndexed(&tdb.db, @splat(4)));
+    try std.testing.expectEqual(@as(usize, 1), reindexVectorsIfNeeded(&mem));
+    try std.testing.expect(vec_dedup.isIndexed(&tdb.db, @splat(4)));
+    try std.testing.expectEqual(@as(usize, 1), vec_dedup.knn(&tdb.db, "sqlite 用什么 journal 模式", &hits));
+    try std.testing.expectEqual(@as(usize, 0), reindexVectorsIfNeeded(&mem));
 }
 
 test "/memory search: keyword hits first, then close-in-wording rows read back from the vector index (2026-12-11)" {
