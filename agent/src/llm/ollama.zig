@@ -99,7 +99,7 @@ pub const OllamaProvider = struct {
         // no cancel fd, so the watchdog's cooperative cancel is the ONLY
         // way an Esc reaches a blocked stream read here.
         var kill_reason = std.atomic.Value(u8).init(@backingInt(llm_watchdog.KillReason.none));
-        const wd = llm_watchdog.armForBody(&req, &kill_reason, body.len, opts.cancel_flag);
+        const wd = llm_watchdog.armOllama(&req, &kill_reason, body.len, opts.cancel_flag);
         defer wd.finish();
 
         try req.sendBodyComplete(@constCast(body));
@@ -352,9 +352,11 @@ pub const OllamaProvider = struct {
         try writer.print("{d:.2}", .{opts.temperature});
         try writer.writeAll("}");
 
-        if (do_stream) {
-            try writer.writeAll(",\"stream\":true");
-        }
+        // stream 必须显式写（2026-12-15 真服务器实测）：Ollama /api/chat 的 stream
+        // **默认 true**——非流式 complete() 此前省略这个字段，拿到的是 NDJSON 分片，
+        // 整份当 JSON 解析失败 → InvalidRequest。子代理 / -p / 记忆提取 / 分类器走的
+        // 都是非流式路径，Ollama 后端下从未通过。
+        try writer.writeAll(if (do_stream) ",\"stream\":true" else ",\"stream\":false");
 
         try writer.writeAll("}");
 
@@ -380,7 +382,7 @@ pub const OllamaProvider = struct {
         // this the caller blocks in recvmsg forever (see llm_watchdog).
         // cancel_flag rides along (subagent dispatches) — see openai.zig.
         var kill_reason = std.atomic.Value(u8).init(@backingInt(llm_watchdog.KillReason.none));
-        const wd = llm_watchdog.armForBody(&req, &kill_reason, body.len, cancel_flag);
+        const wd = llm_watchdog.armOllama(&req, &kill_reason, body.len, cancel_flag);
         defer wd.finish();
 
         try req.sendBodyComplete(@constCast(body));
@@ -534,22 +536,7 @@ pub const OllamaProvider = struct {
             return .{ .finished = true };
         }
 
-        if (parsed.object.get("done")) |done| {
-            if (done == .bool and done.bool) {
-                var usage: ?provider.Usage = null;
-                if (parsed.object.get("prompt_eval_count")) |pe| {
-                    if (parsed.object.get("eval_count")) |ec| {
-                        if (pe == .integer and ec == .integer) {
-                            usage = .{
-                                .input_tokens = @intCast(@max(pe.integer, 0)),
-                                .output_tokens = @intCast(@max(ec.integer, 0)),
-                            };
-                        }
-                    }
-                }
-                return .{ .finished = true, .usage = usage, .stop_reason = stopReasonFromDoneReason(parsed.object.get("done_reason")) };
-            }
-        }
+        var tools_here: usize = 0; // 本行发出了几个工具调用（done 行也带 tool_calls，见下）
 
         const msg = parsed.object.get("message") orelse return .{};
         if (msg != .object) return .{};
@@ -575,7 +562,29 @@ pub const OllamaProvider = struct {
                 for (tool_calls.array.items) |tc| {
                     const tu = parseToolCall(line_arena.allocator(), tc, &truncated) orelse continue;
                     try cb(ctx, .{ .tool_call = tu });
+                    tools_here += 1;
                 }
+            }
+        }
+        // done 放在最后判（2026-12-15 真服务器实测，Ollama 0.40）：完整的 tool_calls
+        // 是在**最后一行**和 done:true 一起到的（done_reason 还是 "stop"）。此前先判
+        // done 就 return，这一行的 tool_calls 从来没被读过——模型明明发了调用，ziv
+        // 报「只输出了思考过程、工具 0 个」。带了调用的 done 行按 tool_use 收尾。
+        if (parsed.object.get("done")) |done| {
+            if (done == .bool and done.bool) {
+                var usage: ?provider.Usage = null;
+                if (parsed.object.get("prompt_eval_count")) |pe| {
+                    if (parsed.object.get("eval_count")) |ec| {
+                        if (pe == .integer and ec == .integer) {
+                            usage = .{
+                                .input_tokens = @intCast(@max(pe.integer, 0)),
+                                .output_tokens = @intCast(@max(ec.integer, 0)),
+                            };
+                        }
+                    }
+                }
+                const sr: ?provider.CompleteResponse.StopReason = if (tools_here > 0) .tool_use else stopReasonFromDoneReason(parsed.object.get("done_reason"));
+                return .{ .finished = true, .usage = usage, .stop_reason = sr };
             }
         }
         return .{};
@@ -872,4 +881,50 @@ test "Ollama num_ctx: omitted by default, sent when configured" {
     defer std.testing.allocator.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "num_ctx") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"num_predict\":") != null);
+    // 非流式请求显式 stream:false（Ollama 默认 true；省略它拿到的是 NDJSON 分片）。
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"stream\":false") != null);
+    const sbody = try p.buildRequestBody(&msgs, .{}, true);
+    defer std.testing.allocator.free(sbody);
+    try std.testing.expect(std.mem.indexOf(u8, sbody, "\"stream\":true") != null);
+}
+
+test "Ollama stream: tool_calls riding on the done line are emitted and the round ends as tool_use (2026-12-15)" {
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = OllamaProvider.init(std.testing.allocator, io_state.io(), .{ .model = "m" });
+    defer p.deinit();
+    const Collect = struct {
+        var tools: usize = 0;
+        var content: usize = 0;
+        fn cb(_: ?*anyopaque, ev: provider.StreamEvent) anyerror!void {
+            switch (ev) {
+                .tool_call => tools += 1,
+                .content_delta => content += 1,
+                else => {},
+            }
+        }
+    };
+    // Ollama 0.40 的真实形状：思考分片若干，最后一行 = 完整 tool_calls + done:true
+    // （done_reason 是 "stop"）。此前先判 done 就 return，这一行的调用从来没被读过。
+    const think =
+        \\{"model":"m","message":{"role":"assistant","content":"","thinking":"call it"},"done":false}
+    ;
+    const done =
+        \\{"model":"m","message":{"role":"assistant","content":"","tool_calls":[{"function":{"index":0,"name":"Bash","arguments":{"command":"echo step-one-ok"}}},{"function":{"index":1,"name":"FileRead","arguments":{"path":"notes.txt"}}}]},"done":true,"done_reason":"stop","prompt_eval_count":4799,"eval_count":299}
+    ;
+    const r1 = try p.handleStreamLine(think, null, Collect.cb);
+    try std.testing.expect(!r1.finished);
+    const r2 = try p.handleStreamLine(done, null, Collect.cb);
+    try std.testing.expect(r2.finished);
+    try std.testing.expectEqual(@as(?provider.CompleteResponse.StopReason, .tool_use), r2.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), Collect.tools);
+    try std.testing.expectEqual(@as(u32, 4799), r2.usage.?.input_tokens);
+    try std.testing.expectEqual(@as(u32, 299), r2.usage.?.output_tokens);
+    // 不带调用的 done 行：照旧按 done_reason。
+    const plain =
+        \\{"model":"m","message":{"role":"assistant","content":"ok"},"done":true,"done_reason":"stop"}
+    ;
+    const r3 = try p.handleStreamLine(plain, null, Collect.cb);
+    try std.testing.expectEqual(@as(?provider.CompleteResponse.StopReason, .end_turn), r3.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), Collect.tools);
 }

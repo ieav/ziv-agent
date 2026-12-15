@@ -195,6 +195,23 @@ pub fn armForBody(req: *std.http.Client.Request, kill_reason: *std.atomic.Value(
     return armImpl(req, kill_reason, currentTimeoutMs(), ttftBudgetFor(body_len), cancel_flag);
 }
 
+/// Ollama 的首字节要等「模型冷加载 + 整段 prompt 预填」——不是网关在排队。
+/// 本机实测（2026-12-15，M 系列，14B q4）：冷态首字节 57s（加载 5s + 4800 token
+/// 预填 51s），按网关的 32s + 体长预算（这段请求 ≈37s）必被杀掉再自动重试——
+/// 用户看到的是先卡 35s 再重来。本地模型给 180s 下限；用户显式设了
+/// ZIV_TTFT_TIMEOUT_MS 就按用户的（+体长）。
+pub const OLLAMA_TTFT_MS: u64 = 180_000;
+
+pub fn ollamaTtftBudgetFor(body_len: usize, user_override: bool) u64 {
+    const scaled = ttftBudgetFor(body_len);
+    return if (user_override) scaled else @max(scaled, OLLAMA_TTFT_MS);
+}
+
+pub fn armOllama(req: *std.http.Client.Request, kill_reason: *std.atomic.Value(u8), body_len: usize, cancel_flag: ?*const std.atomic.Value(bool)) Guard {
+    const user_override = env.get("ZIV_TTFT_TIMEOUT_MS") != null;
+    return armImpl(req, kill_reason, currentTimeoutMs(), ollamaTtftBudgetFor(body_len, user_override), cancel_flag);
+}
+
 /// Web 工具专用臂（2026-11-15 阻塞审计修复）：WebFetch/WebSearch 的 HTTP
 /// 路径原先零超时——服务器连上后挂起不发字节时，尺寸帽永远打不中、
 /// readSliceShort 永久挂住整个工具波次与回合。网页/搜索端点应在秒级
@@ -358,6 +375,15 @@ test "ttftBudgetFor scales with body size and caps at 120s" {
     try std.testing.expect(big >= base + 24_000 and big <= base + 26_000);
     // 1 MB body → capped at 120s total.
     try std.testing.expectEqual(@as(u64, 120_000), ttftBudgetFor(1024 * 1024));
+}
+
+test "ollamaTtftBudgetFor: 180s floor unless the user set ZIV_TTFT_TIMEOUT_MS (2026-12-15)" {
+    // 小请求：网关预算 32s，Ollama 抬到 180s。
+    try std.testing.expectEqual(@as(u64, OLLAMA_TTFT_MS), ollamaTtftBudgetFor(100, false));
+    // 大请求（体长 +90s 封顶 = 122s < 180s）：仍是 180s。
+    try std.testing.expectEqual(@as(u64, OLLAMA_TTFT_MS), ollamaTtftBudgetFor(2_000_000, false));
+    // 用户显式设了：按用户值 + 体长，不加下限。
+    try std.testing.expectEqual(ttftBudgetFor(100), ollamaTtftBudgetFor(100, true));
 }
 
 test "watchdog state: whoever lets go last frees — a kill racing the request thread's finish (2026-12-12)" {
