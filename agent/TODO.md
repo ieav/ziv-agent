@@ -1667,15 +1667,28 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 | 1a | **Ollama 第二轮起工具结果张冠李戴** | 工具调用没有 id，ziv 自己编 `ot_N`——但每次响应从 0 重编，第二轮的 id 与第一轮重名，按 id 反查名字命中第一轮的工具。改进程内递增计数器（`tool_seq`），流式路径先数截断再发（`parseToolCallInto(..., with_id)`） | 单测：两轮三个调用的线格式，`tool_name` 顺序正确 |
 | 1b | **没传 `num_ctx`，长对话被服务端悄悄截掉开头** | ziv 对 Ollama 按 8192 估窗口，请求里不告诉服务端；服务端按自己的默认值（新版 4096）开上下文。请求带 `options.num_ctx` = 有效窗口（`provider.effectiveContextWindow`：`settings.context_window` > 0 时用它，否则表内值 8192）；主会话 / 子代理 / 辅助调用三处构造同一个口径；`repl.effectiveContextCeiling` 改为委托同一函数 | 单测：配了 `num_ctx` 发出、默认不发 |
 | 1c | **非流式路径不解 gzip** | 走 `provider.readBodyPlain`（与 openai / claude 同一处） | 复用 P51 的 gzip 用例路径 |
+| 1d | **非流式路径在 Ollama 下全部失败** | `/api/chat` 的 `stream` 默认 true，非流式请求省略它拿到 NDJSON 分片 → `InvalidRequest`。改：`stream` 显式写 | 单测（非流式体含 `stream:false`、流式含 `true`）；真服务器 `-p` 跑通 |
+| 1e | **流式下工具调用从未执行** | 完整 `tool_calls` 在最后一行随 `done:true` 到，`handleStreamLine` 先判 done 就 return。改：先处理本行内容再判 done，带调用的 done 行按 `tool_use` 收尾 | 单测（done 行两个调用都发出、stop_reason = tool_use）；真服务器两轮任务跑通 |
+| 1f | **首请求被首字节看门狗杀掉再重试** | 冷加载 + 预填本机 14B 实测 57s，网关预算 ≈37s。加 `armOllama`：首字节 180s 下限 | 单测（`ollamaTtftBudgetFor`）；真服务器冷态首请求不再被杀 |
 | 4 | **网关 5xx 不重试** | 408/502/503/504 → `error.GatewayOverloaded`（`provider.errorForStatus`），进专用梯子 `GATEWAY_WAITS_MS` = 2/4/8s；500 不重试。`failRequest` 的映射抽成纯函数 | 单测（映射 + 梯子）；pty **S88**（503 后退避 2s 重试，回合完成） |
 | 7 | **按 `a` 合成的规则对破坏性命令太宽** | `rm -rf /tmp/x` → `rm -rf*` 并落盘到所有项目共用的用户层。C1：破坏性命令合成精确匹配规则（整条命令、无 `*`）；提示行写明 a 会放行什么（`a=always → Bash(rm -rf /tmp/x)`），合成不出时写 `a=allowed once`。顺手修掉按 `a` 后规则两块小分配不释放 | 单测（精确规则命中原命令、不命中换目标的）；pty **S89** |
 | 10a | **多窗口抢同一 `.reply`，败者误报「连续 3 次解析失败、放弃存档」** | 读 `.reply` 失败一律当空回复计振；`FileNotFound` = 另一个窗口已入库并删掉，静默退出不计振 | 单测（只剩转录时摄取：无 `.fails`、无提示） |
 | 10b | **向量重建第一条就标「已是最新」，中途被杀剩下的行永远不建索引** | 重建循环里 `indexMemory` 每写一行就标。改 `indexMemoryNoMark` + 整张写完才标；兜底 `indexMissingRows` 对缺向量的行只补缺的 | 单测（重建到一半的形状 → 仍判过期 → 重做；缺一行 → 只补一行） |
 | 10c | **同步提取档超时后被弃线程与清单刷新的 UAF** | `refreshExistingPromptIfNeeded` 只看延迟档的 worker；加 `abandonedExtractionRunning()` 守卫（只在 `ZIV_EXIT_EXTRACT_MS>0` 的非默认路径上触发） | 单测（登记一个在跑的槽位 → 不刷新；收尾后放行） |
 
-**没验的（如实）**
+**真模型验证（2026-12-15，Ollama 0.40.17，freehuntx/qwen3-coder:14b，经记录线格式的本地代理）**
 
-- 1a / 1b 没有对真 Ollama 服务器跑：写这批时 Ollama 没在运行。待用户起服务后跑一次两轮工具调用的任务看 `/trace`。
+两轮工具调用（Bash `echo` + FileRead 一个密码词）：第一轮模型发出两个 `tool_calls` → ziv 执行 → 第二轮请求里 `tool` 消息的 `tool_name` 分别是 Bash / FileRead、内容正确 → 最终回答 `BASH=step-one-ok FILE=pineapple-42`（密码词只能从文件读到，不是猜的）。`-p` 非流式路径同样跑通。请求里 `num_ctx: 8192`、`stream` 显式。
+
+真服务器上撞出来、一起修掉的三处（此前 Ollama 下从未通过，单测的 mock 都是 OpenAI 形状）：
+
+| # | 问题 | 根因与修法 |
+|---|---|---|
+| 1d | **非流式路径全部失败（`InvalidRequest`）** | `/api/chat` 的 `stream` **默认 true**，非流式 `complete()` 省略这个字段，拿到 NDJSON 分片当 JSON 解析。`-p` / 子代理 / 记忆提取 / 权限分类器走的都是这条路。改：`stream` 显式写 true/false |
+| 1e | **流式下工具调用从未执行（「只输出了思考过程、工具 0 个」）** | Ollama 0.40 把完整的 `tool_calls` 放在**最后一行**随 `done:true` 一起发（`done_reason` 还是 "stop"）；`handleStreamLine` 先判 `done` 就 return，这一行从没被读。改：先处理本行的 content / thinking / tool_calls，再判 done；带了调用的 done 行按 `tool_use` 收尾 |
+| 1f | **首请求必被首字节看门狗杀掉再重试** | 首字节要等「模型冷加载 + 整段预填」：本机 14B 冷态实测 57s（加载 5s + 4799 token 预填 51s），按网关的 32s + 体长预算（≈37s）必死。加 `armOllama`：首字节 180s 下限（用户显式设 `ZIV_TTFT_TIMEOUT_MS` 则按用户的） |
+
+另：qwen2.5-coder:7b 把工具调用写成正文里的 JSON（不是结构化 `tool_calls`），ziv 不解析正文形态的调用——这是模型能力问题，换 qwen3-coder:14b 即正常。14b 在本机每轮约 30–55s（含思考）。
 - 顺带查到用户环境 `.zshrc` 里 `export OLLAMA_NUM_CTX=16000`——Ollama 服务端不认这个变量（读的是 `OLLAMA_CONTEXT_LENGTH`），所以期望的 16K 从未生效；ziv 侧有效窗口当前是 8192（用户决定不改）。USAGE 的 `context_window` 行已注明。
 
-**验证**：单测 **697 pass / 7 skip / 0 fail**（704；新增 5 条：`errorForStatus`、两轮工具线格式、`num_ctx`、`.reply` 缺失不计振、重建到一半 + 缺行补建、刷新守卫）；pty **89/89 ALL GREEN**（新增 S88、S89；S76 因提示行文案调整过一次——按键集合 `[y/N/a]` 保持不变）。
+**验证**：单测 **699 pass / 7 skip / 0 fail**（706；新增 7 条：`errorForStatus`、两轮工具线格式、`num_ctx` + `stream`、`.reply` 缺失不计振、重建到一半 + 缺行补建、刷新守卫、done 行上的 tool_calls、Ollama 首字节下限）；pty **89/89 ALL GREEN**（新增 S88、S89；S76 因提示行文案调整过一次——按键集合 `[y/N/a]` 保持不变）。
