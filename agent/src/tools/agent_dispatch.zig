@@ -172,6 +172,8 @@ fn messageTokens(m: llm.Message) u32 {
         .text => |t| acc += tokens.estimateTokens(t),
         .tool_result => |tr| acc += tokens.estimateTokens(tr.content),
         .tool_use => acc += 64,
+        // 图按尺寸估（fork 尾部带图却不计数，子代理会超窗）。
+        .image => |img| acc += img.estimateTokens(),
         else => {},
     };
     return acc;

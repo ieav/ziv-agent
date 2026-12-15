@@ -286,7 +286,7 @@ fn readImage(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !registry.T
     const source = try alloc.dupe(u8, path);
     const images = try alloc.alloc(llm.provider.ImageBlock, 1);
     images[0] = .{ .media_type = .jpeg, .data = prep.data, .width = prep.width, .height = prep.height, .source = source };
-    const msg = alloc.print("[image attached: {s} — {d}×{d}, JPEG {d} KB; it follows this result as an image]", .{ path, prep.width, prep.height, prep.data.len / 1024 }) catch return error.OutOfMemory;
+    const msg = alloc.print("[image attached: {s} — {d}×{d}, JPEG {d} KB]", .{ path, prep.width, prep.height, prep.data.len / 1024 }) catch return error.OutOfMemory;
     return registry.ToolResult{ .output = msg, .images = images };
 }
 

@@ -658,7 +658,7 @@ pub fn imageSupport(model: []const u8, backend: anytype) ImageSupport {
     const name = std.ascii.lowerString(&buf, model);
     // 明确支持的（云端多模态 + 本地视觉模型家族）。
     const yes_marks = [_][]const u8{
-        "glm-4.5v", "glm-4.6v",  "glm-4.1v", "glm-5",    "gpt-4o",  "gpt-4.1",  "gpt-4.5",   "gpt-5",     "o3",     "o4",
+        "glm-4.5v", "glm-4.6v",  "glm-4.1v", "glm-5.4",  "gpt-4o",  "gpt-4.1",  "gpt-4.5",   "gpt-5",     "o3",     "o4",
         "gemini",   "-vl",       "vl:",      "vision",   "pixtral", "llava",    "minicpm-v", "moondream", "gemma3", "qwen2.5-vl",
         "qwen3-vl", "qwen2.5vl", "qwen3vl",  "internvl", "cogvlm",  "florence",
     };
@@ -675,6 +675,8 @@ pub fn imageSupport(model: []const u8, backend: anytype) ImageSupport {
 
 test "imageSupport: known vision / text-only families, unknown for the rest (2026-12-16)" {
     try std.testing.expectEqual(ImageSupport.yes, imageSupport("glm-5.4", .openai));
+    // glm-5.3 实测不收图（网关回 1210 "content.type 取值范围 ['text']"）：不能按 glm-5 一刀切。
+    try std.testing.expectEqual(ImageSupport.unknown, imageSupport("glm-5.3", .openai));
     try std.testing.expectEqual(ImageSupport.yes, imageSupport("glm-4.6v", .openai));
     try std.testing.expectEqual(ImageSupport.yes, imageSupport("gpt-4o", .openai));
     try std.testing.expectEqual(ImageSupport.yes, imageSupport("qwen2.5vl:7b", .ollama));

@@ -733,12 +733,6 @@ test "foldStaleResults keeps a head of each folded output and stays idempotent (
 }
 
 /// Deny-list + the CENTRAL permission pipeline (T6.2), then execute.
-fn executeWhitelisted(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) ![]u8 {
-    const tr = try executeWhitelistedFull(cfg, tu);
-    registry.freeToolResultImages(cfg.alloc, tr);
-    return @constCast(tr.output);
-}
-
 /// 同上，但把 ToolResult 整份交出（含附带的图）——run() 把图作为 tool_result
 /// 的兄弟块入史（2026-12-16，TODO P63）。
 fn executeWhitelistedFull(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) !registry.ToolResult {

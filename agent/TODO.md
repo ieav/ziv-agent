@@ -1718,3 +1718,14 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 - Linux / Windows 的剪贴板读取没做。
 - 图片在长会话里的压缩行为（保留块随消息保留、摘要不带图）只有读码 + 单测估算，没有带图的长会话端到端。
 - glm-5.4 对截图类（文字多、细节多）图片的实际识别质量没做系统评测，只验了"看得到、分得清颜色"。
+
+**闭环审查（2026-12-16，只读过一遍整批 diff 后修）**
+
+- 🔴 **压缩切点在带图的消息上重新制造孤儿 tool_result**：`isPureToolResult`（compaction.zig）与 `isPureToolResultMessage`（history.zig）只认"纯 tool_result 消息"，FileRead 读图产生的 `user[tool_result, image]` 不算——切点停在它前面不后退、`repairToolPairing` 也不摘它，P61 #4 那类 400 在带图消息上回来。临时测试实证 `backOffToolResults(start=2)` 返回 2。修：两处谓词把 image 兄弟块算作结果消息的一部分（首块必须是 tool_result），摘时 `freeMessage` 连图释放；单测两条（切点退到 assistant；摘头消息时图被释放——testing allocator 盯着）。
+- 🟡 `imageSupport("glm-5.3")` 判成支持——网关实测 glm-5.3 不收图（1210 "content.type 取值范围 ['text']"），只有 glm-5.4 验过。改：表里只认 `glm-5.4`，其余 glm-5 按未知（试一次 + 400 兜底）。
+- 🟡 子代理 fork 预算 `agent_dispatch.messageTokens` 把 image 记 0：fork 尾部带图不计数会超窗。改：按 `estimateTokens()` 算。
+- 🟡 顺带：`/run FileRead x.png` 的输出去掉"图紧随本结果"（/run 不入史，图直接释放）；删掉没人调的 `executeWhitelisted` 包装。
+
+核过没问题的：所有权（三入口 → history → freeMessage 的所有释放点、/run 与子代理的 owned）、三后端线格式的消息形状、线程（原子开关、主线程列表、剪贴板看门狗、连续读三次）、摘要 / 记忆 / 转录 / trace 不带图字节。没修的小项：Esc 撤回带 Ctrl+V 图的提问时图随历史释放、预填文本里的 `[图 #1]` 还在（`@图` 入口重发会重新读文件，不受影响）；`renderRefsEx` 的 OOM 路径会漏已分配的图。
+
+验证：单测 **714 pass / 7 skip / 0 fail**（721）；pty **91/91 ALL GREEN**。

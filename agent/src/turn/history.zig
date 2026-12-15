@@ -1244,9 +1244,11 @@ pub fn freeMessage(msg: llm.Message, alloc: std.mem.Allocator) void {
 fn isPureToolResultMessage(msg: llm.Message) bool {
     if (msg.content.len == 0) return false;
     for (msg.content) |block| {
-        if (block != .tool_result) return false;
+        // image 兄弟块（FileRead 读图）是结果的附属，随这条消息一起算、一起摘
+        //（摘时 freeMessage 会释放图）。
+        if (block != .tool_result and block != .image) return false;
     }
-    return true;
+    return msg.content[0] == .tool_result;
 }
 
 fn messageHasToolUse(msg: llm.Message) bool {
@@ -3038,4 +3040,27 @@ test "applyHybridLayout: the kept tail is wire-valid — no orphan tool_result a
         }
     }
     try std.testing.expect(saw_big);
+}
+
+test "repairToolPairing drops a head [tool_result, image] message and frees the image (2026-12-16 审查)" {
+    const alloc = std.testing.allocator;
+    var history = std.ArrayList(llm.Message).empty;
+    defer history.deinit(alloc);
+    // 历史里的块数组与字符串都是堆上的（freeMessage 会逐个释放）。
+    const summary_blocks = try alloc.alloc(llm.ContentBlock, 1);
+    summary_blocks[0] = .{ .text = try alloc.dupe(u8, "summary") };
+    try history.append(alloc, .{ .role = .user, .content = summary_blocks, .timestamp = 0 });
+    const res_blocks = try alloc.alloc(llm.ContentBlock, 2);
+    res_blocks[0] = .{ .tool_result = .{ .tool_use_id = try alloc.dupe(u8, "c1"), .content = try alloc.dupe(u8, "[image attached]") } };
+    res_blocks[1] = .{ .image = .{ .media_type = .jpeg, .data = try alloc.dupe(u8, "jpegbytes"), .source = try alloc.dupe(u8, "shot.png") } };
+    try history.append(alloc, .{ .role = .user, .content = res_blocks, .timestamp = 0 });
+    const ok_blocks = try alloc.alloc(llm.ContentBlock, 1);
+    ok_blocks[0] = .{ .text = try alloc.dupe(u8, "ok") };
+    try history.append(alloc, .{ .role = .assistant, .content = ok_blocks, .timestamp = 0 });
+    repairToolPairing(&history, alloc);
+    // testing allocator 盯着：孤儿结果消息连同它的图一起释放了，其余两条原样。
+    try std.testing.expectEqual(@as(usize, 2), history.items.len);
+    try std.testing.expectEqualStrings("summary", history.items[0].content[0].text);
+    try std.testing.expectEqualStrings("ok", history.items[1].content[0].text);
+    for (history.items) |m| freeMessage(m, alloc);
 }

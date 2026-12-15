@@ -142,9 +142,11 @@ fn backOffToolResults(messages: []const provider.Message, start: usize) usize {
 fn isPureToolResult(m: provider.Message) bool {
     if (m.role != .user or m.content.len == 0) return false;
     for (m.content) |b| {
-        if (b != .tool_result) return false;
+        // image 兄弟块（FileRead 读图，2026-12-16）是结果的附属：算作结果消息的一部分，
+        // 否则切点停在它前面、修复又不摘它——P61 #4 那类孤儿 tool_result 在带图的消息上回来。
+        if (b != .tool_result and b != .image) return false;
     }
-    return true;
+    return m.content[0] == .tool_result;
 }
 
 /// 上一版摘要消息的开头（turn/history.zig replaceHistoryWithSummary）。
@@ -575,4 +577,28 @@ test "renderTranscript labels roles and includes tool activity" {
     alloc.free(blocks3[1].tool_result.tool_use_id);
     alloc.free(blocks3[1].tool_result.content);
     alloc.free(blocks3);
+}
+
+test "backOffToolResults: a [tool_result, image] message counts as the result message (2026-12-16 审查)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var in: std.json.ObjectMap = .empty;
+    try in.put(a, "path", .{ .string = "x.png" });
+    const msgs = [_]provider.Message{
+        .{ .role = .user, .content = &.{.{ .text = "q" }}, .timestamp = 0 },
+        .{ .role = .assistant, .content = &.{.{ .tool_use = .{ .id = "c1", .name = "FileRead", .input = .{ .object = in } } }}, .timestamp = 0 },
+        // FileRead 读图：tool_result 后面跟一个 image 兄弟块。
+        .{ .role = .user, .content = &.{ .{ .tool_result = .{ .tool_use_id = "c1", .content = "[image attached]" } }, .{ .image = .{ .media_type = .jpeg, .data = "jpg" } } }, .timestamp = 0 },
+        .{ .role = .user, .content = &.{.{ .text = "later" }}, .timestamp = 0 },
+    };
+    try std.testing.expect(isPureToolResult(msgs[2]));
+    // 切点落在这条消息上：往前退过它和它的 assistant(tool_use)。
+    try std.testing.expectEqual(@as(usize, 1), backOffToolResults(&msgs, 2));
+    // 只有图、没有 tool_result 的消息不是结果消息。
+    const img_only = [_]provider.Message{
+        .{ .role = .user, .content = &.{.{ .text = "q" }}, .timestamp = 0 },
+        .{ .role = .user, .content = &.{.{ .image = .{ .media_type = .jpeg, .data = "jpg" } }}, .timestamp = 0 },
+    };
+    try std.testing.expect(!isPureToolResult(img_only[1]));
 }
