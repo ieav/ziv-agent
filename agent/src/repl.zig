@@ -49,6 +49,7 @@ const llm = @import("llm/mod.zig");
 const attachment = @import("util/attachment.zig");
 const at_ref = @import("util/at_ref.zig");
 const image_prep = @import("util/image_prep.zig");
+const clipboard = @import("util/clipboard.zig");
 const frame_mod = @import("llm/frame.zig");
 const schedule_wakeup = @import("tools/schedule_wakeup.zig");
 const compaction = @import("llm/compaction.zig");
@@ -126,6 +127,67 @@ var takeback_extras: std.ArrayList([]const u8) = .empty;
 var takeback_merged: ?[]u8 = null;
 /// 最近一次撤回是否整回合改写了历史（调用方据此多打一行提示）。
 var takeback_rewound = false;
+
+// ── Ctrl+V 粘贴的图（2026-12-16，TODO P63）──────────────────────────────
+/// 粘进来、还没随提问入史的图。提交时并入提问消息；命令行（/ 开头）提交时丢弃。
+var pasted_images: std.ArrayList(llm.provider.ImageBlock) = .empty;
+const PasteCtx = struct {
+    switcher: *ModelSwitcher,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    w: *std.Io.Writer,
+};
+var paste_ctx: ?*PasteCtx = null;
+var paste_token_buf: [32]u8 = undefined;
+
+fn pastedFreeAll() void {
+    const a = allocator;
+    for (pasted_images.items) |img| {
+        a.free(img.data);
+        if (img.source.len > 0) a.free(img.source);
+    }
+    pasted_images.clearRetainingCapacity();
+}
+
+/// Ctrl+V 的回调（lineinput）：读剪贴板 → 预处理 → 存进 pasted_images → 返回占位文本。
+fn onPasteImage() ?[]const u8 {
+    const c = paste_ctx orelse return null;
+    if (c.switcher.imageSupport() == .no) {
+        lineinput.regionPrintLine(c.w, "\x1b[2m[当前模型不支持图片，未附图——/model 换多模态模型]\x1b[0m");
+        return null;
+    }
+    const clip = clipboard.readImage(c.alloc, c.io) catch |err| {
+        const why: []const u8 = switch (err) {
+            error.NoImage => "剪贴板里没有图片",
+            error.UnsupportedPlatform => "这个平台的剪贴板还没接（目前只有 macOS）",
+            else => "读剪贴板失败",
+        };
+        lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&paste_token_buf, "\x1b[2m[{s}]\x1b[0m", .{why}) catch "[读剪贴板失败]");
+        return null;
+    };
+    defer c.alloc.free(clip.data);
+    const prep = image_prep.prepare(c.alloc, clip.data) catch |err| {
+        const why: []const u8 = switch (err) {
+            error.NotAnImage => "剪贴板里的内容不是可解码的图片",
+            error.TooLargePixels => "剪贴板图片像素超过 8000×8000",
+            else => "图片处理失败",
+        };
+        lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&paste_token_buf, "\x1b[2m[{s}]\x1b[0m", .{why}) catch "[图片处理失败]");
+        return null;
+    };
+    const source = c.alloc.dupe(u8, "clipboard") catch {
+        c.alloc.free(prep.data);
+        return null;
+    };
+    pasted_images.append(c.alloc, .{ .media_type = .jpeg, .data = prep.data, .width = prep.width, .height = prep.height, .source = source }) catch {
+        c.alloc.free(prep.data);
+        c.alloc.free(source);
+        return null;
+    };
+    var nb: [160]u8 = undefined;
+    lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&nb, "\x1b[2m[附图] 剪贴板 {d}×{d} → JPEG {d} KB（随下一条消息发送）\x1b[0m", .{ prep.width, prep.height, prep.data.len / 1024 }) catch "[附图]");
+    return std.fmt.bufPrint(&paste_token_buf, "[图 #{d}]", .{pasted_images.items.len}) catch null;
+}
 
 /// 快照 id 的进程内序号：id 此前只由毫秒时间戳算出，不同批次撞上同一毫秒
 /// 就共用一个快照——后一批的备份把前一批的原始备份覆盖掉，/rewind 再也回不到
@@ -731,6 +793,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 "\x1b[2m[输出风格: default——完整叙述（Ctrl+T 切 concise）]\x1b[0m";
         }
     }.cb;
+    // Ctrl+V 粘图的回调：按键只在 readLine 里触发，那时 paste_ctx 已就绪。
+    lineinput.on_paste_image = onPasteImage;
     // Writer setup
     var write_buf: [4096]u8 = undefined;
     var file_writer = std.Io.File.Writer.initStreaming(stdout_file, io, &write_buf);
@@ -1454,6 +1518,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .history = &history,
         .io = io,
     };
+    var paste_ctx_storage = PasteCtx{ .switcher = &switcher, .io = io, .alloc = allocator, .w = w };
+    paste_ctx = &paste_ctx_storage;
 
     // T5.2 SessionStart 钩子：启动完成后触发。先装一次配置——首轮
     // loop-top 的 setConfig 要到第一次用户输入后才跑，不预装则首启
@@ -1833,10 +1899,18 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     .timestamp = util_time.nowMillis(),
                 });
             }
-            var user_blocks = try allocator.alloc(llm.ContentBlock, 1 + prompt_images.len);
+            // Ctrl+V 粘进来的图：随这条提问入史；命令行提交（/ 开头）时丢弃。
+            var n_pasted: usize = pasted_images.items.len;
+            if (n_pasted > 0 and std.mem.startsWith(u8, std.mem.trim(u8, input, " \t\r\n"), "/")) {
+                pastedFreeAll();
+                n_pasted = 0;
+            }
+            var user_blocks = try allocator.alloc(llm.ContentBlock, 1 + prompt_images.len + n_pasted);
             user_blocks[0] = .{ .text = try allocator.dupe(u8, input) };
             for (prompt_images, 0..) |img, i| user_blocks[1 + i] = .{ .image = img };
             if (prompt_images.len > 0) allocator.free(prompt_images);
+            for (pasted_images.items, 0..) |img, i| user_blocks[1 + prompt_images.len + i] = .{ .image = img };
+            if (n_pasted > 0) pasted_images.clearRetainingCapacity(); // 所有权移交 history
             const prompt_at = util_time.nowMillis();
             try history.append(allocator, .{
                 .role = .user,

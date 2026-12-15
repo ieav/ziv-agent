@@ -1353,6 +1353,11 @@ pub var on_verbose_expand: ?*const fn () void = null;
 /// 打印回调返回的反馈行。提示符与回合中都可按。
 pub var on_style_toggle: ?*const fn () []const u8 = null;
 
+/// Ctrl+V：从系统剪贴板粘一张图（2026-12-16，TODO P63）。回调自己读剪贴板、
+/// 把图存进待提交列表，返回要插进编辑器的占位文本（如 `[图 #1]`）；null = 没有
+/// 图 / 失败（回调自己打说明行）。与 on_style_toggle 同形——lineinput 不懂剪贴板。
+pub var on_paste_image: ?*const fn () ?[]const u8 = null;
+
 fn ttyLock() void {
     const io = tty_io orelse return;
     tty_mu.lockUncancelable(io);
@@ -2854,6 +2859,14 @@ pub fn editorLiveKey(r: *std.Io.Reader, w: ?*std.Io.Writer) bool {
                 if (w) |ww| renderPendingLine(ww);
                 continue;
             }
+            if (c == 0x16) {
+                // Ctrl+V：粘剪贴板里的图；有图就插占位文本。
+                if (on_paste_image) |cb| {
+                    if (cb()) |tok| ed.insertBytes(tok) catch {};
+                }
+                if (w) |ww| renderPendingLine(ww);
+                continue;
+            }
             if (c == '\r') {
                 _ = liveQueueSubmit(ed, w);
             } else if (c == 0x7f or c == 0x08) {
@@ -3818,6 +3831,14 @@ pub fn readLine(
             // Ctrl+T: output-style toggle at the prompt level.
             if (on_style_toggle) |cb| {
                 regionPrintLine(w, cb());
+            }
+            renderPendingLine(w);
+            continue;
+        }
+        if (c == 0x16) {
+            // Ctrl+V：粘剪贴板里的图（提示符下）。
+            if (on_paste_image) |cb| {
+                if (cb()) |tok| try ed.insertBytes(tok);
             }
             renderPendingLine(w);
             continue;
