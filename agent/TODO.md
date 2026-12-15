@@ -1693,3 +1693,28 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 - 顺带查到用户环境 `.zshrc` 里 `export OLLAMA_NUM_CTX=16000`——Ollama 服务端不认这个变量（读的是 `OLLAMA_CONTEXT_LENGTH`），所以期望的 16K 从未生效；ziv 侧有效窗口当前是 8192（用户决定不改）。USAGE 的 `context_window` 行已注明。
 
 **验证**：单测 **701 pass / 7 skip / 0 fail**（708；新增 9 条：`parseToolsCapability`、无工具能力的请求体、`errorForStatus`、两轮工具线格式、`num_ctx` + `stream`、`.reply` 缺失不计振、重建到一半 + 缺行补建、刷新守卫、done 行上的 tool_calls、Ollama 首字节下限）；pty **89/89 ALL GREEN**（新增 S88、S89；S76 因提示行文案调整过一次——按键集合 `[y/N/a]` 保持不变）。
+
+## P63（2026-12-16）图片输入：三个入口、三种线格式、能力判定与兜底
+
+来源：用户问 ziv 支不支持图片（复制 / 读取 → 发模型）。现状是三处都没有：`ContentBlock` 只有四种块、FileRead 碰到二进制直接拒、粘贴只认文本。口径（用户定）：验证用 GLM-5.4（网关 open.bigmodel.cn）；预处理接 stb（公有领域、跨平台）；`@图` + Ctrl+V 粘贴 + FileRead 读图三个入口都做；粘贴键 Ctrl+V。按九个阶段的计划做，每阶段单独提交。
+
+| 阶段 | 做了什么 | 锚点 |
+|---|---|---|
+| 0+4 | `ContentBlock.image`（ImageBlock：媒体类型 / 字节 / 尺寸 / 来源，`estimateTokens` 按尺寸、无尺寸 1,500）；所有权：clone / free（history、session_store）都认；三后端线格式——Claude `image/base64`，OpenAI 兼容带图的 user 消息 content 走数组（`image_url` data URL，只有图时 text 给 `[image]` 占位），Ollama 消息级 `images[]`；摘要请求与记忆提取不带图（转录留 `[image: 来源]`） | 单测三条线格式（结构化解析） |
+| 2 | `util/image_prep.zig`：stb_image / stb_image_write 经 translate-c 门面（`deps/stb/stb_ziv.h/.c`，符号全 STATIC）解码 / 编码；缩放自己写（面积平均，只缩不放；stb 的 resize 头已从 master 移走）。规则：像素上限 8000×8000、源文件 10 MB、透明底铺白、长边 1568、JPEG q85 | 单测（手搓存储块 PNG → JPEG 同尺寸可解回；3000×2000 → 1568×1045；box 均值） |
+| 1 | `at_ref.renderRefsEx`：图片后缀 → 读 → 预处理 → 作为**提问消息的兄弟块**入史（OpenAI 格式要求图与文字同一条 user 消息）；reminder 帧留「已附带（W×H）」；提示符下打 `[附图] shot.png W×H → JPEG N KB`。老接口 `renderRefs` 不变 | 单测 + pty **S90** ① + 真机（GLM-5.4 答 "Red"） |
+| 1b | FileRead 读图片：`ToolResult.images`，`finishToolCall` 把图作为同一条 user 消息里 tool_result 之后的兄弟块（Claude 要求 tool_result 在前、图在后；OpenAI 的 tool 消息后接 user 内容也合法——Claude Code 同一绕法）；子代理 `executeWhitelistedFull` 带图入史、字节登记进 owned；`/run` 不入史的结果释放图；开关 `image_prep.setModelAcceptsImages` 每批次前按模型设置 | 单测 + 真机（让它 FileRead red.png + blue.png → RED=red BLUE=blue） |
+| 3 | Ctrl+V（0x16）→ `util/clipboard.zig`：macOS 走系统自带 osascript（`clipboard info` 看有没有 «class PNGf»，`the clipboard as «class PNGf»` 拿 `«data PNGf<hex>»`，类名固定 4 字符——"f" 本身是 hex 字符的坑；5s 看门狗）→ 预处理 → 待提交列表 → 编辑器插 `[图 #N]`、打 `[附图] 剪贴板 W×H`；提交时随提问入史，命令行提交时丢弃；提示符与回合中两个按键循环都接。Linux / Windows 未接 | 单测（hex 解析）+ pty **S92** + 真机（剪贴板放红图 → "Red"） |
+| 5 | `provider.imageSupport` 三态：Claude yes；OpenAI 兼容 / Ollama 按名字（glm-5/4.xv、gpt-4o/4.1/5、-vl、vision、llava、gemma3…→ yes；qwen3-coder、qwen2.5-coder、codegeex、gemma2…→ no；其余 unknown = 试一次）。`.no` 时三个入口都当场提示。**网关 400 兜底**：带图请求被 400 → 去掉历史里所有的图、打提示、同回合按文字重发一次，本会话不再附图 | 单测（能力表）+ pty S90 ② |
+| 6 | 存档往返（content_json 带 base64；坏 base64 降级成 `[image: undecodable]`）；trace 不存请求体，不用处理 | 单测（encode → decode） |
+
+**修掉的自身缺陷**：@引用的 reminder 帧移交 history 后又被 defer 释放（释放后使用）——S90 在 mock 网关上看到请求里的 reminder 是一堆 NUL/垃圾字节才发现；真机测试时它同样坏了，模型照样答对，没暴露。编码存档时的临时 base64 副本没释放（testing allocator 抓到）。
+
+**验证**：单测 **712 pass / 7 skip / 0 fail**（719；新增 8 条）；pty **91/91 ALL GREEN**（新增 S90、S92）；真模型 GLM-5.4 三个入口各验一次（`@red.png` → "Red"；FileRead red.png + blue.png → "RED=red BLUE=blue"；剪贴板 → "Red"）。前置探测：三张纯色图问位置 4/4 全对（256px），64px 的小图会看错——所以预处理不再往下压。
+
+**没验的（如实）**
+
+- Claude 与 Ollama 视觉模型的线格式只有单测（没有可用的 Claude Key；本地没拉视觉模型）。
+- Linux / Windows 的剪贴板读取没做。
+- 图片在长会话里的压缩行为（保留块随消息保留、摘要不带图）只有读码 + 单测估算，没有带图的长会话端到端。
+- glm-5.4 对截图类（文字多、细节多）图片的实际识别质量没做系统评测，只验了"看得到、分得清颜色"。
