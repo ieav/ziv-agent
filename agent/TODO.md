@@ -1657,3 +1657,25 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 - 记忆系统窄场景：多窗口抢同一 `.reply` 时败者可能误报「连续 3 次解析失败放弃存档」（`memory_ops.zig`）；向量重建第一条就标记新版本、中途被杀会漏索引（`vec_dedup.zig`）；同步提取档超时丢弃的线程与 `existing_prompt_buf` 刷新有 UAF 竞态（`memory_ops.zig`）。
 - ~~`/run` 在主线程同步执行工具，没有 Esc 轮询~~ → **已修（2026-12-15，用户指示）**：`/run` 的工具改在工作线程上跑，主线程轮询按键，取消走与 agent 回合同一个批次取消槽位（`commands/dispatch.zig` `runToolWithEsc`）；Bash / MCP 的看门狗与 agent 派发的钩子看到槽位就停。pty **S87**（`/run Bash sleep 30` + Esc 立刻回来并打「/run 已取消」；普通 `/run` 不受影响）。
 
+
+## P62（2026-12-15）三档收口批：Ollama 后端 + 网关 5xx + `a` 规则 + 记忆三处
+
+来源：P61 登记的三档项里用户点名「值得修」的四条（Ollama 用户在用，本地有模型）。口径（用户定）：`context_window` 不改（Ollama 仍按 8192）；网关 5xx 重试 2/4/8s 共 3 次；按 `a` 对破坏性命令用 C1（精确匹配这一条）。
+
+| # | 问题（现象） | 根因与修法 | 锚点 |
+|---|---|---|---|
+| 1a | **Ollama 第二轮起工具结果张冠李戴** | 工具调用没有 id，ziv 自己编 `ot_N`——但每次响应从 0 重编，第二轮的 id 与第一轮重名，按 id 反查名字命中第一轮的工具。改进程内递增计数器（`tool_seq`），流式路径先数截断再发（`parseToolCallInto(..., with_id)`） | 单测：两轮三个调用的线格式，`tool_name` 顺序正确 |
+| 1b | **没传 `num_ctx`，长对话被服务端悄悄截掉开头** | ziv 对 Ollama 按 8192 估窗口，请求里不告诉服务端；服务端按自己的默认值（新版 4096）开上下文。请求带 `options.num_ctx` = 有效窗口（`provider.effectiveContextWindow`：`settings.context_window` > 0 时用它，否则表内值 8192）；主会话 / 子代理 / 辅助调用三处构造同一个口径；`repl.effectiveContextCeiling` 改为委托同一函数 | 单测：配了 `num_ctx` 发出、默认不发 |
+| 1c | **非流式路径不解 gzip** | 走 `provider.readBodyPlain`（与 openai / claude 同一处） | 复用 P51 的 gzip 用例路径 |
+| 4 | **网关 5xx 不重试** | 408/502/503/504 → `error.GatewayOverloaded`（`provider.errorForStatus`），进专用梯子 `GATEWAY_WAITS_MS` = 2/4/8s；500 不重试。`failRequest` 的映射抽成纯函数 | 单测（映射 + 梯子）；pty **S88**（503 后退避 2s 重试，回合完成） |
+| 7 | **按 `a` 合成的规则对破坏性命令太宽** | `rm -rf /tmp/x` → `rm -rf*` 并落盘到所有项目共用的用户层。C1：破坏性命令合成精确匹配规则（整条命令、无 `*`）；提示行写明 a 会放行什么（`a=always → Bash(rm -rf /tmp/x)`），合成不出时写 `a=allowed once`。顺手修掉按 `a` 后规则两块小分配不释放 | 单测（精确规则命中原命令、不命中换目标的）；pty **S89** |
+| 10a | **多窗口抢同一 `.reply`，败者误报「连续 3 次解析失败、放弃存档」** | 读 `.reply` 失败一律当空回复计振；`FileNotFound` = 另一个窗口已入库并删掉，静默退出不计振 | 单测（只剩转录时摄取：无 `.fails`、无提示） |
+| 10b | **向量重建第一条就标「已是最新」，中途被杀剩下的行永远不建索引** | 重建循环里 `indexMemory` 每写一行就标。改 `indexMemoryNoMark` + 整张写完才标；兜底 `indexMissingRows` 对缺向量的行只补缺的 | 单测（重建到一半的形状 → 仍判过期 → 重做；缺一行 → 只补一行） |
+| 10c | **同步提取档超时后被弃线程与清单刷新的 UAF** | `refreshExistingPromptIfNeeded` 只看延迟档的 worker；加 `abandonedExtractionRunning()` 守卫（只在 `ZIV_EXIT_EXTRACT_MS>0` 的非默认路径上触发） | 单测（登记一个在跑的槽位 → 不刷新；收尾后放行） |
+
+**没验的（如实）**
+
+- 1a / 1b 没有对真 Ollama 服务器跑：写这批时 Ollama 没在运行。待用户起服务后跑一次两轮工具调用的任务看 `/trace`。
+- 顺带查到用户环境 `.zshrc` 里 `export OLLAMA_NUM_CTX=16000`——Ollama 服务端不认这个变量（读的是 `OLLAMA_CONTEXT_LENGTH`），所以期望的 16K 从未生效；ziv 侧有效窗口当前是 8192（用户决定不改）。USAGE 的 `context_window` 行已注明。
+
+**验证**：单测 **697 pass / 7 skip / 0 fail**（704；新增 5 条：`errorForStatus`、两轮工具线格式、`num_ctx`、`.reply` 缺失不计振、重建到一半 + 缺行补建、刷新守卫）；pty **89/89 ALL GREEN**（新增 S88、S89；S76 因提示行文案调整过一次——按键集合 `[y/N/a]` 保持不变）。
