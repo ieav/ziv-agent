@@ -284,6 +284,7 @@ fn allowRulesMatch(rules: []const PermissionRule, tool: anytype, input: std.json
 /// 返回的字符串分配在 alloc 上，调用方随 settings 生命周期持有。
 pub fn synthesizeAllowRule(alloc: std.mem.Allocator, tool_name: []const u8, input: std.json.Value) ?PermissionRule {
     if (input != .object) return null;
+    const tool_def: *const registry.ToolDefinition = if (std.mem.eql(u8, tool_name, "Bash")) &registry.bash_tool else return nonBashRule(alloc, tool_name, input);
     if (registry.getStringField(input, "command")) |cmd| {
         if (cmd.len == 0) return null;
         if (std.mem.indexOfAny(u8, cmd, ";&|\n") != null) return null;
@@ -297,6 +298,18 @@ pub fn synthesizeAllowRule(alloc: std.mem.Allocator, tool_name: []const u8, inpu
         var tit = std.mem.tokenizeAny(u8, cmd, " \t");
         if (tit.next()) |t1| {
             if (interpreterToken(t1)) return null;
+        }
+        // 破坏性命令只放行**这一条**（2026-12-15 用户裁定 C1）：`rm -rf /tmp/x`
+        // 此前合成 `rm -rf*`——以后任何 rm -rf 都不再问，还落盘到所有项目共用的
+        // 用户层。精确匹配（无通配）：同一条命令再跑不问，换个目标照样问。
+        if (tool_def.isDestructive(input)) {
+            return .{
+                .source = .local_settings,
+                .origin_layer = .user_settings,
+                .behavior = .allow,
+                .tool_name = alloc.dupe(u8, tool_name) catch return null,
+                .content_pattern = alloc.dupe(u8, cmd) catch return null,
+            };
         }
         var it = std.mem.tokenizeAny(u8, cmd, " \t");
         const t1 = it.next() orelse return null;
@@ -313,6 +326,12 @@ pub fn synthesizeAllowRule(alloc: std.mem.Allocator, tool_name: []const u8, inpu
             .content_pattern = pat,
         };
     }
+    return null;
+}
+
+/// 非 Bash 工具的规则：path 精确原值（无通配 = 只放行这个文件）；没有 path
+/// 就不合成。
+fn nonBashRule(alloc: std.mem.Allocator, tool_name: []const u8, input: std.json.Value) ?PermissionRule {
     if (registry.getStringField(input, "path")) |p| {
         if (p.len == 0) return null;
         return .{
@@ -778,6 +797,30 @@ test "T2.2 synthesizeAllowRule: conservative pattern extraction" {
             alloc.free(r.content_pattern.?);
         }
         try std.testing.expectEqualStrings("make*", r.content_pattern.?);
+    } else return error.NoRule;
+
+    // 破坏性命令（2026-12-15，C1）：精确匹配这一条，不带 `*`。
+    const rm = parseInputForTest(a, "{\"command\":\"rm -rf /tmp/x\"}");
+    if (synthesizeAllowRule(alloc, "Bash", rm)) |r| {
+        defer {
+            alloc.free(r.tool_name);
+            alloc.free(r.content_pattern.?);
+        }
+        try std.testing.expectEqualStrings("rm -rf /tmp/x", r.content_pattern.?);
+        // 这条规则命中原命令，不命中换了目标的同类命令。
+        const rules = [_]PermissionRule{r};
+        const again = parseInputForTest(a, "{\"command\":\"rm -rf /tmp/x\"}");
+        const other = parseInputForTest(a, "{\"command\":\"rm -rf /tmp/y\"}");
+        try std.testing.expect(allowRulesMatch(&rules, &registry.bash_tool, again));
+        try std.testing.expect(!allowRulesMatch(&rules, &registry.bash_tool, other));
+    } else return error.NoRule;
+    const force_push = parseInputForTest(a, "{\"command\":\"git push --force origin main\"}");
+    if (synthesizeAllowRule(alloc, "Bash", force_push)) |r| {
+        defer {
+            alloc.free(r.tool_name);
+            alloc.free(r.content_pattern.?);
+        }
+        try std.testing.expectEqualStrings("git push --force origin main", r.content_pattern.?);
     } else return error.NoRule;
 
     // 链式命令不合成单条规则（2026-12-08 RCA：只取首段生成的规则无法匹配

@@ -414,7 +414,21 @@ pub fn permissionGate(
             // the region up smears the persistent input row). Re-begun on
             // EVERY exit — the tool phase still owns the screen bottom.
             lineinput.regionEnd(w);
-            try std.Io.Writer.print(ow, "  Tool {s}: {s}. Allow? [y/N/a] (a=always): ", .{ tool_def.name, a.message });
+            // 按 a 会放行什么，先给用户看（2026-12-15）：此前只写 "a=always"，
+            // 合成出来的规则（如 Bash(rm -rf*)）要翻 settings 文件才知道。
+            // 这份规则同时就是按 a 时学到的那条——学完释放（learnAlwaysRule 自己拷贝）。
+            const always_rule = auth.synthesizeAllowRule(alloc, tool_def.name, input);
+            defer if (always_rule) |ar| {
+                alloc.free(ar.tool_name);
+                if (ar.content_pattern) |cp| alloc.free(cp);
+            };
+            if (always_rule) |ar| {
+                const pat = ar.content_pattern orelse "";
+                try std.Io.Writer.print(ow, "  Tool {s}: {s}. Allow? [y/N/a] (a=always → {s}({s})): ", .{ tool_def.name, a.message, ar.tool_name, pat });
+            } else {
+                // 合成不出可复用规则：a 与 y 同效（只放行这一次），按键不变、说清楚。
+                try std.Io.Writer.print(ow, "  Tool {s}: {s}. Allow? [y/N/a] (a=allowed once — no reusable rule): ", .{ tool_def.name, a.message });
+            }
             try std.Io.File.Writer.flush(file_writer);
 
             // Cooked-with-echo for the answer read (session is raw now —
@@ -440,7 +454,7 @@ pub fn permissionGate(
                 // T2.1「a = 总是允许」：合成最窄规则（command 前两 token +
                 // `*` / path 精确），运行时生效 + Local 层落盘；合成不出
                 // 可复用 pattern 时退化为一次性放行。
-                if (auth.synthesizeAllowRule(alloc, tool_def.name, input)) |rule| {
+                if (always_rule) |rule| {
                     learnAlwaysRule(switcher, rule.tool_name, rule.content_pattern, ow, file_writer);
                 } else if (registry.getStringField(input, "command")) |cmd| {
                     if (std.mem.indexOfAny(u8, cmd, ";&|\n") != null) {

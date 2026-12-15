@@ -6512,6 +6512,73 @@ def s88_gateway_5xx_retries():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s89_always_allow_exact_for_destructive():
+    """按 a 的规则对破坏性命令精确匹配（2026-12-15，用户裁定 C1）：提示行先写明
+    将放行什么；按 a 后同一条命令再跑不问，换个目标照样问。"""
+    mock = _ScriptedGateway("script")
+    mock.script = [("Bash", {"command": "rm -rf ziv_s89_a"})]
+    d, z = _effort_session(mock, {"permission_mode": "default"})
+    try:
+        try:
+            victim = os.path.join(d, "ziv_s89_a")
+            os.makedirs(victim, exist_ok=True)
+            z.wait_prompt()
+
+            def turn(cmd_text, script_call, expect_prompt):
+                mock.mode = "script"
+                mock.steps = 0
+                mock.script = [script_call]
+                z.clear_buf()
+                z.send(cmd_text + "\r")
+                prompted = False
+                deadline = time.time() + 20
+                while time.time() < deadline:
+                    out = z.drain(0.2)
+                    if "Allow? [y/N/a]" in out:
+                        prompted = True
+                        break
+                    if "完成" in out:
+                        break
+                return prompted, out
+
+            # ① 第一次：弹窗，且提示行写明 a 会放行的规则（精确这条命令）。
+            prompted, out = turn("clean a", ("Bash", {"command": "rm -rf ziv_s89_a"}), True)
+            if not prompted:
+                raise Fail("the destructive command did not prompt")
+            if "a=always → Bash(rm -rf ziv_s89_a)" not in out:
+                raise Fail("the prompt does not show the rule that a would create: " + out[-400:])
+            z.send("a\r")
+            out = z.read_until_seen("完成", 20)
+            z.drain(0.5)
+            if "always allowed: Bash(rm -rf ziv_s89_a)" not in out:
+                raise Fail("the learned rule is not the exact command: " + out[-400:])
+            if os.path.exists(victim):
+                raise Fail("the approved rm -rf did not run")
+            # ② 同一条命令再跑：不问，直接执行。
+            os.makedirs(victim, exist_ok=True)
+            prompted, out = turn("clean a again", ("Bash", {"command": "rm -rf ziv_s89_a"}), False)
+            if prompted:
+                raise Fail("the exact same command prompted again despite the always-allow rule")
+            # ③ 换个目标：照样问。
+            os.makedirs(os.path.join(d, "ziv_s89_b"), exist_ok=True)
+            prompted, out = turn("clean b", ("Bash", {"command": "rm -rf ziv_s89_b"}), True)
+            if not prompted:
+                raise Fail("a different rm -rf target rode in on the exact rule (must prompt)")
+            if "ziv_s89_b" not in out:
+                raise Fail("prompt for the second target missing: " + out[-400:])
+            z.send("n\r")
+            z.read_until_seen("Denied by user", 10)
+            z.drain(0.5)
+            if not os.path.exists(os.path.join(d, "ziv_s89_b")):
+                raise Fail("a denied rm -rf still ran")
+            quit_and_wait(z)
+            return "always-allow for rm -rf is exact: same command silent, other target prompts ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -6601,6 +6668,7 @@ SCENARIOS = [
     ("S86 headless auto mode: destructive commands are denied without waiting", s86_headless_destructive_denied),
     ("S87 Esc interrupts a tool started by /run", s87_esc_interrupts_run),
     ("S88 gateway 503 is retried with backoff instead of ending the turn", s88_gateway_5xx_retries),
+    ("S89 always-allow for a destructive command is exact and shown in the prompt", s89_always_allow_exact_for_destructive),
 ]
 
 
