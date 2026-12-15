@@ -543,7 +543,7 @@ Ziv Agent v0.9.3
 |------|------|------|
 | **Claude** (Anthropic) | 需要 API Key | 完整实现 (claude-opus-4-6, claude-sonnet-4-6, claude-haiku-4-5) |
 | **OpenAI** | 需要 API Key | 完整实现 (GPT-4o 等)；`openai_base_url` 指向兼容网关可接 glm/deepseek 等 |
-| **Ollama** (本地) | 需要 Ollama 运行 | 完整实现 (llama3.2 等) |
+| **Ollama** (本地) | 需要 Ollama 运行 | 完整实现 (llama3.2 等)；请求带 `num_ctx` = ziv 的有效上下文窗口（2026-12-15，见 `context_window`） |
 
 统一接口（comptime vtable）：`complete()` 同步 · `stream()` SSE 流式（REPL 默认）· `countTokens()` 估算。模型名自动路由（`claude-*`/`gpt-*`/其他），`default_backend` 显式覆盖。
 
@@ -929,6 +929,7 @@ var openai = llm.OpenAIProvider.init(allocator, openai_cfg);
 const provider = openai.toProvider();
 
 // Ollama (本地)
+// .num_ctx 可选（0 = 不发）；ziv 自己的三处构造都填有效窗口
 const ollama_cfg = llm.OllamaConfig{ .model = "llama3.2", .base_url = "http://localhost:11434" };
 var ollama = llm.OllamaProvider.init(allocator, ollama_cfg);
 const provider = ollama.toProvider();

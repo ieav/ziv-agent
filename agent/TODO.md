@@ -1646,15 +1646,15 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 **审查发现、本批未修——三档（🟢，2026-12-15 登记；锚点为登记时的行号）**
 
 - 中断回合的耗时汇总行（`⏱ 中断 · LLM N次 …`）是死代码：`repl.zig:3349` 附近的那段放在 `if (lineinput.regionUp())` 里，而所有中断路径都已先 `regionEnd(w)`——实际中断时永远不打印、不记 `turn(aborted)` 日志。
-- 网关 5xx（502/503/504）不自动重试：`llm/provider.zig:291` 归为 `ServerError`，`turn/error_recovery.zig:31-43` 只重试 429 / 断连 / 超时——网关偶发 502 直接中断整回合。
-- Ollama：`llm/ollama.zig:257, 576, 607` 每轮重编 `ot_N` 且按 id 正向查名字，第 2 轮工具起 `tool_result` 的 `tool_name` 张冠李戴；请求未传 `num_ctx`（服务端默认 2K–4K，ziv 按 8K 估）；非流式路径漏 gzip 解压。
+- ~~网关 5xx（502/503/504）不自动重试~~ → **已修（P62）**：408/502/503/504 走 2/4/8s 梯子。原记录：`llm/provider.zig:291` 归为 `ServerError`，`turn/error_recovery.zig:31-43` 只重试 429 / 断连 / 超时——网关偶发 502 直接中断整回合。
+- ~~Ollama：`llm/ollama.zig:257, 576, 607` 每轮重编 `ot_N` 且按 id 正向查名字，第 2 轮工具起 `tool_result` 的 `tool_name` 张冠李戴；请求未传 `num_ctx`（服务端默认 2K–4K，ziv 按 8K 估）；非流式路径漏 gzip 解压。~~ → **已修（P62）**
 - Claude：`llm/claude.zig` 漏读 `cache_read_input_tokens`，`/stats` 缓存命中率恒 0%。
 - Brave 搜索双层失效：`tools/web_search.zig:22` 只读环境变量、忽略 `/config` 配的 `api_keys.brave_api_key`；`knowledge/search.zig` 发的是 `Authorization: Bearer` 而非 Brave 要的 `X-Subscription-Token`（每次先失败一次再回退 DDG）。
 - `ToolSearch` 只搜内置静态表且大小写敏感：搜不到 `agent` / MCP 工具，`"bash"` 无结果（`tools/tool_search.zig`）。
-- `a = always allow` 合成的规则对危险命令偏宽：`rm -rf /tmp/x` → `rm -rf*`、`git push origin main` → `git push*`，并持久落盘（`tools/auth_mode.zig:285` `synthesizeAllowRule`）。
+- ~~`a = always allow` 合成的规则对危险命令偏宽~~ → **已修（P62，用户裁定 C1：精确匹配这一条，提示行写明规则）**。原记录：`rm -rf /tmp/x` → `rm -rf*`、`git push origin main` → `git push*`，并持久落盘（`tools/auth_mode.zig:285` `synthesizeAllowRule`）。
 - `FileWrite` / `FileEdit` 非原子写：写半截被杀或满盘会留下空 / 残文件（`tools/file_write.zig`、`tools/file_edit.zig`）。
 - 符号链接的技能目录和 `CLAUDE.md` / `ziv.md` 被静默忽略：`skills/loader.zig`、`rules/ziv_md.zig` 只认 `.directory` / `.file`。
-- 记忆系统窄场景：多窗口抢同一 `.reply` 时败者可能误报「连续 3 次解析失败放弃存档」（`memory_ops.zig`）；向量重建第一条就标记新版本、中途被杀会漏索引（`vec_dedup.zig`）；同步提取档超时丢弃的线程与 `existing_prompt_buf` 刷新有 UAF 竞态（`memory_ops.zig`）。
+- ~~记忆系统窄场景~~ → **三处都已修（P62）**。原记录：多窗口抢同一 `.reply` 时败者可能误报「连续 3 次解析失败放弃存档」（`memory_ops.zig`）；向量重建第一条就标记新版本、中途被杀会漏索引（`vec_dedup.zig`）；同步提取档超时丢弃的线程与 `existing_prompt_buf` 刷新有 UAF 竞态（`memory_ops.zig`）。
 - ~~`/run` 在主线程同步执行工具，没有 Esc 轮询~~ → **已修（2026-12-15，用户指示）**：`/run` 的工具改在工作线程上跑，主线程轮询按键，取消走与 agent 回合同一个批次取消槽位（`commands/dispatch.zig` `runToolWithEsc`）；Bash / MCP 的看门狗与 agent 派发的钩子看到槽位就停。pty **S87**（`/run Bash sleep 30` + Esc 立刻回来并打「/run 已取消」；普通 `/run` 不受影响）。
 
 
