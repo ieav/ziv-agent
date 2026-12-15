@@ -1670,6 +1670,7 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 | 1d | **非流式路径在 Ollama 下全部失败** | `/api/chat` 的 `stream` 默认 true，非流式请求省略它拿到 NDJSON 分片 → `InvalidRequest`。改：`stream` 显式写 | 单测（非流式体含 `stream:false`、流式含 `true`）；真服务器 `-p` 跑通 |
 | 1e | **流式下工具调用从未执行** | 完整 `tool_calls` 在最后一行随 `done:true` 到，`handleStreamLine` 先判 done 就 return。改：先处理本行内容再判 done，带调用的 done 行按 `tool_use` 收尾 | 单测（done 行两个调用都发出、stop_reason = tool_use）；真服务器两轮任务跑通 |
 | 1f | **首请求被首字节看门狗杀掉再重试** | 冷加载 + 预填本机 14B 实测 57s，网关预算 ≈37s。加 `armOllama`：首字节 180s 下限 | 单测（`ollamaTtftBudgetFor`）；真服务器冷态首请求不再被杀 |
+| 1g | **没工具能力的模型（codegeex4 / gemma2）在 ziv 里一律 400** | 每次请求都带工具说明书，服务端拒掉。首个请求前问一次 `/api/show`（`modelSupportsTools`，按 provider 实例缓存），capabilities 里没 `tools` 就不带；问不到按支持处理（维持原行为） | 单测（`parseToolsCapability`、`tools_capability = .no` 的请求体没有 tools 键）；真服务器：codegeex4 / gemma2 在 `-p` 与 REPL 下都 200 并正常作答 |
 | 4 | **网关 5xx 不重试** | 408/502/503/504 → `error.GatewayOverloaded`（`provider.errorForStatus`），进专用梯子 `GATEWAY_WAITS_MS` = 2/4/8s；500 不重试。`failRequest` 的映射抽成纯函数 | 单测（映射 + 梯子）；pty **S88**（503 后退避 2s 重试，回合完成） |
 | 7 | **按 `a` 合成的规则对破坏性命令太宽** | `rm -rf /tmp/x` → `rm -rf*` 并落盘到所有项目共用的用户层。C1：破坏性命令合成精确匹配规则（整条命令、无 `*`）；提示行写明 a 会放行什么（`a=always → Bash(rm -rf /tmp/x)`），合成不出时写 `a=allowed once`。顺手修掉按 `a` 后规则两块小分配不释放 | 单测（精确规则命中原命令、不命中换目标的）；pty **S89** |
 | 10a | **多窗口抢同一 `.reply`，败者误报「连续 3 次解析失败、放弃存档」** | 读 `.reply` 失败一律当空回复计振；`FileNotFound` = 另一个窗口已入库并删掉，静默退出不计振 | 单测（只剩转录时摄取：无 `.fails`、无提示） |
@@ -1691,4 +1692,4 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 另：qwen2.5-coder:7b 把工具调用写成正文里的 JSON（不是结构化 `tool_calls`），ziv 不解析正文形态的调用——这是模型能力问题，换 qwen3-coder:14b 即正常。14b 在本机每轮约 30–55s（含思考）。
 - 顺带查到用户环境 `.zshrc` 里 `export OLLAMA_NUM_CTX=16000`——Ollama 服务端不认这个变量（读的是 `OLLAMA_CONTEXT_LENGTH`），所以期望的 16K 从未生效；ziv 侧有效窗口当前是 8192（用户决定不改）。USAGE 的 `context_window` 行已注明。
 
-**验证**：单测 **699 pass / 7 skip / 0 fail**（706；新增 7 条：`errorForStatus`、两轮工具线格式、`num_ctx` + `stream`、`.reply` 缺失不计振、重建到一半 + 缺行补建、刷新守卫、done 行上的 tool_calls、Ollama 首字节下限）；pty **89/89 ALL GREEN**（新增 S88、S89；S76 因提示行文案调整过一次——按键集合 `[y/N/a]` 保持不变）。
+**验证**：单测 **701 pass / 7 skip / 0 fail**（708；新增 9 条：`parseToolsCapability`、无工具能力的请求体、`errorForStatus`、两轮工具线格式、`num_ctx` + `stream`、`.reply` 缺失不计振、重建到一半 + 缺行补建、刷新守卫、done 行上的 tool_calls、Ollama 首字节下限）；pty **89/89 ALL GREEN**（新增 S88、S89；S76 因提示行文案调整过一次——按键集合 `[y/N/a]` 保持不变）。

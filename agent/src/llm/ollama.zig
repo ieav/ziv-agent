@@ -25,11 +25,33 @@ pub const OllamaConfig = struct {
 /// 重名，按 id 反查名字全张冠李戴（见 buildRequestBody 的 id_names）。
 var tool_seq: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
 
+/// 模型支不支持原生工具调用（Ollama 的 /api/show capabilities 里有没有 "tools"）。
+pub const ToolsCapability = enum { unknown, yes, no };
+
+/// 从 /api/show 的回复里读 capabilities。读不出（形状不对）→ null（调用方按"支持"处理，
+/// 维持原行为）。
+fn parseToolsCapability(show_body: []const u8) ?bool {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), show_body, .{}) catch return null;
+    if (parsed != .object) return null;
+    const caps = parsed.object.get("capabilities") orelse return null;
+    if (caps != .array) return null;
+    for (caps.array.items) |c| {
+        if (c == .string and std.mem.eql(u8, c.string, "tools")) return true;
+    }
+    return false;
+}
+
 pub const OllamaProvider = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     config: OllamaConfig,
     http_client: std.http.Client,
+    /// 本模型的能力（首个请求前问一次 /api/show，之后缓存）。没工具能力的模型
+    /// （codegeex4、gemma2…）带上 tools 会被服务端 400 拒掉——此前这类模型在 ziv 里
+    /// 完全用不了。测试可直接预置。
+    tools_capability: ToolsCapability = .unknown,
 
     const Self = @This();
 
@@ -234,6 +256,28 @@ pub const OllamaProvider = struct {
 
     // -- Internal helpers --
 
+    /// 模型支不支持原生工具调用。首次调用问一次 /api/show（本地毫秒级），之后缓存；
+    /// 问不到（旧版服务端 / 网络错）按支持处理——与此前行为一致，最坏也就是 400。
+    fn modelSupportsTools(self: *Self) bool {
+        switch (self.tools_capability) {
+            .yes => return true,
+            .no => return false,
+            .unknown => {},
+        }
+        var buf: [512]u8 = undefined;
+        const body = std.mem.print(&buf, "{{\"model\":\"{s}\"}}", .{self.config.model}) catch return true;
+        const show = self.sendRequest("/api/show", body, null) catch return true;
+        defer self.allocator.free(show);
+        if (parseToolsCapability(show)) |cap| {
+            self.tools_capability = if (cap) .yes else .no;
+            logger.info("ollama: model {s} native tools: {s}", .{ self.config.model, if (cap) "yes" else "no (tools omitted from requests)" });
+        }
+        return switch (self.tools_capability) {
+            .no => false,
+            else => true,
+        };
+    }
+
     fn buildRequestBody(
         self: *Self,
         messages: []const provider.Message,
@@ -327,19 +371,22 @@ pub const OllamaProvider = struct {
         try writer.writeAll("]");
 
         // Tool declarations (OpenAI-style function objects, Ollama ≥ 0.3).
+        // 模型没有工具能力就不带（2026-12-16）：带了服务端 400，整个后端用不了。
         if (opts.tools) |tools| {
-            try writer.writeAll(",\"tools\":[");
-            for (tools, 0..) |tool, i| {
-                if (i > 0) try writer.writeAll(",");
-                try writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-                try message.writeJsonString(writer, tool.name);
-                try writer.writeAll(",\"description\":");
-                try message.writeJsonString(writer, tool.description);
-                try writer.writeAll(",\"parameters\":");
-                try writer.writeAll(tool.input_schema);
-                try writer.writeAll("}}");
+            if (self.modelSupportsTools()) {
+                try writer.writeAll(",\"tools\":[");
+                for (tools, 0..) |tool, i| {
+                    if (i > 0) try writer.writeAll(",");
+                    try writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
+                    try message.writeJsonString(writer, tool.name);
+                    try writer.writeAll(",\"description\":");
+                    try message.writeJsonString(writer, tool.description);
+                    try writer.writeAll(",\"parameters\":");
+                    try writer.writeAll(tool.input_schema);
+                    try writer.writeAll("}}");
+                }
+                try writer.writeAll("]");
             }
-            try writer.writeAll("]");
         }
 
         try writer.writeAll(",\"options\":{\"num_predict\":");
@@ -699,6 +746,7 @@ test "Ollama buildRequestBody sends tools and wire-format tool messages" {
     defer io_state.deinit();
     var p = OllamaProvider.init(std.testing.allocator, io_state.io(), config);
     defer p.deinit();
+    p.tools_capability = .yes; // 不去问 /api/show（测试环境里可能有真的 Ollama）
 
     var input_obj: std.json.ObjectMap = .empty;
     defer input_obj.deinit(std.testing.allocator);
@@ -810,6 +858,7 @@ test "Ollama two rounds of tool calls: tool results carry their own tool's name 
     defer io_state.deinit();
     var p = OllamaProvider.init(std.testing.allocator, io_state.io(), config);
     defer p.deinit();
+    p.tools_capability = .yes;
 
     // 两轮响应：第一轮 FileRead + Grep，第二轮 FileEdit。旧的每响应从 0 重编
     // 的 id 在这里会是 ot_0, ot_1, ot_0——第三条结果按 id 反查命中的是 FileRead。
@@ -927,4 +976,36 @@ test "Ollama stream: tool_calls riding on the done line are emitted and the roun
     const r3 = try p.handleStreamLine(plain, null, Collect.cb);
     try std.testing.expectEqual(@as(?provider.CompleteResponse.StopReason, .end_turn), r3.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), Collect.tools);
+}
+
+test "parseToolsCapability reads /api/show capabilities (2026-12-16)" {
+    try std.testing.expectEqual(@as(?bool, true), parseToolsCapability("{\"capabilities\":[\"completion\",\"tools\",\"thinking\"]}"));
+    try std.testing.expectEqual(@as(?bool, false), parseToolsCapability("{\"capabilities\":[\"completion\"]}"));
+    // 读不出形状：null（调用方按支持处理，维持原行为）。
+    try std.testing.expectEqual(@as(?bool, null), parseToolsCapability("{\"model_info\":{}}"));
+    try std.testing.expectEqual(@as(?bool, null), parseToolsCapability("not json"));
+    try std.testing.expectEqual(@as(?bool, null), parseToolsCapability("{\"capabilities\":\"tools\"}"));
+}
+
+test "Ollama: a model without native tools gets no tools array in the request (2026-12-16)" {
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    const tools = [_]provider.ToolSpec{
+        .{ .name = "Bash", .description = "Run a command", .input_schema = "{\"type\":\"object\"}" },
+    };
+    const msgs = [_]provider.Message{.{ .role = .user, .content = &.{.{ .text = "hi" }}, .timestamp = 0 }};
+    var p = OllamaProvider.init(std.testing.allocator, io_state.io(), .{ .model = "codegeex4" });
+    defer p.deinit();
+    p.tools_capability = .no;
+    const body = try p.buildRequestBody(&msgs, .{ .tools = &tools }, false);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"tools\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"messages\"") != null);
+    // 支持工具的模型照常带。
+    var q = OllamaProvider.init(std.testing.allocator, io_state.io(), .{ .model = "qwen3-coder" });
+    defer q.deinit();
+    q.tools_capability = .yes;
+    const body2 = try q.buildRequestBody(&msgs, .{ .tools = &tools }, false);
+    defer std.testing.allocator.free(body2);
+    try std.testing.expect(std.mem.indexOf(u8, body2, "\"tools\":[{\"type\":\"function\"") != null);
 }
