@@ -27,6 +27,7 @@ test {
     _ = @import("util/attachment.zig");
     _ = @import("util/at_ref.zig");
     _ = @import("util/ssrf.zig");
+    _ = @import("util/image_prep.zig");
     _ = @import("tools/schedule_wakeup.zig");
     _ = @import("tools/memory_forget.zig"); // 2026-12-10：MemoryForget 队列
     _ = @import("tools/knowledge_graph.zig"); // 2026-12-11：图谱快照与工具

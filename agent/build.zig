@@ -54,6 +54,14 @@ pub fn build(b: *std.Build) void {
     });
     const ts_mod = ts_tc.createModule();
 
+    // stb（图片解码 / JPEG 编码）门面的 Zig 绑定：同样走 translate-c。
+    const stb_tc = b.addTranslateC(.{
+        .root_source_file = b.path("deps/stb/stb_ziv.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const stb_mod = stb_tc.createModule();
+
     // Root module with SQLite C source
     const root_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -90,6 +98,9 @@ pub fn build(b: *std.Build) void {
     root_mod.addImport("utf8proc", utf8proc_mod);
     addTreeSitter(b, root_mod);
     root_mod.addImport("treesitter", ts_mod);
+    root_mod.addCSourceFile(.{ .file = b.path("deps/stb/stb_ziv.c"), .flags = &.{} });
+    root_mod.addIncludePath(b.path("deps/stb"));
+    root_mod.addImport("stb", stb_mod);
 
     // Main executable
     const exe = b.addExecutable(.{
@@ -138,6 +149,9 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("utf8proc", utf8proc_mod);
     addTreeSitter(b, test_mod);
     test_mod.addImport("treesitter", ts_mod);
+    test_mod.addCSourceFile(.{ .file = b.path("deps/stb/stb_ziv.c"), .flags = &.{} });
+    test_mod.addIncludePath(b.path("deps/stb"));
+    test_mod.addImport("stb", stb_mod);
 
     const unit_tests = b.addTest(.{
         .root_module = test_mod,
