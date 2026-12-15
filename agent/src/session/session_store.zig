@@ -471,6 +471,10 @@ pub fn freeMessage(msg: llm.Message, alloc: std.mem.Allocator) void {
             alloc.free(tr.tool_use_id);
             alloc.free(tr.content);
         },
+        .image => |img| {
+            alloc.free(img.data);
+            if (img.source.len > 0) alloc.free(img.source);
+        },
     };
     alloc.free(@constCast(msg.content));
 }
@@ -487,6 +491,12 @@ const WireBlock = struct {
     in: ?std.json.Value = null,
     c: ?[]const u8 = null,
     e: bool = false,
+    // "image"：mt = 媒体类型，b64 = 字节，w/h = 尺寸，src = 来源说明。
+    mt: ?[]const u8 = null,
+    b64: ?[]const u8 = null,
+    w: u32 = 0,
+    h: u32 = 0,
+    src: ?[]const u8 = null,
 };
 
 const WireMessage = struct {
@@ -502,10 +512,25 @@ pub fn encodeMessage(alloc: std.mem.Allocator, msg: llm.Message) ![]u8 {
             .thinking => |t| try blocks.append(alloc, .{ .t = "think", .x = t }),
             .tool_use => |tu| try blocks.append(alloc, .{ .t = "use", .id = tu.id, .n = tu.name, .in = tu.input }),
             .tool_result => |tr| try blocks.append(alloc, .{ .t = "res", .id = tr.tool_use_id, .c = tr.content, .e = tr.is_error }),
+            .image => |img| {
+                const enc = std.base64.standard.Encoder;
+                const b64 = try alloc.alloc(u8, enc.calcSize(img.data.len));
+                defer alloc.free(b64);
+                _ = enc.encode(b64, img.data);
+                try blocks.append(alloc, .{ .t = "image", .mt = img.media_type.mimeType(), .b64 = try alloc.dupe(u8, b64), .w = img.width, .h = img.height, .src = if (img.source.len > 0) img.source else null });
+            },
         }
     }
     const wire = WireMessage{ .blocks = blocks.items };
     return std.json.Stringify.valueAlloc(alloc, wire, .{ .emit_null_optional_fields = false });
+}
+
+fn mediaTypeFromMime(mt: []const u8) ?llm.provider.ImageMediaType {
+    if (std.mem.eql(u8, mt, "image/png")) return .png;
+    if (std.mem.eql(u8, mt, "image/jpeg")) return .jpeg;
+    if (std.mem.eql(u8, mt, "image/gif")) return .gif;
+    if (std.mem.eql(u8, mt, "image/webp")) return .webp;
+    return null;
 }
 
 /// Decode into DEEP-OWNED blocks — arena-parsed wire strings are duped so
@@ -531,6 +556,10 @@ pub fn decodeMessage(alloc: std.mem.Allocator, role: llm.MessageRole, json: []co
                 alloc.free(tr.tool_use_id);
                 alloc.free(tr.content);
             },
+            .image => |img| {
+                alloc.free(img.data);
+                if (img.source.len > 0) alloc.free(img.source);
+            },
         }
     };
     for (wire.blocks) |wb| {
@@ -550,6 +579,28 @@ pub fn decodeMessage(alloc: std.mem.Allocator, role: llm.MessageRole, json: []co
                     .tool_use_id = try alloc.dupe(u8, wb.id orelse ""),
                     .content = try alloc.dupe(u8, wb.c orelse ""),
                     .is_error = wb.e,
+                } };
+            } else if (std.mem.eql(u8, wb.t, "image")) {
+                // 存档里的图（base64 → 字节）。解不出来的图降级成一行文字占位，
+                // /resume 不因为一张坏图整个失败。
+                const mt = mediaTypeFromMime(wb.mt orelse "") orelse .jpeg;
+                const b64 = wb.b64 orelse "";
+                const dec = std.base64.standard.Decoder;
+                const n = dec.calcSizeForSlice(b64) catch {
+                    break :blk .{ .text = try alloc.dupe(u8, "[image: undecodable]") };
+                };
+                const data = try alloc.alloc(u8, n);
+                errdefer alloc.free(data);
+                dec.decode(data, b64) catch {
+                    alloc.free(data);
+                    break :blk .{ .text = try alloc.dupe(u8, "[image: undecodable]") };
+                };
+                break :blk .{ .image = .{
+                    .media_type = mt,
+                    .data = data,
+                    .width = wb.w,
+                    .height = wb.h,
+                    .source = if (wb.src) |sr| try alloc.dupe(u8, sr) else "",
                 } };
             }
             break :blk .{ .text = try alloc.dupe(u8, "") };

@@ -318,6 +318,7 @@ pub const OllamaProvider = struct {
             var content_buf: std.ArrayList(u8) = .empty;
             defer content_buf.deinit(self.allocator);
             var has_tool_use = false;
+            var n_images: usize = 0;
             for (msg.content) |block| {
                 switch (block) {
                     .text => |t| {
@@ -334,9 +335,10 @@ pub const OllamaProvider = struct {
                         try id_names.append(self.allocator, .{ .id = tu.id, .name = tu.name });
                     },
                     .tool_result => {},
+                    .image => n_images += 1,
                 }
             }
-            if (content_buf.items.len == 0 and !has_tool_use) continue;
+            if (content_buf.items.len == 0 and !has_tool_use and n_images == 0) continue;
 
             if (!msg_first) try writer.writeAll(",");
             msg_first = false;
@@ -363,6 +365,20 @@ pub const OllamaProvider = struct {
                     try writer.writeAll(",\"arguments\":");
                     try std.json.Stringify.value(block.tool_use.input, .{}, writer);
                     try writer.writeAll("}}");
+                }
+                try writer.writeAll("]");
+            }
+            // 图片（Ollama 的视觉模型）：消息级 images 数组，标准 base64。
+            if (n_images > 0) {
+                try writer.writeAll(",\"images\":[");
+                var img_first = true;
+                for (msg.content) |block| {
+                    if (block != .image) continue;
+                    if (!img_first) try writer.writeAll(",");
+                    img_first = false;
+                    try writer.writeAll("\"");
+                    try provider.writeBase64(writer, self.allocator, block.image.data);
+                    try writer.writeAll("\"");
                 }
                 try writer.writeAll("]");
             }
@@ -1008,4 +1024,21 @@ test "Ollama: a model without native tools gets no tools array in the request (2
     const body2 = try q.buildRequestBody(&msgs, .{ .tools = &tools }, false);
     defer std.testing.allocator.free(body2);
     try std.testing.expect(std.mem.indexOf(u8, body2, "\"tools\":[{\"type\":\"function\"") != null);
+}
+
+test "Ollama wire: images ride on the user message as base64 images[] (2026-12-16)" {
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = OllamaProvider.init(std.testing.allocator, io_state.io(), .{ .model = "llava" });
+    defer p.deinit();
+    p.tools_capability = .yes;
+    const msgs = [_]provider.Message{
+        .{ .role = .user, .content = &.{ .{ .text = "what is this?" }, .{ .image = .{ .media_type = .png, .data = "abc", .source = "" } } }, .timestamp = 0 },
+        // 只有图、没有文字的消息也要发出去。
+        .{ .role = .user, .content = &.{.{ .image = .{ .media_type = .png, .data = "def" } }}, .timestamp = 0 },
+    };
+    const body = try p.buildRequestBody(&msgs, .{}, false);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"content\":\"what is this?\",\"images\":[\"YWJj\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"content\":\"\",\"images\":[\"ZGVm\"]") != null);
 }

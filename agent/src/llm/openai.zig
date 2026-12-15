@@ -405,6 +405,7 @@ pub const OpenAIProvider = struct {
             var content_buf: std.ArrayList(u8) = .empty;
             defer content_buf.deinit(self.allocator);
             var has_tool_use = false;
+            var n_images: usize = 0;
             for (msg.content) |block| {
                 switch (block) {
                     .text => |t| {
@@ -421,9 +422,10 @@ pub const OpenAIProvider = struct {
                     .thinking => {},
                     .tool_use => has_tool_use = true,
                     .tool_result => {},
+                    .image => n_images += 1,
                 }
             }
-            if (content_buf.items.len == 0 and !has_tool_use) continue;
+            if (content_buf.items.len == 0 and !has_tool_use and n_images == 0) continue;
 
             if (!msg_first) try writer.writeAll(",");
             msg_first = false;
@@ -435,7 +437,21 @@ pub const OpenAIProvider = struct {
                 .tool => "user",
             };
             try message.writeJsonString(writer, role_str);
-            if (content_buf.items.len > 0) {
+            if (n_images > 0 and msg.role == .user) {
+                // 带图的 user 消息：content 必须是数组（text + image_url）。
+                try writer.writeAll(",\"content\":[{\"type\":\"text\",\"text\":");
+                try message.writeJsonString(writer, content_buf.items);
+                try writer.writeAll("}");
+                for (msg.content) |block| {
+                    if (block != .image) continue;
+                    try writer.writeAll(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+                    try writer.writeAll(block.image.media_type.mimeType()); // data URL 里是裸文本，不带引号
+                    try writer.writeAll(";base64,");
+                    try provider.writeBase64(writer, self.allocator, block.image.data);
+                    try writer.writeAll("\"}}");
+                }
+                try writer.writeAll("]");
+            } else if (content_buf.items.len > 0) {
                 try writer.writeAll(",\"content\":");
                 try message.writeJsonString(writer, content_buf.items);
             } else {
@@ -1304,4 +1320,31 @@ test "a tool call truncated by max_tokens is not emitted as an empty-args call (
     try std.testing.expectEqual(@as(usize, 1), sink2.calls.items.len);
     try std.testing.expectEqual(@as(u32, 0), state2.truncated);
     try std.testing.expectEqual(provider.CompleteResponse.StopReason.tool_use, state2.stop_reason.?);
+}
+
+test "OpenAI wire: a user message with an image becomes a content array of text + image_url (2026-12-16)" {
+    const config = OpenAIConfig{ .api_key = "test-key" };
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = OpenAIProvider.init(std.testing.allocator, io_state.io(), config);
+    defer p.deinit();
+    const msgs = [_]provider.Message{
+        .{ .role = .user, .content = &.{ .{ .text = "what is this?" }, .{ .image = .{ .media_type = .png, .data = "abc", .width = 64, .height = 64, .source = "red.png" } } }, .timestamp = 0 },
+        // 不带图的普通消息维持字符串 content（逐字节不变）。
+        .{ .role = .assistant, .content = &.{.{ .text = "ok" }}, .timestamp = 0 },
+    };
+    const body = try p.buildRequestBody(&msgs, .{}, false);
+    defer std.testing.allocator.free(body);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{});
+    const content = parsed.object.get("messages").?.array.items[0].object.get("content").?.array;
+    try std.testing.expectEqualStrings("what is this?", content.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("image_url", content.items[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("data:image/png;base64,YWJj", content.items[1].object.get("image_url").?.object.get("url").?.string);
+    // 不带图的 assistant 消息维持字符串 content（逐字节不变）。
+    try std.testing.expectEqualStrings("ok", parsed.object.get("messages").?.array.items[1].object.get("content").?.string);
+    // 估算：64×64 → 下限 300 token。
+    try std.testing.expectEqual(@as(u32, 300), (provider.ImageBlock{ .media_type = .png, .data = "", .width = 64, .height = 64 }).estimateTokens());
+    try std.testing.expectEqual(@as(u32, 1_500), (provider.ImageBlock{ .media_type = .png, .data = "" }).estimateTokens());
 }

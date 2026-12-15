@@ -39,6 +39,13 @@ pub fn cloneContentBlocks(alloc: std.mem.Allocator, blocks: []const llm.ContentB
                 .content = try alloc.dupe(u8, tr.content),
                 .is_error = tr.is_error,
             } },
+            .image => |img| .{ .image = .{
+                .media_type = img.media_type,
+                .data = try alloc.dupe(u8, img.data),
+                .width = img.width,
+                .height = img.height,
+                .source = if (img.source.len > 0) try alloc.dupe(u8, img.source) else "",
+            } },
         };
         filled = i + 1;
     }
@@ -58,6 +65,10 @@ pub fn freeContentBlocks(alloc: std.mem.Allocator, blocks: []const llm.ContentBl
             .tool_result => |tr| {
                 alloc.free(tr.tool_use_id);
                 alloc.free(tr.content);
+            },
+            .image => |img| {
+                alloc.free(img.data);
+                if (img.source.len > 0) alloc.free(img.source);
             },
         }
     }
@@ -84,6 +95,8 @@ pub fn estimateHistoryTokens(history: []const llm.Message) u32 {
                 .tool_use => |tu| total += 32 + @as(u32, @intCast(compaction.jsonValueSize(tu.input) / 4)),
                 .tool_result => |tr| total += estimateTextTokens(tr.content),
                 .thinking => {},
+                // 图片按尺寸估（没有尺寸按一张 1568px 边长图的平面值）。
+                .image => |img| total += img.estimateTokens(),
             }
         }
     }

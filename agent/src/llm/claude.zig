@@ -374,6 +374,13 @@ pub const ClaudeProvider = struct {
                             }
                             try writer.writeAll("}");
                         },
+                        .image => |img| {
+                            try writer.writeAll("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":");
+                            try message.writeJsonString(writer, img.media_type.mimeType());
+                            try writer.writeAll(",\"data\":\"");
+                            try provider.writeBase64(writer, self.allocator, img.data);
+                            try writer.writeAll("\"}}");
+                        },
                         .thinking => |t| {
                             // Claude supports thinking blocks natively
                             try writer.writeAll("{\"type\":\"thinking\",\"thinking\":");
@@ -735,4 +742,28 @@ test "Claude buildRequestBody sends tool declarations" {
     defer std.testing.allocator.free(body);
 
     try std.testing.expect(std.mem.indexOf(u8, body, "\"tools\":[{\"name\":\"FileRead\",\"description\":\"Read a file\",\"input_schema\":{\"type\":\"object\"") != null);
+}
+
+test "Claude wire: an image block is a base64 source (2026-12-16)" {
+    const config = ClaudeConfig{ .api_key = "test-key", .model = "claude-sonnet-4-6" };
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = ClaudeProvider.init(std.testing.allocator, io_state.io(), config);
+    defer p.deinit();
+    const msgs = [_]provider.Message{
+        .{ .role = .user, .content = &.{ .{ .text = "what is this?" }, .{ .image = .{ .media_type = .jpeg, .data = "abc", .source = "shot.jpg" } } }, .timestamp = 0 },
+    };
+    const body = try p.buildRequestBody(&msgs, .{}, false);
+    defer std.testing.allocator.free(body);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), body, .{});
+    const content = parsed.object.get("messages").?.array.items[0].object.get("content").?.array;
+    try std.testing.expectEqualStrings("what is this?", content.items[0].object.get("text").?.string);
+    const img = content.items[1];
+    try std.testing.expectEqualStrings("image", img.object.get("type").?.string);
+    const src = img.object.get("source").?;
+    try std.testing.expectEqualStrings("base64", src.object.get("type").?.string);
+    try std.testing.expectEqualStrings("image/jpeg", src.object.get("media_type").?.string);
+    try std.testing.expectEqualStrings("YWJj", src.object.get("data").?.string);
 }

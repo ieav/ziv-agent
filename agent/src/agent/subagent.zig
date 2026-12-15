@@ -468,6 +468,8 @@ fn historyBytes(messages: []const llm.Message) usize {
             .thinking => |t| n += t.len,
             .tool_result => |tr| n += tr.content.len,
             .tool_use => |tu| n += compaction.jsonValueSize(tu.input),
+            // 字节≈token/3 的口径：图片按估算 token 折成字节。
+            .image => |img| n += @as(usize, img.estimateTokens()) * 3,
         };
     }
     return n;

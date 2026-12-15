@@ -16,6 +16,81 @@ pub const ContentBlock = union(enum) {
     tool_use: ToolUseBlock,
     tool_result: ToolResultBlock,
     thinking: []const u8,
+    /// 用户附的图（2026-12-16，TODO P63）：`@图` / 粘贴 / FileRead 读到的图片。
+    /// 只出现在 user 消息里（tool_result 的兄弟块，或提问的兄弟块）；`data` 是
+    /// 预处理后的字节（alloc 持有，freeMessage 释放）。
+    image: ImageBlock,
+};
+
+/// 图片的媒体类型（预处理后统一是 jpeg；原始小图可能原样保留）。
+pub const ImageMediaType = enum {
+    png,
+    jpeg,
+    gif,
+    webp,
+
+    pub fn mimeType(self: ImageMediaType) []const u8 {
+        return switch (self) {
+            .png => "image/png",
+            .jpeg => "image/jpeg",
+            .gif => "image/gif",
+            .webp => "image/webp",
+        };
+    }
+
+    pub fn fileExt(self: ImageMediaType) []const u8 {
+        return switch (self) {
+            .png => "png",
+            .jpeg => "jpg",
+            .gif => "gif",
+            .webp => "webp",
+        };
+    }
+
+    /// 按文件后缀猜；不认识 → null。
+    pub fn fromPath(path: []const u8) ?ImageMediaType {
+        const lower_tail = blk: {
+            const n = @min(path.len, 6);
+            var buf: [6]u8 = undefined;
+            for (path[path.len - n ..], 0..) |c, i| buf[i] = std.ascii.toLower(c);
+            break :blk buf[0..n];
+        };
+        if (std.mem.endsWith(u8, lower_tail, ".png")) return .png;
+        if (std.mem.endsWith(u8, lower_tail, ".jpg") or std.mem.endsWith(u8, lower_tail, ".jpeg")) return .jpeg;
+        if (std.mem.endsWith(u8, lower_tail, ".gif")) return .gif;
+        if (std.mem.endsWith(u8, lower_tail, ".webp")) return .webp;
+        return null;
+    }
+};
+
+/// 把字节按标准 base64 写进 writer（用完即释放的临时缓冲）。
+pub fn writeBase64(writer: anytype, alloc: std.mem.Allocator, data: []const u8) !void {
+    const enc = std.base64.standard.Encoder;
+    const buf = try alloc.alloc(u8, enc.calcSize(data.len));
+    defer alloc.free(buf);
+    _ = enc.encode(buf, data);
+    try writer.writeAll(buf);
+}
+
+pub const ImageBlock = struct {
+    media_type: ImageMediaType,
+    /// 原始字节（alloc 持有）。
+    data: []const u8,
+    /// 预处理后的尺寸；0 = 未知（没解码过）。
+    width: u32 = 0,
+    height: u32 = 0,
+    /// 来源说明（文件名 / "clipboard"），只给人看；alloc 持有，可空串。
+    source: []const u8 = "",
+
+    /// 粗估 token：Anthropic 按 w×h/750，OpenAI 按瓦片 ≈ 85–1,100+；没有尺寸时
+    /// 按一张 1568px 边长图的平面值算。压缩梯子与子代理预算用同一个数。
+    pub fn estimateTokens(self: ImageBlock) u32 {
+        if (self.width > 0 and self.height > 0) {
+            const px: u64 = @as(u64, self.width) * self.height;
+            return @intCast(@max(@as(u64, 300), px / 750));
+        }
+        return 1_500;
+    }
 };
 
 pub const ToolUseBlock = struct {

@@ -265,6 +265,8 @@ pub fn renderTranscript(alloc: std.mem.Allocator, messages: []const provider.Mes
                     const tag: []const u8 = if (tr.is_error) "tool error" else "tool result";
                     try pw.print("[{s}] {s}\n", .{ tag, tr.content });
                 },
+                // 摘要请求不带图：转录里留一行说明，让模型知道这里有过图。
+                .image => |img| try pw.print("[{s}] [image{s}{s}]\n", .{ label, if (img.source.len > 0) ": " else "", img.source }),
             }
         }
     }

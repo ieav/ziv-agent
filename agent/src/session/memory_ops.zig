@@ -160,6 +160,8 @@ fn renderExtractionTranscript(alloc: std.mem.Allocator, messages: []const llm.Me
                 // 出现，提取会把它当成用户说过的话。
                 .text => |t| if (msg.role == .user and compaction.isSummaryText(t)) continue else try pw.print("[{s}] {s}\n", .{ label, t }),
                 .thinking => {},
+                // 图片不进提取转录：只留一行说明（提取模型不看图）。
+                .image => |img| try pw.print("[{s}] [image{s}{s}]\n", .{ label, if (img.source.len > 0) ": " else "", img.source }),
                 .tool_use => |tu| {
                     const input_json = std.json.Stringify.valueAlloc(alloc, tu.input, .{}) catch "{}";
                     defer alloc.free(input_json);
