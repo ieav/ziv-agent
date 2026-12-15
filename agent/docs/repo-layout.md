@@ -11,7 +11,7 @@
 | 路径 | 说明 | git |
 |---|---|---|
 | `src/` | Zig 源码主体（子模块见下表） | 跟踪 |
-| `deps/` | vendored C 依赖源码：`sqlite3`（存储底座）、`sqlite_vec`（向量检索，语义去重/KNN）、`tree-sitter`（语法解析）、`utf8proc`（Unicode 显示宽表） | 跟踪 |
+| `deps/` | vendored C 依赖源码：`sqlite3`（存储底座）、`sqlite_vec`（向量检索，语义去重/KNN）、`tree-sitter`（语法解析）、`utf8proc`（Unicode 显示宽表）、`stb`（图片解码 / JPEG 编码，2026-12-16；`stb_ziv.h/.c` 是 ziv 的最小门面，Zig 侧走 translate-c，见其 README） | 跟踪 |
 | `build.zig` / `build.zig.zon` | 构建脚本 + 依赖清单（`minimum_zig_version` 与 USAGE §1 的 Zig 版本同口径） | 跟踪 |
 | `zig-out/` | `zig build` 输出：`bin/ziv`（本地开发/pty 测试用的二进制）、`ziv.exe`+`ziv.pdb`（Windows 交叉产物） | 忽略（2026-12-01 起无例外：首提交遗留的 `bin/zage` 已取消跟踪） |
 | `.zig-cache/` | Zig 构建缓存，可随时删（代价是全量重建） | 忽略 |
@@ -76,6 +76,6 @@
 | `checkpoint/` | 文件历史 file_history、操作日志 op_log、回滚 rollback |
 | `task/` | 并发基建：mpsc 队列、事件总线 event_bus、cron；**线程池 thread_pool 已退役**（二进制零符号，工具批次改用按批 `std.Thread.spawn`） |
 | `math/` | 数学原语：π 环形缓冲、e 增长/sigmoid、φ 浓缩（Fibonacci 哈希 / 黄金分割搜索）——设计三件套的落点 |
-| `util/` | 基础设施：termio（终端模式）、lineinput（输入区/region）、menu、cleanup、zivroot（锚点）、env、http_body（HTTP 响应体按协商编码解压后读取——`llm` 非流式、`/config` 模型列表、远程 MCP 共用）、diff… |
+| `util/` | 基础设施：termio（终端模式）、lineinput（输入区/region）、menu、cleanup、zivroot（锚点）、env、http_body（HTTP 响应体按协商编码解压后读取——`llm` 非流式、`/config` 模型列表、远程 MCP 共用）、`image_prep`（图片预处理：stb 解码 → 铺白 → 长边 1568 → JPEG，2026-12-16）、`clipboard`（Ctrl+V 读系统剪贴板里的图，macOS osascript）、diff… |
 | `tests/` | e2e + 集成测试 |
 | `config.zig` / `system_prompt.zig` | 配置三层加载/保存（用户 → 项目 → 本地）+ 系统提示词与输出风格 |

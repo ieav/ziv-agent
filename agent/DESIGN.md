@@ -51,7 +51,7 @@
 
 | 功能审查修复批（2026-12-15，TODO P61）：15 项对使用有明显影响的问题——WebFetch 的域名解析（自 SSRF 闸加入起对所有域名失效）、Grep 不再走只含已读文件的代码索引、工具跑完后的 Esc 撤回整回合（此前留下没有结果的工具调用、重发 400）、压缩切点不拆散工具调用、裸 `git` 不崩、子代理派发时现读模型 / Key / 规则、`ScheduleWakeup` 真的等到点、MCP 调用带超时 / Esc 取消 / 自动重连、后台任务大输出不丢日志也不被杀、配置各归各层 + 三层规则 / 钩子合并、权限判定按词 + auto 模式破坏性命令两步口径 + 拒绝原因回给模型、回滚点按批次且文件与对话同步、被截断的工具调用不执行、FileRead 分页流式化、Grep 如实报错、MCP HTTP 按 id 选回复 + mcp.json 的 `args` / `env` / `headers` / `timeout_ms` | TODO P61；单测 691 pass / 5 skip（696）；pty 82/82（S10 改契约、新增 S79–S82） |
 | 三档收口批（2026-12-15，TODO P62）：Ollama 后端六处（工具调用 id 进程内唯一——每响应从 0 重编让第二轮起的 `tool_result` 张冠李戴；请求带 `num_ctx` = 有效窗口；非流式解 gzip；`stream` 显式写——Ollama 默认 true，非流式路径此前全部失败；`done` 行上的 `tool_calls` 读得到——流式下的工具调用此前从未执行；首字节 180s 下限），对真服务器（0.40.17）验过两轮工具调用、网关 408/502/503/504 进 2/4/8s 自动重试梯子、按 `a` 对破坏性命令只放行精确的这一条且提示行写明规则、记忆三处边角（`.reply` 被别的窗口收走不计振 / 向量重建整张写完才标记 + 缺行兜底补建 / 被弃提取线程在跑时不刷新清单） | TODO P62；单测 699 pass / 7 skip（706）；pty 89/89（新增 S88、S89） |
-| 图片输入（2026-12-16，TODO P63）：`ContentBlock.image` + 三后端线格式（Claude base64 / OpenAI 兼容 image_url data URL / Ollama images[]）、预处理（stb 解码 + 面积平均降采样，长边 1568、JPEG q85、透明底铺白）、三个入口（`@图` / Ctrl+V 剪贴板 / FileRead 读图——图作为提问或工具结果的兄弟块）、模型能力三态 + 网关 400 去图重发、存档往返；摘要与记忆提取不带图 | TODO P63；单测 712 pass / 7 skip（719）；pty 91/91（新增 S90、S92）；真机 GLM-5.4 三入口各验一次 |
+| 图片输入（2026-12-16，TODO P63）：`ContentBlock.image` + 三后端线格式（Claude base64 / OpenAI 兼容 image_url data URL / Ollama images[]）、预处理（stb 解码 + 面积平均降采样，长边 1568、JPEG q85、透明底铺白）、三个入口（`@图` / Ctrl+V 剪贴板 / FileRead 读图——图作为提问或工具结果的兄弟块）、模型能力三态 + 网关 400 去图重发、存档往返；摘要与记忆提取不带图 | TODO P63；单测 714 pass / 7 skip（721）；pty 91/91（新增 S90、S92；审查修后全量 90/91，S70 偶发、单跑 2/2）；真机 GLM-5.4 三入口各验一次 |
 **v3 原表（承诺兑现核对，保持不变）：**
 
 | 设计章节 | 承诺 | 现状 |
@@ -1370,6 +1370,22 @@ pub const Settings = struct {
 - Ollama → 无需 key
 
 ---
+
+### 图片输入（多模态，2026-12-16）
+
+**数据模型**：`ContentBlock` 多一种 `image`（`ImageBlock`：媒体类型 / 字节 / 尺寸 / 来源说明）。图只出现在 **user 消息**里，永远是某个兄弟块的附属：提问的兄弟块（`@图`、Ctrl+V）或 tool_result 的兄弟块（FileRead 读图）。token 估算按尺寸（w×h/750，无尺寸按 1,500）——压缩梯子和子代理预算用同一个数。
+
+**所有权**：字节由预处理产出、alloc 持有；入史后随消息归 history（`freeMessage` 认 image）；子代理把字节登记进 `owned` 随 run 释放；`/run` 不入史的结果立刻释放。存档把 base64 放进 `content_json`，`/resume` 读回，坏 base64 降级成一行占位。
+
+**线格式**（三个后端各自手写）：Claude `{type:"image", source:{type:"base64"}}`；OpenAI 兼容 `image_url` 的 data URL——带图的 user 消息 content 必须是数组（text + image_url），只有图没有文字时 text 给 `[image]` 占位；Ollama 消息级 `images[]`。Claude 要求 tool_result 在 user 消息最前、图在后；OpenAI 的 tool 消息后接带图 user 消息——"tool_result + 兄弟图"这一个形状对两家都合法。
+
+**预处理**（`util/image_prep.zig`）：stb 解码（像素上限 8000×8000、源文件 10 MB）→ 透明底铺白 → 长边压到 1568（自己的面积平均降采样，只缩不放）→ JPEG q85。不再往小压：GLM-5.4 实测 64px 的图会看错、256px 以上稳定。
+
+**能力判定与兜底**：`provider.imageSupport` 三态——Claude 全系 yes；OpenAI 兼容 / Ollama 按模型名（glm-5.4、glm-4.xv、gpt-4o/4.1/5、`-vl`、vision、llava、gemma3…→ yes；qwen3-coder、qwen2.5-coder、codegeex、gemma2…→ no；其余 unknown = 试一次）。`.no` 时三个入口都当场提示。unknown 的模型带着图请求被网关 400 → 去掉历史里所有的图、同回合按文字重发一次、本会话此后不再附图（`images_rejected`）。
+
+**不带图的地方**：压缩摘要请求、记忆提取、转录、trace 都不带图字节（留 `[image: 来源]` 一行）；保留块里的图随消息保留。压缩切点与配对修复把 `tool_result + image` 当作一条结果消息（否则带图的消息会重新制造孤儿 tool_result——2026-12-16 审查修）。
+
+**入口**：`@图`（`at_ref.renderRefsEx`，与 `@文件` 同一语法）· Ctrl+V（`util/clipboard.zig`，macOS 走 osascript 读 `«data PNGf…»` 的 hex，5s 看门狗）· FileRead（`ToolResult.images` → `finishToolCall` 追加兄弟块，子代理同样）。
 
 ## 七、权限系统架构
 
