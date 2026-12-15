@@ -2417,7 +2417,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     } else {
                         _ = live_llm_neterrs.fetchAdd(1, .monotonic); // 监控的网络规则（超时 / 连接被拒 / 被重置）
                     }
-                    const max_retries: usize = if (account_limited) error_recovery.ACCOUNT_LIMIT_WAITS_MS.len else error_recovery.MAX_AUTO_RETRIES;
+                    const max_retries: usize = if (account_limited)
+                        error_recovery.ACCOUNT_LIMIT_WAITS_MS.len
+                    else if (err == error.GatewayOverloaded)
+                        error_recovery.GATEWAY_WAITS_MS.len
+                    else
+                        error_recovery.MAX_AUTO_RETRIES;
                     std.Io.Writer.print(ow, "\x1b[2m  [{s} — 退避 {d}s 后自动重试 {d}/{d}…]\x1b[0m\n", .{ plan.reason, plan.ms / 1000, auto_fix_retries, max_retries }) catch {};
                     try std.Io.File.Writer.flush(&file_writer);
                     var wb: [96]u8 = undefined;

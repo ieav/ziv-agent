@@ -3325,6 +3325,9 @@ class _ScriptedGateway:
                 if mock.mode == "limit_once" and mock.limited < 1:
                     mock.limited += 1
                     return self._error(429, {"error": {"code": "1302", "message": "您的账户已达到速率限制，请您控制请求频率"}})
+                if mock.mode == "overload_once" and mock.limited < 1:
+                    mock.limited += 1  # S88：网关重启中的 503，之后正常
+                    return self._error(503, {"error": {"message": "upstream unavailable"}})
                 streaming = bool(body.get("stream"))
                 if mock.mode == "inband_error" and streaming:
                     mock.steps += 1
@@ -6480,6 +6483,35 @@ def s87_esc_interrupts_run():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s88_gateway_5xx_retries():
+    """网关 5xx 自动重试（2026-12-15）：502/503/504/408 进自动重试梯子（2/4/8s），
+    此前一次 503 就把整回合打断。mock 第一次回 503、之后正常：回合自动完成，
+    并打印退避提示。"""
+    mock = _ScriptedGateway("overload_once")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            mock.mode = "overload_once"
+            mock.limited = 0
+            mock.steps = 0
+            z.send("ping\r")
+            out = z.read_until_seen("完成", 30)
+            z.drain(0.5)
+            if "网关 5xx — 退避 2s 后自动重试 1/3" not in out:
+                raise Fail("no 5xx retry notice: " + out[-500:])
+            if "API Error" in out:
+                raise Fail("the turn ended with an API error despite the retry: " + out[-500:])
+            if len(mock.bodies) < 2:
+                raise Fail(f"the request was not retried ({len(mock.bodies)} request(s))")
+            quit_and_wait(z)
+            return "gateway 503 → backed off 2s, retried, turn completed ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -6568,6 +6600,7 @@ SCENARIOS = [
     ("S85 Esc during a dispatch cancels the in-flight subagents", s85_esc_cancels_dispatch),
     ("S86 headless auto mode: destructive commands are denied without waiting", s86_headless_destructive_denied),
     ("S87 Esc interrupts a tool started by /run", s87_esc_interrupts_run),
+    ("S88 gateway 503 is retried with backoff instead of ending the turn", s88_gateway_5xx_retries),
 ]
 
 

@@ -288,6 +288,11 @@ pub const ProviderError = error{
     AuthFailed,
     ContextOverflow,
     InvalidRequest,
+    /// 网关过载 / 重启中的瞬时失败（408 / 502 / 503 / 504，2026-12-15）：
+    /// 请求本身没问题，等一会儿再发通常就好——进自动重试梯子（见
+    /// turn/error_recovery.GATEWAY_WAITS_MS）。500 不算：Ollama 的 500 多是
+    /// 模型本身的问题（找不到模型、显存不够），重试无用。
+    GatewayOverloaded,
     ServerError,
     Unknown,
 };
@@ -511,13 +516,34 @@ pub fn failRequest(alloc: std.mem.Allocator, tag: []const u8, response: anytype)
         setErrorDetail("{s}: status={d} {s}", .{ tag, status, flat[0..n] });
     }
 
+    return errorForStatus(status, body);
+}
+
+/// HTTP 状态码 → 错误（纯函数，三个后端共用）。`body` 只用来认 400 的
+/// 「上下文超限」——补救办法与普通 400 不同。
+pub fn errorForStatus(status: u16, body: []const u8) ProviderError {
     if (status == 400 and isContextOverflowBody(body)) return error.ContextOverflow;
     return switch (status) {
         401, 403 => error.AuthFailed,
+        408, 502, 503, 504 => error.GatewayOverloaded,
         429 => error.RateLimit,
         400, 404, 422 => error.InvalidRequest,
         else => error.ServerError,
     };
+}
+
+test "errorForStatus: 408/502/503/504 are transient gateway errors, 500 is not (2026-12-15)" {
+    try std.testing.expectEqual(@as(ProviderError, error.GatewayOverloaded), errorForStatus(502, ""));
+    try std.testing.expectEqual(@as(ProviderError, error.GatewayOverloaded), errorForStatus(503, ""));
+    try std.testing.expectEqual(@as(ProviderError, error.GatewayOverloaded), errorForStatus(504, ""));
+    try std.testing.expectEqual(@as(ProviderError, error.GatewayOverloaded), errorForStatus(408, ""));
+    try std.testing.expectEqual(@as(ProviderError, error.ServerError), errorForStatus(500, ""));
+    try std.testing.expectEqual(@as(ProviderError, error.ServerError), errorForStatus(501, ""));
+    try std.testing.expectEqual(@as(ProviderError, error.RateLimit), errorForStatus(429, ""));
+    try std.testing.expectEqual(@as(ProviderError, error.AuthFailed), errorForStatus(401, ""));
+    try std.testing.expectEqual(@as(ProviderError, error.InvalidRequest), errorForStatus(404, ""));
+    try std.testing.expectEqual(@as(ProviderError, error.ContextOverflow), errorForStatus(400, "This model's maximum context length is 8192 tokens"));
+    try std.testing.expectEqual(@as(ProviderError, error.InvalidRequest), errorForStatus(400, "bad request"));
 }
 
 /// Heuristic: does a 400 body say the input no longer fits the model's

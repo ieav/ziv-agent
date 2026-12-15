@@ -28,8 +28,17 @@ pub const Backoff = struct {
 /// how long to wait. `retries_used` counts THIS turn's auto retries so far
 /// (exponential: 1s, 2s). Returns null when auto-fix is off, the budget is
 /// spent, or the error is not transient (selector territory).
+/// 网关过载 / 重启中（408 / 502 / 503 / 504）的梯子（2026-12-15）：网关重启
+/// 通常要几秒到十几秒，1s/2s 的通用梯子等不到它回来——给 2/4/8s 共 3 次。
+/// 等待期间 Esc 可取消（与 429 同一条 waitInterruptible）。
+pub const GATEWAY_WAITS_MS: [3]u32 = .{ 2_000, 4_000, 8_000 };
+
 pub fn backoffPlan(err: anyerror, auto_fix_on: bool, retries_used: u8) ?Backoff {
     if (!auto_fix_on) return null;
+    if (err == error.GatewayOverloaded) {
+        if (retries_used >= GATEWAY_WAITS_MS.len) return null;
+        return .{ .ms = GATEWAY_WAITS_MS[retries_used], .reason = "网关 5xx" };
+    }
     if (retries_used >= MAX_AUTO_RETRIES) return null;
     const reason: []const u8 = switch (err) {
         error.RateLimit => "429 限流",
@@ -121,6 +130,14 @@ test "backoffPlan: transient errors back off exponentially, others don't" {
     try std.testing.expect(backoffPlan(error.EscCancelled, true, 0) == null);
     // Connection-class errors count as transient.
     try std.testing.expect(backoffPlan(error.ConnectionRefused, true, 0) != null);
+    // 网关 5xx：自己的 2/4/8s 梯子，3 次后用尽；关掉 auto-fix 不重试。
+    try std.testing.expectEqual(@as(u32, 2000), backoffPlan(error.GatewayOverloaded, true, 0).?.ms);
+    try std.testing.expectEqual(@as(u32, 4000), backoffPlan(error.GatewayOverloaded, true, 1).?.ms);
+    try std.testing.expectEqual(@as(u32, 8000), backoffPlan(error.GatewayOverloaded, true, 2).?.ms);
+    try std.testing.expect(backoffPlan(error.GatewayOverloaded, true, 3) == null);
+    try std.testing.expect(backoffPlan(error.GatewayOverloaded, false, 0) == null);
+    // 500 不是瞬时错误：不重试。
+    try std.testing.expect(backoffPlan(error.ServerError, true, 0) == null);
 }
 
 test "selectorEligible excludes deliberate cancels and config problems" {
