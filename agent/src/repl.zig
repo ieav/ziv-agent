@@ -131,6 +131,45 @@ var takeback_rewound = false;
 // ── Ctrl+V 粘贴的图（2026-12-16，TODO P63）──────────────────────────────
 /// 粘进来、还没随提问入史的图。提交时并入提问消息；命令行（/ 开头）提交时丢弃。
 var pasted_images: std.ArrayList(llm.provider.ImageBlock) = .empty;
+/// 网关 400 过一次带图的请求：本会话此后不再附图（provider.imageSupport 判不出
+/// 的模型靠这条兜底）。
+var images_rejected = false;
+
+/// 历史里有没有图（最近的消息里）。
+fn historyHasImages(history: *std.ArrayList(llm.Message)) bool {
+    for (history.items) |msg| {
+        for (msg.content) |b| if (b == .image) return true;
+    }
+    return false;
+}
+
+/// 去掉历史里所有的图：图所在的 user 消息若只剩图，换成一行说明；否则只摘图。
+/// 返回摘了几张。所有权：图字节在这里释放。
+fn stripImagesFromHistory(alloc: std.mem.Allocator, history: *std.ArrayList(llm.Message)) usize {
+    var stripped: usize = 0;
+    for (history.items) |*msg| {
+        var n_img: usize = 0;
+        for (msg.content) |b| if (b == .image) {
+            n_img += 1;
+        };
+        if (n_img == 0) continue;
+        stripped += n_img;
+        const kept = alloc.alloc(llm.ContentBlock, msg.content.len - n_img) catch continue;
+        var k: usize = 0;
+        for (msg.content) |b| {
+            if (b == .image) {
+                alloc.free(b.image.data);
+                if (b.image.source.len > 0) alloc.free(b.image.source);
+                continue;
+            }
+            kept[k] = b;
+            k += 1;
+        }
+        alloc.free(@constCast(msg.content));
+        msg.content = kept;
+    }
+    return stripped;
+}
 const PasteCtx = struct {
     switcher: *ModelSwitcher,
     io: std.Io,
@@ -152,7 +191,7 @@ fn pastedFreeAll() void {
 /// Ctrl+V 的回调（lineinput）：读剪贴板 → 预处理 → 存进 pasted_images → 返回占位文本。
 fn onPasteImage() ?[]const u8 {
     const c = paste_ctx orelse return null;
-    if (c.switcher.imageSupport() == .no) {
+    if (images_rejected or c.switcher.imageSupport() == .no) {
         lineinput.regionPrintLine(c.w, "\x1b[2m[当前模型不支持图片，未附图——/model 换多模态模型]\x1b[0m");
         return null;
     }
@@ -1866,7 +1905,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // 图片 ref（2026-12-16，TODO P63）：解码压缩成 JPEG，作为提问消息的
             // 兄弟块入史（OpenAI 兼容格式要求图与文字在同一条 user 消息里）。
             var prompt_images: []llm.provider.ImageBlock = &.{};
-            if (at_ref.renderRefsEx(allocator, io, input, switcher.imageSupport() != .no)) |rendered_in| {
+            if (at_ref.renderRefsEx(allocator, io, input, !images_rejected and switcher.imageSupport() != .no)) |rendered_in| {
                 var rendered = rendered_in;
                 defer rendered.deinit(allocator);
                 if (rendered.text) |frame| {
@@ -1879,6 +1918,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         .content = fb,
                         .timestamp = ref_frame_at,
                     });
+                    rendered.text = null; // 所有权已移交 history，下面的 deinit 不许再释放
                 }
                 for (rendered.notes) |n| {
                     std.Io.Writer.print(ow, "\x1b[2m  [附图] {s}\x1b[0m\n", .{n}) catch {};
@@ -2534,6 +2574,15 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     }
                     continue;
                 }
+                // 带图的请求被网关 400（2026-12-16，TODO P63）：模型 / 网关不收图——去掉历史里
+                // 的图（留一行说明），记住"这个会话不收图"，同一回合重发一次。
+                if (err == error.InvalidRequest and !images_rejected and historyHasImages(&history)) {
+                    images_rejected = true;
+                    const stripped = stripImagesFromHistory(allocator, &history);
+                    std.Io.Writer.print(ow, "  \x1b[2m[网关拒绝了带图的请求（400）——已去掉 {d} 张图按纯文字重发；本会话不再附图，换多模态模型后新会话生效]\x1b[0m\n", .{stripped}) catch {};
+                    try std.Io.File.Writer.flush(&file_writer);
+                    continue;
+                }
                 lineinput.regionEnd(w);
                 if (err == error.RateLimit) {
                     _ = live_llm_429s.fetchAdd(1, .monotonic); // monitor: real-429 evidence
@@ -3135,7 +3184,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // previous Esc would silently no-op every tool in this one.
                 cancel_mod.toolBatchReset();
                 // 工具附图的开关（FileRead 读图片）：按当前模型每批次前设置。
-                image_prep.setModelAcceptsImages(switcher.imageSupport() != .no);
+                image_prep.setModelAcceptsImages(!images_rejected and switcher.imageSupport() != .no);
                 const th = if (has_interactive) null else std.Thread.spawn(.{}, ToolJob.run, .{ &tool_job, batches, allocator, io, reg.definitions() }) catch null;
                 {
                     if (th) |t| {

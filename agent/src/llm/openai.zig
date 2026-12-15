@@ -439,8 +439,9 @@ pub const OpenAIProvider = struct {
             try message.writeJsonString(writer, role_str);
             if (n_images > 0 and msg.role == .user) {
                 // 带图的 user 消息：content 必须是数组（text + image_url）。
+                // 只有图没有文字：text 块给一行占位（部分网关不接受空字符串的 text 块）。
                 try writer.writeAll(",\"content\":[{\"type\":\"text\",\"text\":");
-                try message.writeJsonString(writer, content_buf.items);
+                try message.writeJsonString(writer, if (content_buf.items.len > 0) content_buf.items else "[image]");
                 try writer.writeAll("}");
                 for (msg.content) |block| {
                     if (block != .image) continue;

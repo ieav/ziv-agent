@@ -521,6 +521,9 @@ pub fn encodeMessage(alloc: std.mem.Allocator, msg: llm.Message) ![]u8 {
             },
         }
     }
+    defer for (blocks.items) |wb| {
+        if (wb.b64) |b| alloc.free(b); // 图的 base64 只是编码用的临时副本
+    };
     const wire = WireMessage{ .blocks = blocks.items };
     return std.json.Stringify.valueAlloc(alloc, wire, .{ .emit_null_optional_fields = false });
 }
@@ -703,6 +706,30 @@ test "session roundtrip: flush all four block kinds, resume loadMessages" {
     // non-null (every clean exit used to surface as "未正常退出").
     try std.testing.expect(list[0].ended_at != null);
     try std.testing.expectEqualStrings("gpt-test", list[0].model);
+}
+
+test "session store: an image block survives encode → decode (2026-12-16)" {
+    const alloc = std.testing.allocator;
+    const msg = llm.Message{
+        .role = .user,
+        .content = &.{ .{ .text = "look" }, .{ .image = .{ .media_type = .jpeg, .data = "abc", .width = 10, .height = 20, .source = "shot.png" } } },
+        .timestamp = 7,
+    };
+    const json = try encodeMessage(alloc, msg);
+    defer alloc.free(json);
+    const back = try decodeMessage(alloc, .user, json);
+    defer freeMessage(back, alloc);
+    try std.testing.expectEqual(@as(usize, 2), back.content.len);
+    try std.testing.expectEqualStrings("look", back.content[0].text);
+    try std.testing.expectEqual(llm.provider.ImageMediaType.jpeg, back.content[1].image.media_type);
+    try std.testing.expectEqualStrings("abc", back.content[1].image.data);
+    try std.testing.expectEqual(@as(u32, 10), back.content[1].image.width);
+    try std.testing.expectEqualStrings("shot.png", back.content[1].image.source);
+    // 坏 base64：降级成一行占位，不让整个 /resume 失败。
+    const broken = "{\"blocks\":[{\"t\":\"image\",\"mt\":\"image/png\",\"b64\":\"!!!\"}]}";
+    const bk = try decodeMessage(alloc, .user, broken);
+    defer freeMessage(bk, alloc);
+    try std.testing.expectEqualStrings("[image: undecodable]", bk.content[0].text);
 }
 
 test "crash signal: unflushed exit leaves ended_at NULL for recovery" {

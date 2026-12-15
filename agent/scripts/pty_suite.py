@@ -3309,9 +3309,11 @@ class _ScriptedGateway:
 
             def do_POST(self):
                 n = int(self.headers.get("Content-Length", 0))
-                body = _json.loads(self.rfile.read(n)) if n else {}
+                raw = self.rfile.read(n)
+                body = _json.loads(raw) if n else {}
                 mock.bodies.append(body)
                 mock.request_times.append(_time.time())
+                self._raw = raw
                 messages = body.get("messages") or []
                 last_role = messages[-1].get("role") if messages else None
                 if mock.mode == "reject_effort" and "reasoning_effort" in body:
@@ -3325,6 +3327,9 @@ class _ScriptedGateway:
                 if mock.mode == "limit_once" and mock.limited < 1:
                     mock.limited += 1
                     return self._error(429, {"error": {"code": "1302", "message": "您的账户已达到速率限制，请您控制请求频率"}})
+                if mock.mode == "image_reject_once" and mock.limited < 1 and b"image_url" in self._raw:
+                    mock.limited += 1  # S90：网关不收图 → 400，ziv 去掉图重发
+                    return self._error(400, {"error": {"message": "image_url is not supported by this model"}})
                 if mock.mode == "overload_once" and mock.limited < 1:
                     mock.limited += 1  # S88：网关重启中的 503，之后正常
                     return self._error(503, {"error": {"message": "upstream unavailable"}})
@@ -6579,6 +6584,123 @@ def s89_always_allow_exact_for_destructive():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def _make_png(path, w, h, rgb):
+    """手搓一张 PNG（存储块 deflate），给图片场景当夹具。"""
+    import zlib, struct
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def s90_at_image_goes_to_the_model_and_400_strips():
+    """`@图片`（2026-12-16，TODO P63）：① 请求里带 image_url（base64 JPEG），提示符下打
+    [附图] 行；② 网关对带图请求回 400 → ziv 去掉图按文字重发一次、打提示，本会话不再附图。"""
+    import json as _json
+    mock = _ScriptedGateway("script")
+    mock.script = []
+    d, z = _effort_session(mock)
+    try:
+        try:
+            _make_png(os.path.join(d, "shot.png"), 300, 200, (200, 40, 40))
+            z.wait_prompt()
+            mock.mode = "script"
+            mock.steps = 0
+            mock.bodies.clear()
+            z.clear_buf()
+            z.send("describe @shot.png\r")
+            out = z.read_until_seen("完成", 20)
+            out += z.drain(0.5)
+            if "[附图] shot.png" not in out:
+                raise Fail("no [附图] line: " + out[-400:])
+            req = _json.dumps(mock.bodies[0], ensure_ascii=False)
+            if '"image_url"' not in req or "data:image/jpeg;base64," not in req:
+                raise Fail("the request carried no image_url: " + req[:300])
+            if "已附带（300×200" not in req:
+                raise Fail("the reminder frame does not announce the image: " + req[-500:])
+            # ② 网关不收图：400 → 去图重发 → 完成；本会话再 @图 只标注跳过
+            mock.mode = "image_reject_once"
+            mock.limited = 0
+            mock.steps = 0
+            mock.bodies.clear()
+            _settle(z, 0.4)
+            z.clear_buf()
+            z.send("describe @shot.png again\r")
+            out = z.read_until_seen("完成", 20)
+            out += z.drain(0.5)
+            if "网关拒绝了带图的请求" not in out:
+                raise Fail("no strip-and-retry notice: " + out[-500:])
+            if len(mock.bodies) < 2 or '"image_url"' in _json.dumps(mock.bodies[1], ensure_ascii=False):
+                raise Fail("the retry still carried the image (or never happened)")
+            if "API Error" in out:
+                raise Fail("the turn ended with an API error")
+            mock.mode = "script"
+            mock.steps = 0
+            mock.bodies.clear()
+            _settle(z, 0.4)
+            z.clear_buf()
+            z.send("and again @shot.png\r")
+            z.read_until_seen("完成", 20)
+            z.drain(0.5)
+            if mock.bodies and '"image_url"' in _json.dumps(mock.bodies[0], ensure_ascii=False):
+                raise Fail("images were attached again after the gateway rejected them")
+            if "当前模型不支持图片" not in _json.dumps(mock.bodies[0], ensure_ascii=False):
+                raise Fail("the skip line is missing from the reminder")
+            quit_and_wait(z)
+            return "@image → image_url on the wire; 400 → stripped and retried once ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def s92_ctrl_v_pastes_clipboard_image():
+    """Ctrl+V 粘贴剪贴板里的图（2026-12-16，TODO P63，macOS）：编辑器插 `[图 #N]`、
+    打 [附图] 行，提交后请求里带 image_url。需要 osascript（macOS 自带）；
+    会覆盖系统剪贴板。其它平台 / 无剪贴板时跳过。"""
+    import platform, subprocess as _sp, json as _json
+    if platform.system() != "Darwin":
+        return "skipped (not macOS)"
+    _make_png("/tmp/ziv_s92_clip.png", 120, 90, (40, 40, 220))
+    try:
+        r = _sp.run(["osascript", "-e", 'set the clipboard to (read (POSIX file "/tmp/ziv_s92_clip.png") as «class PNGf»)'],
+                     capture_output=True, timeout=15)
+    except Exception:
+        return "skipped (osascript unavailable)"
+    if r.returncode != 0:
+        return "skipped (clipboard unavailable)"
+    mock = _ScriptedGateway("script")
+    mock.script = []
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.send("\x16")  # Ctrl+V
+            out = z.read_until("[附图] 剪贴板 120×90", 10)
+            out += z.drain(0.5)
+            if "[图 #1]" not in out:
+                raise Fail("the editor did not get the [图 #1] token: " + out[-300:])
+            mock.mode = "script"
+            mock.steps = 0
+            mock.bodies.clear()
+            z.send("what color?\r")
+            z.read_until_seen("完成", 20)
+            z.drain(0.3)
+            if not mock.bodies or '"image_url"' not in _json.dumps(mock.bodies[0], ensure_ascii=False):
+                raise Fail("the pasted image did not reach the request")
+            if "[图 #1]" not in _json.dumps(mock.bodies[0], ensure_ascii=False):
+                raise Fail("the token text is not in the prompt")
+            quit_and_wait(z)
+            return "Ctrl+V → [图 #1] in the editor, image_url on the wire ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -6669,6 +6791,8 @@ SCENARIOS = [
     ("S87 Esc interrupts a tool started by /run", s87_esc_interrupts_run),
     ("S88 gateway 503 is retried with backoff instead of ending the turn", s88_gateway_5xx_retries),
     ("S89 always-allow for a destructive command is exact and shown in the prompt", s89_always_allow_exact_for_destructive),
+    ("S90 @image reaches the model as image_url; a 400 strips images and retries once", s90_at_image_goes_to_the_model_and_400_strips),
+    ("S92 Ctrl+V pastes a clipboard image into the prompt", s92_ctrl_v_pastes_clipboard_image),
 ]
 
 
