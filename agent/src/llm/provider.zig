@@ -658,16 +658,16 @@ pub fn imageSupport(model: []const u8, backend: anytype) ImageSupport {
     const name = std.ascii.lowerString(&buf, model);
     // 明确支持的（云端多模态 + 本地视觉模型家族）。
     const yes_marks = [_][]const u8{
-        "glm-4.5v", "glm-4.6v", "glm-4.1v", "glm-5", "gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "o3", "o4",
-        "gemini",      "-vl",           "vl:",         "vision",  "pixtral", "llava",  "minicpm-v", "moondream", "gemma3",
-        "qwen2.5-vl",  "qwen3-vl",     "qwen2.5vl",   "qwen3vl", "internvl", "cogvlm",  "florence",
+        "glm-4.5v", "glm-4.6v",  "glm-4.1v", "glm-5",    "gpt-4o",  "gpt-4.1",  "gpt-4.5",   "gpt-5",     "o3",     "o4",
+        "gemini",   "-vl",       "vl:",      "vision",   "pixtral", "llava",    "minicpm-v", "moondream", "gemma3", "qwen2.5-vl",
+        "qwen3-vl", "qwen2.5vl", "qwen3vl",  "internvl", "cogvlm",  "florence",
     };
     for (yes_marks) |m| if (std.mem.indexOf(u8, name, m) != null) return .yes;
     // 明确不支持的（本地常见纯文本家族）。
     const no_marks = [_][]const u8{
-        "qwen3-coder", "qwen2.5-coder", "codegeex",   "gemma2",  "deepseek-coder", "deepseek-r1",
-        "llama3.2",    "llama3.1",      "llama3",     "mistral", "phi-3",          "phi-4",
-        "qwen2.5",     "qwen3",         "nemotron",   "smollm",
+        "qwen3-coder", "qwen2.5-coder", "codegeex", "gemma2",  "deepseek-coder", "deepseek-r1",
+        "llama3.2",    "llama3.1",      "llama3",   "mistral", "phi-3",          "phi-4",
+        "qwen2.5",     "qwen3",         "nemotron", "smollm",
     };
     for (no_marks) |m| if (std.mem.indexOf(u8, name, m) != null) return .no;
     return .unknown;

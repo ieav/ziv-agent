@@ -17,6 +17,11 @@ pub const ToolError = error{
 pub const ToolResult = struct {
     output: []const u8,
     is_error: bool = false,
+    /// 工具产出的图（2026-12-16，TODO P63）：FileRead 读到的图片。结果消息里
+    /// tool_result 之后作为兄弟块入史；所有权随块移交 history（没入史的路径调
+    /// freeToolResultImages）。`output` 里写一行说明。
+    images: []const llm.provider.ImageBlock = &.{},
+
     /// The tool stopped BY DESIGN — timeout kill, user cancel, declined
     /// question. Still surfaced to the model (is_error semantics hold),
     /// but excluded from the error-rate signals (/diagnose, session signals): a
@@ -24,6 +29,15 @@ pub const ToolResult = struct {
     /// be diagnosed as "unstable environment" (2026-11-06).
     expected_stop: bool = false,
 };
+
+/// 释放没入史的 ToolResult.images（取消 / 失败路径）。
+pub fn freeToolResultImages(alloc: std.mem.Allocator, result: ToolResult) void {
+    for (result.images) |img| {
+        alloc.free(img.data);
+        if (img.source.len > 0) alloc.free(img.source);
+    }
+    if (result.images.len > 0) alloc.free(@constCast(result.images));
+}
 
 pub const ValidationResult = union(enum) {
     valid,

@@ -406,6 +406,12 @@ pub fn finishToolCall(
             .is_error = result.is_error,
         },
     });
+    // 工具附带的图（FileRead 读图片）：紧跟 tool_result 作为同一条 user 消息的
+    // 兄弟块——Claude 要求 tool_result 在 user 消息最前、图跟在后面；OpenAI 兼容
+    // 格式里 tool 消息后接的 user 内容数组也合法（Claude Code 用的同一绕法）。
+    // 所有权随块移交 history；切片本身按值复制过，这里释放。
+    for (result.images) |img| try result_blocks.append(alloc, .{ .image = img });
+    if (result.images.len > 0) alloc.free(@constCast(result.images));
     // 全文进操作日志并标记可取回（ToolRecall，2026-11-27 记忆修复批次 #14）：
     // 历史里只有上面那份截到 16 KiB 的副本，压缩后更只剩头部；原文在日志里
     // 一直留到会话结束。必须在下面的 free 之前记录（record 会整份复制）。

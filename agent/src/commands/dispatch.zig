@@ -930,6 +930,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             }
             // recordTool（2026-11-27）：/run 的输出同样可被 ToolRecall 取回。
             _ = ctx.log.recordTool(tool_name, result.output, run_snap_id, run_snap_id != null, ctx.history.items.len, turn_history.turnLabelAt(ctx.history.items, ctx.history.items.len), "") catch {};
+            registry.freeToolResultImages(allocator, result);
             allocator.free(result.output);
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;

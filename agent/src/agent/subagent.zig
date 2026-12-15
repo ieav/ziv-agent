@@ -429,9 +429,10 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
             }
             tool_calls += 1;
             // OOM 兜底不再用字面量：下面的 owned 清单会在 run 结束时释放它。
-            const out = executeWhitelisted(cfg, tu) catch |e| blk: {
-                break :blk alloc.print("tool error: {s}", .{@errorName(e)}) catch |oom| return oom;
+            const tr = executeWhitelistedFull(cfg, tu) catch |e| blk: {
+                break :blk registry.ToolResult{ .output = alloc.print("tool error: {s}", .{@errorName(e)}) catch |oom| return oom };
             };
+            const out = @constCast(tr.output);
             // fix #5（2026-11-15）：与主循环同一顶帽+截断标记。子代理的
             // 工具结果原先全文进历史——FileRead 一个大文件就让下一轮
             // complete() 超窗 400，整个任务失败，fail-fast 重试再原样爆
@@ -442,8 +443,16 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
             owned.append(alloc, capped) catch {}; // 留下的这份（截断后的 / 原样）：run 结束释放
             // Execute results become the next user turn (single block per
             // call keeps the OpenAI tool-message mapping trivial).
-            const rb = try ba.alloc(llm.ContentBlock, 1);
+            // 附带的图（FileRead 读图片）：tool_result 的兄弟块；字节登记进 owned
+            // 随 run 结束一起释放（历史块本身在 arena 上）。
+            const rb = try ba.alloc(llm.ContentBlock, 1 + tr.images.len);
             rb[0] = .{ .tool_result = .{ .tool_use_id = ba.dupe(u8, tu.id) catch tu.id, .content = capped } };
+            for (tr.images, 0..) |img, ii| {
+                owned.append(alloc, img.data) catch {};
+                if (img.source.len > 0) owned.append(alloc, img.source) catch {};
+                rb[1 + ii] = .{ .image = img };
+            }
+            if (tr.images.len > 0) alloc.free(@constCast(tr.images));
             try history.append(alloc, .{ .role = .user, .content = rb, .timestamp = 0 });
         }
     }
@@ -725,18 +734,26 @@ test "foldStaleResults keeps a head of each folded output and stays idempotent (
 
 /// Deny-list + the CENTRAL permission pipeline (T6.2), then execute.
 fn executeWhitelisted(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) ![]u8 {
+    const tr = try executeWhitelistedFull(cfg, tu);
+    registry.freeToolResultImages(cfg.alloc, tr);
+    return @constCast(tr.output);
+}
+
+/// 同上，但把 ToolResult 整份交出（含附带的图）——run() 把图作为 tool_result
+/// 的兄弟块入史（2026-12-16，TODO P63）。
+fn executeWhitelistedFull(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) !registry.ToolResult {
     const alloc = cfg.alloc;
     if (!toolAllowed(tu.name)) {
-        return alloc.dupe(u8, "tool not available to subagents");
+        return registry.ToolResult{ .output = try alloc.dupe(u8, "tool not available to subagents") };
     }
     // 执行时复核派发的 `tools` 白名单（2026-12-15）：此前白名单只过滤了发给
     // 模型的工具声明——模型（或 fork 继承来的上下文）照样能报出一个名单外的
     // 工具名，这里不看名单就执行了。
     if (!toolVisible(tu.name, cfg.allowed_tools)) {
-        return alloc.dupe(u8, "tool is not in this subagent's allowed tools (dispatch `tools` whitelist)");
+        return registry.ToolResult{ .output = try alloc.dupe(u8, "tool is not in this subagent's allowed tools (dispatch `tools` whitelist)") };
     }
     const def = cfg.tools.findByName(tu.name) orelse {
-        return alloc.dupe(u8, "unknown tool");
+        return registry.ToolResult{ .output = try alloc.dupe(u8, "unknown tool") };
     };
 
     // The gate must be the CENTRAL pipeline (auth.checkToolPermission):
@@ -771,21 +788,21 @@ fn executeWhitelisted(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) ![]u8 
             // 只读派发（write:false，带权限上下文）与 `-p` 的区别要回给模型：
             // 前者是「子代理是只读的」，后者是「没有人可以答」。
             const why = if (perm_ctx.read_only or cfg.perm_ctx == null) "subagents are read-only" else "non-interactive";
-            return alloc.print("permission denied ({s}): {s}", .{ why, a.message });
+            return registry.ToolResult{ .output = try alloc.print("permission denied ({s}): {s}", .{ why, a.message }) };
         },
-        .deny => |d| return alloc.print("permission denied: {s}", .{d.message}),
+        .deny => |d| return registry.ToolResult{ .output = try alloc.print("permission denied: {s}", .{d.message}) },
     }
     // M6 Hooks：与 REPL 同一条纪律（权限 → Pre → 执行 → Post）——钩子对
     // 子代理/oneshot 的工具调用同样生效（全局配置，回合边界换装）。
     if (hooks_mod.preToolUse(alloc, cfg.io, tu.name, input)) |block_msg| {
-        return block_msg;
+        return registry.ToolResult{ .output = block_msg };
     }
     const tr = try def.execute(alloc, input, cfg.io);
     hooks_mod.postToolUse(alloc, cfg.io, tu.name, input, tr.output);
     // 直接交出工具产出的所有权（约定：ToolResult.output 由调用方的分配器
     // 分配、归调用方释放——主循环也是这样把它放进历史再释放的）。此前先 dupe
     // 一份、原件从不释放：子代理读一个 2 MB 的文件就净漏 2 MB（审查发现）。
-    return @constCast(tr.output);
+    return tr;
 }
 
 fn jsonFromToolUse(alloc: std.mem.Allocator, tu: llm.provider.ToolUseBlock) !std.json.Value {

@@ -6,6 +6,8 @@
 const std = @import("std");
 const wincompat = @import("../util/wincompat.zig");
 const registry = @import("registry.zig");
+const llm = @import("../llm/mod.zig");
+const image_prep = @import("../util/image_prep.zig");
 const file_cache = @import("../util/file_cache.zig");
 const code_index = @import("../knowledge/code_index.zig");
 
@@ -107,6 +109,13 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
         return registry.ToolResult{ .output = alloc.dupe(u8, "Error: 'path' field is required") catch "", .is_error = true };
 
     const max_size: usize = 1024 * 1024;
+
+    // 图片（2026-12-16，TODO P63）：按后缀识别，解码压缩成 JPEG 作为工具结果的
+    // 兄弟块附上；不看 offset/limit（图没有"行"）。模型不支持图片时按二进制拒读
+    // 并说明原因。放在缓存与分页之前——缓存按 path 存的是文本，图不该进去。
+    if (llm.provider.ImageMediaType.fromPath(path) != null) {
+        return readImage(alloc, io, path);
+    }
 
     // Sliced read (offset/limit): the schema advertises it and the model
     // uses it to pull just the relevant window of a big file — the #1
@@ -242,6 +251,45 @@ fn getIntField(input: std.json.Value, key: []const u8) ?usize {
 /// offset/limit 也读不出来（大日志、生成代码、锁文件完全没法分页读）。总行数
 /// 仍报真实的：收完这一段后继续扫到文件末尾数换行（最多再扫 64 MiB，再大的
 /// 文件如实说「未扫描」）。
+fn readImage(alloc: std.mem.Allocator, io: std.Io, path: []const u8) !registry.ToolResult {
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+        const msg = alloc.print("Failed to read '{s}': {}", .{ path, err }) catch return error.OutOfMemory;
+        return registry.ToolResult{ .output = msg, .is_error = true };
+    };
+    if (st.kind != .file) {
+        const msg = alloc.print("'{s}' is not a regular file", .{path}) catch return error.OutOfMemory;
+        return registry.ToolResult{ .output = msg, .is_error = true };
+    }
+    if (!image_prep.modelAcceptsImages()) {
+        const msg = alloc.print("Image file ({d} bytes): {s} — the current model does not accept images, so it cannot be shown. Describe the file by other means (file name, size, `file`/`sips` via Bash), or switch to a vision model.", .{ st.size, path }) catch return error.OutOfMemory;
+        return registry.ToolResult{ .output = msg, .is_error = true };
+    }
+    if (st.size > image_prep.MAX_SOURCE_BYTES) {
+        const msg = alloc.print("Image file is too large ({d} MB; cap {d} MB): {s}", .{ st.size / (1024 * 1024), image_prep.MAX_SOURCE_BYTES / (1024 * 1024), path }) catch return error.OutOfMemory;
+        return registry.ToolResult{ .output = msg, .is_error = true };
+    }
+    const bytes = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, alloc, .limited(image_prep.MAX_SOURCE_BYTES)) catch |err| {
+        const msg = alloc.print("Failed to read '{s}': {}", .{ path, err }) catch return error.OutOfMemory;
+        return registry.ToolResult{ .output = msg, .is_error = true };
+    };
+    defer alloc.free(bytes);
+    const prep = image_prep.prepare(alloc, bytes) catch |err| {
+        const why: []const u8 = switch (err) {
+            error.NotAnImage => "not a decodable image",
+            error.TooLargePixels => "exceeds the 8000×8000 decode cap",
+            error.EncodeFailed => "could not be re-encoded",
+            error.OutOfMemory => "out of memory",
+        };
+        const msg = alloc.print("Image file {s}: {s}.", .{ path, why }) catch return error.OutOfMemory;
+        return registry.ToolResult{ .output = msg, .is_error = true };
+    };
+    const source = try alloc.dupe(u8, path);
+    const images = try alloc.alloc(llm.provider.ImageBlock, 1);
+    images[0] = .{ .media_type = .jpeg, .data = prep.data, .width = prep.width, .height = prep.height, .source = source };
+    const msg = alloc.print("[image attached: {s} — {d}×{d}, JPEG {d} KB; it follows this result as an image]", .{ path, prep.width, prep.height, prep.data.len / 1024 }) catch return error.OutOfMemory;
+    return registry.ToolResult{ .output = msg, .images = images };
+}
+
 fn readSlice(alloc: std.mem.Allocator, io: std.Io, path: []const u8, opt_offset: ?usize, opt_limit: ?usize, max_size: usize) !registry.ToolResult {
     _ = max_size;
     const start_line: usize = if (opt_offset) |o| @max(o, 1) else 1;
@@ -701,4 +749,51 @@ test "FileRead offset/limit pages through a file larger than the 1 MiB read cap 
     defer alloc.free(r3.output);
     try std.testing.expect(r3.is_error);
     try std.testing.expect(std.mem.indexOf(u8, r3.output, "it has 30000 lines") != null);
+}
+
+test "FileRead on an image attaches it as a JPEG block (or explains when the model can't see images) (2026-12-16)" {
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const path = "/tmp/ziv_fileread_image_test.png";
+    const png = try image_prep.makePng(alloc, 120, 80, .{ 30, 30, 220 });
+    defer alloc.free(png);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = png });
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var input: std.json.ObjectMap = .empty;
+    defer input.deinit(alloc);
+    try input.put(alloc, "path", .{ .string = path });
+
+    image_prep.setModelAcceptsImages(true);
+    defer image_prep.setModelAcceptsImages(true);
+    {
+        const r = try execute(alloc, .{ .object = input }, io);
+        defer alloc.free(r.output);
+        try std.testing.expect(!r.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "[image attached: ") != null);
+        try std.testing.expectEqual(@as(usize, 1), r.images.len);
+        try std.testing.expectEqual(@as(u32, 120), r.images[0].width);
+        try std.testing.expectEqual(@as(u32, 80), r.images[0].height);
+        try std.testing.expectEqualStrings(path, r.images[0].source);
+        registry.freeToolResultImages(alloc, r);
+    }
+    // 模型不支持图片：拒绝并说明出路，不产图。
+    image_prep.setModelAcceptsImages(false);
+    {
+        const r = try execute(alloc, .{ .object = input }, io);
+        defer alloc.free(r.output);
+        try std.testing.expect(r.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "does not accept images") != null);
+        try std.testing.expectEqual(@as(usize, 0), r.images.len);
+    }
+    // 后缀是图片、内容不是：如实报错。
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "nope" });
+    image_prep.setModelAcceptsImages(true);
+    {
+        const r = try execute(alloc, .{ .object = input }, io);
+        defer alloc.free(r.output);
+        try std.testing.expect(r.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "not a decodable image") != null);
+    }
 }

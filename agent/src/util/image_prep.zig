@@ -9,6 +9,18 @@ const std = @import("std");
 const c = @import("stb");
 const provider = @import("../llm/provider.zig");
 
+/// 当前模型收不收图（主线程按 switcher.imageSupport() 每批次前设置；工具在工作
+/// 线程上读它）。false 时 FileRead 读图片按旧行为拒绝并说明原因。
+var model_accepts_images = std.atomic.Value(bool).init(true);
+
+pub fn setModelAcceptsImages(v: bool) void {
+    model_accepts_images.store(v, .release);
+}
+
+pub fn modelAcceptsImages() bool {
+    return model_accepts_images.load(.acquire);
+}
+
 /// 预处理后的长边上限（像素）。
 pub const MAX_EDGE: usize = 1568;
 pub const JPEG_QUALITY: c_int = 85;

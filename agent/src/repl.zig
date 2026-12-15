@@ -48,6 +48,7 @@ const rollback_mod = @import("checkpoint/rollback.zig");
 const llm = @import("llm/mod.zig");
 const attachment = @import("util/attachment.zig");
 const at_ref = @import("util/at_ref.zig");
+const image_prep = @import("util/image_prep.zig");
 const frame_mod = @import("llm/frame.zig");
 const schedule_wakeup = @import("tools/schedule_wakeup.zig");
 const compaction = @import("llm/compaction.zig");
@@ -3059,6 +3060,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // Fresh cancel slot per batch — a stale `true` from a
                 // previous Esc would silently no-op every tool in this one.
                 cancel_mod.toolBatchReset();
+                // 工具附图的开关（FileRead 读图片）：按当前模型每批次前设置。
+                image_prep.setModelAcceptsImages(switcher.imageSupport() != .no);
                 const th = if (has_interactive) null else std.Thread.spawn(.{}, ToolJob.run, .{ &tool_job, batches, allocator, io, reg.definitions() }) catch null;
                 {
                     if (th) |t| {
