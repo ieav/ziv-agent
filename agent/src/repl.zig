@@ -225,8 +225,151 @@ fn onPasteImage() ?[]const u8 {
         return null;
     };
     var nb: [160]u8 = undefined;
-    lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&nb, "\x1b[2m[附图] 剪贴板 {d}×{d} → JPEG {d} KB（随下一条消息发送）\x1b[0m", .{ prep.width, prep.height, prep.data.len / 1024 }) catch "[附图]");
+    lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&nb, "\x1b[2m[附图] 剪贴板 {d}×{d} → JPEG {s}（随下一条消息发送）\x1b[0m", .{ prep.width, prep.height, fmtKb(&kb_buf, prep.data.len) }) catch "[附图]");
     return std.fmt.bufPrint(&paste_token_buf, "[图 #{d}]", .{pasted_images.items.len}) catch null;
+}
+
+var kb_buf: [24]u8 = undefined;
+
+/// 附图说明行的大小：≥10 KB 取整，否则一位小数（小图不再显示 0 KB）。
+fn fmtKb(buf: []u8, n: usize) []const u8 {
+    if (n >= 10 * 1024) return std.fmt.bufPrint(buf, "{d} KB", .{n / 1024}) catch "?";
+    return std.fmt.bufPrint(buf, "{d}.{d} KB", .{ n / 1024, (n % 1024) * 10 / 1024 }) catch "?";
+}
+
+var pasted_path_buf: [4096]u8 = undefined;
+var pasted_tokens_buf: [192]u8 = undefined;
+
+/// 终端粘贴钩子（lineinput.on_paste_text，2026-12-16）：终端把剪贴板里的图粘成
+/// **文件路径**——Herdr / iTerm2 / 往终端里拖文件都这样（Claude Code 同场景显示
+/// [Image #N]）。此前路径以 / 开头被当斜杠命令，报 Unknown command。整段粘贴
+/// 只含图片文件路径（一个或多个；Terminal.app 把空格转义成 `\ `，也认）→ 逐个
+/// 读文件附图，返回 `[图 #N]` 占位串替代原文；其它内容 → null，原样插入。
+/// 先验后附：任一路径不是图片文件就整段原样插入，不附一半。
+fn onPastedText(body_in: []const u8) ?[]const u8 {
+    const c = paste_ctx orelse return null;
+    if (images_rejected or c.switcher.imageSupport() == .no) return null;
+    const body = std.mem.trim(u8, body_in, " \t\r");
+    if (body.len == 0 or (body[0] != '/' and body[0] != '~')) return null;
+    if (std.mem.indexOfAny(u8, body, "\n\t\r") != null) return null;
+    const n_before = pasted_images.items.len;
+    // 候选 1：整段就是一个路径（iTerm2 不转义空格）。
+    if (pastedPathIsImage(body)) {
+        return if (pastedAttachPath(c, body)) pastedTokens(n_before) else null;
+    }
+    // 候选 2：空白分隔的多个路径，`\ ` 转义的空格留在路径里。
+    var count: usize = 0;
+    var i: usize = 0;
+    while (nextPathToken(body, &i)) |tok| {
+        if (!pastedPathIsImage(tok)) return null;
+        count += 1;
+        if (count > 8) return null;
+    }
+    if (count == 0) return null;
+    i = 0;
+    while (nextPathToken(body, &i)) |tok| {
+        if (!pastedAttachPath(c, tok)) {
+            for (pasted_images.items[n_before..]) |img| {
+                allocator.free(img.data);
+                if (img.source.len > 0) allocator.free(img.source);
+            }
+            pasted_images.shrinkRetainingCapacity(n_before);
+            return null;
+        }
+    }
+    return pastedTokens(n_before);
+}
+
+/// 从 `i` 起取一个路径词：跳过空白，吃到未转义的空白为止；`\x` → `x`。
+fn nextPathToken(body: []const u8, i: *usize) ?[]const u8 {
+    while (i.* < body.len and (body[i.*] == ' ' or body[i.*] == '\t')) i.* += 1;
+    if (i.* >= body.len) return null;
+    const start = i.*;
+    while (i.* < body.len) : (i.* += 1) {
+        const ch = body[i.*];
+        if (ch == '\\' and i.* + 1 < body.len) {
+            i.* += 1;
+            continue;
+        }
+        if (ch == ' ' or ch == '\t') break;
+    }
+    return body[start..i.*];
+}
+
+/// 去转义 + `~/` 展开，写进 pasted_path_buf；放不下 → null。
+fn pastedResolve(raw: []const u8) ?[]const u8 {
+    var n: usize = 0;
+    var s = raw;
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        const home = env.get("HOME") orelse return null;
+        if (home.len >= pasted_path_buf.len) return null;
+        @memcpy(pasted_path_buf[0..home.len], home);
+        n = home.len;
+        s = raw[1..]; // 保留开头的 /
+    }
+    var k: usize = 0;
+    while (k < s.len) : (k += 1) {
+        var ch = s[k];
+        if (ch == '\\' and k + 1 < s.len) {
+            k += 1;
+            ch = s[k];
+        }
+        if (n >= pasted_path_buf.len) return null;
+        pasted_path_buf[n] = ch;
+        n += 1;
+    }
+    return pasted_path_buf[0..n];
+}
+
+fn pastedPathIsImage(raw: []const u8) bool {
+    const io = paste_ctx.?.io;
+    const path = pastedResolve(raw) orelse return false;
+    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return st.kind == .file and llm.provider.ImageMediaType.fromPath(path) != null;
+}
+
+/// 读图片文件 → 预处理 → 进待提交列表；失败打一行说明，返回 false。
+fn pastedAttachPath(c: *PasteCtx, raw: []const u8) bool {
+    const path = pastedResolve(raw) orelse return false;
+    const st = std.Io.Dir.cwd().statFile(c.io, path, .{}) catch return false;
+    if (st.size > image_prep.MAX_SOURCE_BYTES) {
+        lineinput.regionPrintLine(c.w, "\x1b[2m[图片文件过大，未附图]\x1b[0m");
+        return false;
+    }
+    const bytes = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), c.io, path, c.alloc, .limited(image_prep.MAX_SOURCE_BYTES)) catch {
+        lineinput.regionPrintLine(c.w, "\x1b[2m[读图片文件失败，未附图]\x1b[0m");
+        return false;
+    };
+    defer c.alloc.free(bytes);
+    const prep = image_prep.prepare(c.alloc, bytes) catch {
+        lineinput.regionPrintLine(c.w, "\x1b[2m[图片文件不是可解码的图片，未附图]\x1b[0m");
+        return false;
+    };
+    // source 带 "pasted:" 前缀：撤回时凭它和 `@图` 的图块（source 是裸路径、
+    // 重发会重新读文件）区分开——粘贴来的图要收回待提交列表。
+    const source = c.alloc.print("pasted:{s}", .{path}) catch {
+        c.alloc.free(prep.data);
+        return false;
+    };
+    pasted_images.append(c.alloc, .{ .media_type = .jpeg, .data = prep.data, .width = prep.width, .height = prep.height, .source = source }) catch {
+        c.alloc.free(prep.data);
+        c.alloc.free(source);
+        return false;
+    };
+    var nb: [320]u8 = undefined;
+    const note = std.fmt.bufPrint(&nb, "\x1b[2m[附图] {s} {d}×{d} → JPEG {s}（随下一条消息发送）\x1b[0m", .{ std.fs.path.basename(path), prep.width, prep.height, fmtKb(&kb_buf, prep.data.len) }) catch "[附图]";
+    lineinput.regionPrintLine(c.w, note);
+    return true;
+}
+
+/// 第 from+1 张起的占位串（空格分隔），写进 pasted_tokens_buf。
+fn pastedTokens(from: usize) ?[]const u8 {
+    var f = std.Io.Writer.fixed(&pasted_tokens_buf);
+    for (from..pasted_images.items.len) |k| {
+        if (k > from) std.Io.Writer.writeAll(&f, " ") catch return null;
+        std.Io.Writer.print(&f, "[图 #{d}]", .{k + 1}) catch return null;
+    }
+    return f.buffered();
 }
 
 /// 快照 id 的进程内序号：id 此前只由毫秒时间戳算出，不同批次撞上同一毫秒
@@ -270,18 +413,91 @@ fn takebackPopFree(h: *std.ArrayList(llm.Message)) void {
     turn_history.freeMessage(last, allocator);
 }
 
-/// 撤回时把提问里 **Ctrl+V 粘进来的图**收回待提交列表（所有权转移：块里的字节
-/// 指针清空，freeMessage 不会再释放），重发时自动重新附上——2026-12-16 审查：
-/// 此前图随提问一起释放，预填的 `[图 #N]` 还在、重发时图没了，没有提示。
-/// `@图` 的图块（source 是路径）不收回：重发时 `@` 会重新读文件，收回来会重复。
+/// 撤回时把提问里 **粘进来的图**（Ctrl+V 剪贴板图、终端粘的图片文件路径）收回
+/// 待提交列表（所有权转移：块里的字节指针清空，freeMessage 不会再释放），重发时
+/// 自动重新附上——2026-12-16 审查：此前图随提问一起释放，预填的 `[图 #N]` 还在、
+/// 重发时图没了，没有提示。`@图` 的图块（source 是裸路径）不收回：重发时 `@`
+/// 会重新读文件，收回来会重复。
+///
+/// 序号：收回的图追加在列表末尾，新序号未必等于原占位里的（之前 Ctrl-C 丢过
+/// 带图的草稿就会错位）——文本里第 j 个 `[图 #N]` 对应第 j 张收回的图，把
+/// 「原 N → 新序号」记进 pasted_renum，预填文本按它改写（renumberPasteTokens）。
 fn harvestPastedImages(msg: llm.Message) void {
+    pasted_renum_n = 0;
+    var j: usize = 0;
+    const text = if (msg.content.len > 0 and msg.content[0] == .text) msg.content[0].text else "";
     for (@constCast(msg.content)) |*b| {
         if (b.* != .image) continue;
-        if (!std.mem.eql(u8, b.image.source, "clipboard")) continue;
+        if (!isPastedImageSource(b.image.source)) continue;
         pasted_images.append(allocator, b.image) catch continue;
         b.image.data = "";
         b.image.source = "";
+        if (j < pasted_renum.len) {
+            if (nthPasteToken(text, j)) |from| {
+                pasted_renum[pasted_renum_n] = .{ from, pasted_images.items.len };
+                pasted_renum_n += 1;
+            }
+        }
+        j += 1;
     }
+}
+
+/// 粘贴来源的图块：Ctrl+V 的 "clipboard"、终端粘路径的 "pasted:<path>"。
+fn isPastedImageSource(source: []const u8) bool {
+    return std.mem.eql(u8, source, "clipboard") or std.mem.startsWith(u8, source, "pasted:");
+}
+
+/// 文本里第 `n` 个（0 起）`[图 #N]` 的 N；没有 → null。`[图 #` 的字节数不能数错：
+/// 图 是 3 字节，前缀共 6 字节。
+const PASTE_TOK_PFX = "[图 #";
+
+fn nthPasteToken(text: []const u8, n: usize) ?usize {
+    var seen: usize = 0;
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, text, i, PASTE_TOK_PFX)) |at| {
+        var k = at + PASTE_TOK_PFX.len;
+        var v: usize = 0;
+        while (k < text.len and std.ascii.isDigit(text[k])) : (k += 1) v = v * 10 + (text[k] - '0');
+        if (k < text.len and text[k] == ']' and k > at + PASTE_TOK_PFX.len) {
+            if (seen == n) return v;
+            seen += 1;
+        }
+        i = at + PASTE_TOK_PFX.len;
+    }
+    return null;
+}
+
+var pasted_renum: [16][2]usize = undefined;
+var pasted_renum_n: usize = 0;
+
+/// 按 pasted_renum 改写占位序号；没有要改的就原样返回（不分配）。
+fn renumberPasteTokens(text: []const u8) []const u8 {
+    if (pasted_renum_n == 0) return text;
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    var i: usize = 0;
+    while (i < text.len) {
+        const at = std.mem.indexOfPos(u8, text, i, PASTE_TOK_PFX) orelse break;
+        const digits = at + PASTE_TOK_PFX.len;
+        var k = digits;
+        var v: usize = 0;
+        while (k < text.len and std.ascii.isDigit(text[k])) : (k += 1) v = v * 10 + (text[k] - '0');
+        var to: ?usize = null;
+        if (k < text.len and text[k] == ']' and k > digits) {
+            for (pasted_renum[0..pasted_renum_n]) |r| {
+                if (r[0] == v) to = r[1];
+            }
+        }
+        if (to) |t| {
+            aw.writer.writeAll(text[i..at]) catch {};
+            aw.writer.print("[图 #{d}]", .{t}) catch {};
+            i = k + 1;
+        } else {
+            aw.writer.writeAll(text[i..@min(text.len, digits)]) catch {};
+            i = digits;
+        }
+    }
+    if (i < text.len) aw.writer.writeAll(text[i..]) catch {};
+    return aw.toOwnedSlice() catch text;
 }
 
 /// 摘掉历史末尾紧邻的、重发会再生成的帧。
@@ -342,7 +558,14 @@ fn takebackRewindTurn(h: *std.ArrayList(llm.Message), prompt_idx: usize) void {
 /// last_sent 或 takeback_merged（后者由下一次提交 / 撤回释放）。
 fn takebackPrefillText(last_sent: ?[]const u8) ?[]const u8 {
     const base = last_sent orelse return null;
-    if (takeback_extras.items.len == 0) return base;
+    if (takeback_extras.items.len == 0) {
+        if (pasted_renum_n == 0) return base;
+        const re = renumberPasteTokens(base);
+        if (re.ptr == base.ptr) return base;
+        if (takeback_merged) |old| allocator.free(old);
+        takeback_merged = @constCast(re);
+        return re;
+    }
     var aw: std.Io.Writer.Allocating = .init(allocator);
     aw.writer.print("{s}", .{base}) catch {};
     // extras 是从末尾往前收的：倒序才是用户说话的顺序。
@@ -352,7 +575,14 @@ fn takebackPrefillText(last_sent: ?[]const u8) ?[]const u8 {
         aw.writer.print("\n\n{s}", .{takeback_extras.items[k]}) catch {};
     }
     takebackFreeExtras();
-    const merged = aw.toOwnedSlice() catch return base;
+    var merged = aw.toOwnedSlice() catch return base;
+    if (pasted_renum_n > 0) {
+        const re = renumberPasteTokens(merged);
+        if (re.ptr != merged.ptr) {
+            allocator.free(merged);
+            merged = @constCast(re);
+        }
+    }
     if (takeback_merged) |old| allocator.free(old);
     takeback_merged = merged;
     return merged;
@@ -850,6 +1080,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     }.cb;
     // Ctrl+V 粘图的回调：按键只在 readLine 里触发，那时 paste_ctx 已就绪。
     lineinput.on_paste_image = onPasteImage;
+    lineinput.on_paste_text = onPastedText;
     // Writer setup
     var write_buf: [4096]u8 = undefined;
     var file_writer = std.Io.File.Writer.initStreaming(stdout_file, io, &write_buf);
@@ -1824,8 +2055,25 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
 
         if (line.len == 0) continue;
 
-        const input = std.mem.trim(u8, line, " \t\r\n");
+        var input = std.mem.trim(u8, line, " \t\r\n");
         if (input.len == 0) continue;
+        // 手输/拖进来的绝对路径以 / 开头但不是命令（2026-12-16；粘贴进来的由
+        // lineinput.on_paste_text 在落编辑器时就换成 [图 #N]）：图片文件改成
+        // @引用附图，不再报 Unknown command。带空格的路径交给粘贴钩子，这里不碰。
+        var at_input: ?[]u8 = null;
+        defer if (at_input) |x| allocator.free(x);
+        if (input.len > 1 and input[0] == '/' and std.mem.indexOfAny(u8, input, " \t\n") == null and
+            llm.provider.ImageMediaType.fromPath(input) != null)
+        {
+            if (std.Io.Dir.cwd().statFile(io, input, .{})) |st| {
+                if (st.kind == .file) {
+                    if (allocator.print("@{s}", .{input})) |x| {
+                        at_input = x;
+                        input = x;
+                    } else |_| {}
+                }
+            } else |_| {}
+        }
         if (!from_auto_queue) input_history_mod.saveInputHistory(allocator, &input_history);
 
         var ctx = dispatch_mod.ReplCtx{
@@ -4279,4 +4527,49 @@ pub fn printHelp(w: *std.Io.Writer) !void {
         \\  /run Bash {"command":"ls"}
         \\
     );
+}
+
+test "pasted image path: tokenizer keeps escaped spaces, splitter stops at bare ones (2026-12-16)" {
+    var i: usize = 0;
+    const body = "/a\\ b/c.png   /d.png\\  /e.png";
+    const t1 = nextPathToken(body, &i).?;
+    try std.testing.expectEqualStrings("/a\\ b/c.png", t1);
+    const t2 = nextPathToken(body, &i).?;
+    try std.testing.expectEqualStrings("/d.png\\ ", t2); // `\ `：转义的空格留在词里，到下个裸空白才停
+    const t3 = nextPathToken(body, &i).?;
+    try std.testing.expectEqualStrings("/e.png", t3);
+    try std.testing.expect(nextPathToken(body, &i) == null);
+}
+
+test "pasted image path: resolve unescapes and expands ~ (2026-12-16)" {
+    try std.testing.expectEqualStrings("/a b/c.png", pastedResolve("/a\\ b/c.png").?);
+    const home = env.get("HOME") orelse return error.SkipZigTest;
+    const tilde = pastedResolve("~/x y.png").?;
+    try std.testing.expectEqualStrings(home, tilde[0..home.len]);
+    try std.testing.expectEqualStrings("/x y.png", tilde[home.len..]);
+    // 放不下 → null，不截断成半个路径
+    var long: [5000]u8 = @splat('a');
+    long[0] = '/';
+    try std.testing.expect(pastedResolve(&long) == null);
+}
+
+test "takeback: pasted image sources are told apart from @-image blocks; token lookup + renumber (2026-12-16)" {
+    try std.testing.expect(isPastedImageSource("clipboard"));
+    try std.testing.expect(isPastedImageSource("pasted:/a b/c.png"));
+    try std.testing.expect(!isPastedImageSource("/a b/c.png"));
+    const text = "look [图 #3] and [图 #5] then [图 #x] [图 #7]";
+    try std.testing.expectEqual(@as(?usize, 3), nthPasteToken(text, 0));
+    try std.testing.expectEqual(@as(?usize, 5), nthPasteToken(text, 1));
+    try std.testing.expectEqual(@as(?usize, 7), nthPasteToken(text, 2));
+    try std.testing.expectEqual(@as(?usize, null), nthPasteToken(text, 3));
+    pasted_renum[0] = .{ 3, 1 };
+    pasted_renum[1] = .{ 5, 2 };
+    pasted_renum_n = 2;
+    defer pasted_renum_n = 0;
+    const out = renumberPasteTokens(text);
+    defer if (out.ptr != text.ptr) allocator.free(@constCast(out));
+    try std.testing.expectEqualStrings("look [图 #1] and [图 #2] then [图 #x] [图 #7]", out);
+    const same = renumberPasteTokens("no tokens [图 #9]");
+    defer if (same.ptr != "no tokens [图 #9]".ptr) allocator.free(@constCast(same));
+    try std.testing.expectEqualStrings("no tokens [图 #9]", same);
 }

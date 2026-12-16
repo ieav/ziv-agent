@@ -6890,6 +6890,113 @@ def s95_aborted_turn_summary():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s96_pasted_image_path_becomes_a_placeholder():
+    """终端把剪贴板里的图粘成文件路径（2026-12-16，用户在 Herdr 里实测报 Unknown
+    command）：① 括号粘贴一段图片路径（带空格：`\ ` 转义 / 不转义两种）→ 编辑器里是
+    `[图 #1]`、打 [附图] 行、不是命令；② 发出去的请求带 image_url，文本里没有路径；
+    ③ 粘一段非图片路径（/etc/hosts）原样留在编辑器。"""
+    import json as _json
+    mock = _ScriptedGateway("script")
+    mock.script = []
+    d, z = _effort_session(mock)
+    try:
+        try:
+            img = os.path.join(d, "my shot.png")
+            _make_png(img, 160, 120, (20, 160, 90))
+            z.wait_prompt()
+            for form in (img.replace(" ", "\\ "), img):
+                z.clear_buf()
+                z.send_raw("\x1b[200~" + form + "\x1b[201~")
+                out = z.drain(1.5)
+                if "Unknown command" in out:
+                    raise Fail("the image path was dispatched as a slash command: " + out[-300:])
+                # Ctrl-C 丢草稿不清待提交列表，序号接着涨——只认占位形状
+                if "[图 #" not in out or "[附图] my shot.png 160×120" not in out:
+                    raise Fail("paste did not become a [图 #1] placeholder: " + out[-400:])
+                if form in out:
+                    raise Fail("the raw path is still in the editor")
+                z.send("\x03")  # 丢草稿（占位不在了 → 提交时不附）
+                z.drain(0.3)
+            # ③ 非图片路径：原样
+            z.clear_buf()
+            z.send_raw("\x1b[200~/etc/hosts\x1b[201~")
+            out = z.drain(1.0)
+            if "/etc/hosts" not in out or "[图" in out:
+                raise Fail("a non-image path paste was rewritten: " + out[-300:])
+            z.send("\x03")
+            z.drain(0.3)
+            # ② 发出去：带图、文本无路径
+            mock.mode = "script"
+            mock.steps = 0
+            mock.bodies.clear()
+            z.clear_buf()
+            z.send_raw("\x1b[200~" + img + "\x1b[201~")
+            z.drain(1.0)
+            z.send("what is this\r")
+            out = z.read_until_seen("完成", 20)
+            if "Unknown command" in out:
+                raise Fail("still dispatched as a command: " + out[-300:])
+            req = _json.dumps(mock.bodies[0], ensure_ascii=False) if mock.bodies else ""
+            if '"image_url"' not in req:
+                raise Fail("the request carried no image_url: " + req[:300])
+            # 只看 user 消息：环境块的项目目录清单里本来就会有这个文件名
+            users = [m for m in mock.bodies[0].get("messages", []) if m.get("role") == "user"]
+            utext = _json.dumps(users, ensure_ascii=False)
+            if "my shot.png" in utext or "/etc/hosts" in utext:
+                raise Fail("the path leaked into the user message: " + utext[:400])
+            # ④ 撤回闭环：粘一张（[图 #1]）Ctrl-C 丢草稿，再粘一张（占位 [图 #2]）→ 发送 →
+            #    回合中 Esc 撤回 → 图收回列表（新序号 1）、预填改写成 [图 #1] → 原样重发带图
+            z.send("\x03")
+            z.drain(0.3)
+            z.clear_buf()
+            z.send_raw("\x1b[200~" + img + "\x1b[201~")
+            z.drain(1.0)
+            z.send("\x03")  # 丢草稿：#1 留在待提交列表里（提交时才清）
+            z.drain(0.3)
+            mock.mode = "tool_then_slow"
+            mock.steps = 0
+            mock.bodies.clear()
+            z.clear_buf()
+            z.send_raw("\x1b[200~" + img + "\x1b[201~")
+            out = z.drain(1.0)
+            if "[图 #2]" not in out:
+                raise Fail("second paste (after a dropped draft) was not [图 #2]: " + out[-300:])
+            z.send(" and this one\r")
+            z.read_until("⏺ Bash", 15)
+            n0 = len(mock.request_times)
+            for _ in range(1500):
+                if len(mock.request_times) >= n0 + 1:
+                    break
+                z.drain(0.05)
+            z.read_until_seen("第2轮", 15)
+            while time.time() - mock.request_times[n0] < 4.5:
+                time.sleep(0.02)
+            z.clear_buf()
+            z.send("\x1b")
+            out = z.read_until("已中断", 10)
+            out += z.drain(1.0)
+            if "[图 #1]" not in out or "[图 #2]" in out:
+                raise Fail("takeback did not renumber the prefilled placeholder to [图 #1]: " + out[-400:])
+            mock.mode = "script"
+            mock.script = []
+            mock.steps = 0
+            mock.bodies.clear()
+            z.send("\r")
+            z.read_until_seen("完成", 20)
+            z.drain(0.4)
+            if not mock.bodies:
+                raise Fail("the resend never reached the gateway")
+            last_user = [mm for mm in mock.bodies[0]["messages"] if mm.get("role") == "user"][-1]
+            if not (isinstance(last_user.get("content"), list) and any(b.get("type") == "image_url" for b in last_user["content"])):
+                raise Fail("the path-pasted image was lost on takeback + resend")
+            quit_and_wait(z)
+            return "pasted image path → [图 #N] (escaped and bare spaces); image_url on the wire; non-image paths untouched; takeback harvests it and renumbers the placeholder ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -6985,6 +7092,7 @@ SCENARIOS = [
     ("S93 a stdio MCP server in mcp.json auto-connects at startup (args verbatim, tool callable)", s93_mcp_stdio_autostart_with_args),
     ("S94 a pasted image survives Esc takeback + resend; deleting its placeholder drops it", s94_pasted_image_survives_takeback_and_follows_its_token),
     ("S95 an aborted turn prints its ⏱ summary and logs turn(aborted); normal turns don't", s95_aborted_turn_summary),
+    ("S96 a pasted image file path becomes a [图 #N] placeholder instead of an Unknown command", s96_pasted_image_path_becomes_a_placeholder),
 ]
 
 

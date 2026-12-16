@@ -1718,6 +1718,11 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             skills_mod.gate.arm(skill.tools);
             return .skill;
         } else {
+            // 以 / 开头但 是一个存在的文件/目录（拖进终端的路径、图片由 repl
+            // 先改成 @引用）：是消息不是命令，按普通提问发出去（2026-12-16）。
+            if (std.Io.Dir.cwd().statFile(ctx.io, input, .{})) |st| {
+                if (st.kind == .file or st.kind == .directory) return .message;
+            } else |_| {}
             try std.Io.Writer.print(ctx.w, "Unknown command: {s}", .{input});
             // Typo hints from the canonical command table (same ranked
             // filter as the completion popup: exact > prefix > substring,

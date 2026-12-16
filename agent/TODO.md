@@ -1738,3 +1738,12 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 - **没修（用户取舍）**：Claude 缓存统计（用户不用 Claude）、Brave 鉴权头与设置键（用户用 DDG）。
 
 验证：单测 **718 pass / 7 skip / 0 fail**（725）；pty **94/94 ALL GREEN**（新增 S93、S94、S95）。
+
+### 用户实测补修（2026-12-16）：终端粘图片 = 一串路径 → Unknown command
+
+用户在 Herdr 里 Cmd+V 粘一张图，ziv 打 `Unknown command: /Users/…/xxx.png`。根因：Herdr / iTerm2 / Terminal.app 不传图，只把**文件路径**当文本粘进来；路径以 `/` 开头，进了斜杠命令分发（`commands/dispatch.zig` 的 Unknown 分支）。Claude Code 同场景显示 `[Image #N]`。
+
+- 修法：`lineinput` 加 `on_paste_text` 钩子，挂在 `absorbPasted` 顶部（提示符与回合中两条路径共用一处）；repl 的 `onPastedText` 认「整段粘贴只含图片文件路径」（先按整体试一次——iTerm2 不转义空格；再按空白拆——Terminal.app 把空格转义成 `\ `；`~/` 展开；最多 8 个），先验后附——读文件走 `image_prep.prepare` 进待提交列表，编辑器里换成 `[图 #N]`，打 `[附图] 文件名 W×H → JPEG N KB`。非图片内容一律原样插入。
+- 顺手：手输 / 拖进来的绝对路径是已存在的文件 → 不再报 Unknown command（图片改成 `@` 引用附图，其它当普通消息发）；附图说明里小于 10 KB 的图不再显示 `0 KB`。
+- 闭环复查（用户要求）补一处：撤回收图原来只认 `source=="clipboard"`，终端粘的路径图撤回后占位还在、图没了（重发静默丢图）。现在粘贴来源统一带标记（`pasted:<path>`），撤回时一并收回；收回到列表末尾后序号会变（之前 Ctrl-C 丢过带图的草稿就错位），文本里第 j 个 `[图 #N]` 对应第 j 张收回的图，预填文本按「原 N → 新序号」改写——Ctrl+V 那条老路同样受益。
+- 验证：单测 +3（分词、去转义、来源判定 + 占位序号查找/改写）；pty **S96**（转义 / 不转义两种带空格路径 → `[图 #N]`、请求带 image_url 且 user 文本无路径、`/etc/hosts` 原样、丢草稿后粘成 `[图 #2]` → 回合中 Esc 撤回 → 预填改成 `[图 #1]`、重发带图）；S1 / S2 / S6 / S7 / S10 / S13 / S20 / S24 / S35 / S90 / S92 / S94 回归通过。单测 **721 pass / 7 skip / 0 fail**（728）。
