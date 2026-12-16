@@ -71,12 +71,21 @@ pub const Rendered = struct {
     /// 给人看的一行一张图（"shot.png 1024×768 → JPEG 120 KB"），alloc 持有。
     notes: [][]const u8 = &.{},
 
+    /// 调用方用：文本 / 说明释放，**图的字节不动**（已移交 history 或由调用方处理）。
     pub fn deinit(self: Rendered, alloc: std.mem.Allocator) void {
         if (self.text) |t| alloc.free(t);
         for (self.notes) |n| alloc.free(n);
         if (self.notes.len > 0) alloc.free(self.notes);
-        // images 的字节由调用方移交 history 后才能释放——这里不动。
         if (self.images.len > 0) alloc.free(self.images);
+    }
+
+    /// 错误路径用：连图的字节一起释放。
+    fn deinitAll(self: Rendered, alloc: std.mem.Allocator) void {
+        for (self.images) |img| {
+            alloc.free(img.data);
+            if (img.source.len > 0) alloc.free(img.source);
+        }
+        self.deinit(alloc);
     }
 };
 
@@ -92,6 +101,13 @@ pub fn renderRefs(alloc: std.mem.Allocator, io: std.Io, input_text: []const u8) 
 /// `allow_images`：模型支持图片时为 true；否则图片 ref 只在 reminder 里标注
 /// 「当前模型不支持图片，已跳过」，不产出 image 块。
 pub fn renderRefsEx(alloc: std.mem.Allocator, io: std.Io, input_text: []const u8, allow_images: bool) ?Rendered {
+    return renderRefsExImpl(alloc, io, input_text, allow_images) catch null;
+}
+
+/// 实现都在错误路径上释放已分配的图 / 说明 / 文本（errdefer）——2026-12-16 审查：
+/// 此前图片已 append 进列表后，后面几处 `catch return null` 把它们漏掉了（只在
+/// 内存不足时发生）。任何一步失败 → 整份丢弃、返回 null（调用方按"没有 ref"处理）。
+fn renderRefsExImpl(alloc: std.mem.Allocator, io: std.Io, input_text: []const u8, allow_images: bool) !?Rendered {
     const refs = scan(alloc, input_text) catch return null;
     defer {
         for (refs) |r| alloc.free(r.path);
@@ -99,16 +115,20 @@ pub fn renderRefsEx(alloc: std.mem.Allocator, io: std.Io, input_text: []const u8
     }
     if (refs.len == 0) return null;
 
+    var rendered = Rendered{};
+    errdefer rendered.deinitAll(alloc);
     var images: std.ArrayList(llm.provider.ImageBlock) = .empty;
+    defer images.deinit(alloc);
     var notes: std.ArrayList([]const u8) = .empty;
+    defer notes.deinit(alloc);
     var aw: std.Io.Writer.Allocating = .init(alloc);
     defer aw.deinit();
     const w = &aw.writer;
-    w.writeAll("<system-reminder>\n") catch return null;
+    try w.writeAll("<system-reminder>\n");
     for (refs) |r| {
         if (llm.provider.ImageMediaType.fromPath(r.path) != null) {
             renderImage(alloc, io, w, r, allow_images, &images, &notes) catch {
-                w.print("<image {s}: 读取失败，已跳过>\n", .{r.path}) catch return null;
+                try w.print("<image {s}: 读取失败，已跳过>\n", .{r.path});
             };
             continue;
         }
@@ -116,21 +136,22 @@ pub fn renderRefsEx(alloc: std.mem.Allocator, io: std.Io, input_text: []const u8
             // 复审 🟢7：「太大」不是「读不动」——分型标注，模型才知道
             // 该改行域（@path:1-100）而不是放弃这个文件。
             if (err == error.FileTooLarge) {
-                w.print("<file {s}: 文件过大（≥{d} KiB 读取上限），已跳过——可指定行域重试，如 @{s}:1-100>\n", .{ r.path, 4 * MAX_BYTES / 1024, r.path }) catch return null;
+                try w.print("<file {s}: 文件过大（≥{d} KiB 读取上限），已跳过——可指定行域重试，如 @{s}:1-100>\n", .{ r.path, 4 * MAX_BYTES / 1024, r.path });
             } else if (err == error.NotRegularFile) {
                 // F1：管道/设备/目录不 open——open/read 可无限阻塞。
-                w.print("<file {s}: 非常规文件（管道/设备/目录），@ 引用不支持，已跳过>\n", .{r.path}) catch return null;
+                try w.print("<file {s}: 非常规文件（管道/设备/目录），@ 引用不支持，已跳过>\n", .{r.path});
             } else {
-                w.print("<file {s}: 读取失败，已跳过>\n", .{r.path}) catch return null;
+                try w.print("<file {s}: 读取失败，已跳过>\n", .{r.path});
             }
         };
     }
-    w.writeAll("</system-reminder>") catch return null;
-    return .{
-        .text = alloc.dupe(u8, w.buffered()) catch null,
-        .images = images.toOwnedSlice(alloc) catch &.{},
-        .notes = notes.toOwnedSlice(alloc) catch &.{},
-    };
+    try w.writeAll("</system-reminder>");
+    // 所有权移交：先接住列表（toOwnedSlice 失败时列表仍由 defer 释放内容），
+    // 再置空本地变量，让 defer 不碰已移交的内存。
+    rendered.images = try images.toOwnedSlice(alloc);
+    rendered.notes = try notes.toOwnedSlice(alloc);
+    rendered.text = try alloc.dupe(u8, w.buffered());
+    return rendered;
 }
 
 /// 图片 ref：常规文件 + 源文件上限 + 预处理（解码 / 缩放 / JPEG）→ ImageBlock。

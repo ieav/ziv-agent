@@ -1,9 +1,13 @@
 //! 系统剪贴板里的图（2026-12-16，TODO P63）：Ctrl+V 粘贴截图。
 //!
-//! 终端的粘贴事件只传文本，图要自己读剪贴板。macOS 走 `osascript`（系统自带，
-//! 不用装 pngpaste）：`clipboard info` 看有没有 «class PNGf»，`the clipboard as
-//! «class PNGf»` 拿到的是 `«data PNGf<hex>»` 文本，hex 解开就是 PNG 字节。
-//! Linux（wl-paste / xclip）与 Windows（PowerShell Get-Clipboard）同构，按需再加。
+//! 终端的粘贴事件只传文本，图要自己读剪贴板。
+//!   macOS   `osascript`（系统自带，不用装 pngpaste）：`clipboard info` 看有没有
+//!           «class PNGf»，`the clipboard as «class PNGf»` 拿到 `«data PNGf<hex>»`
+//!           文本，hex 解开就是 PNG 字节。
+//!   Linux   Wayland `wl-paste --type image/png` / X11 `xclip -t image/png -o`：输出
+//!           直接是字节；类型清单看有没有图。两个工具都要用户自己装。
+//!   Windows PowerShell `Get-Clipboard -Format Image` 存成临时 PNG 再读。
+//! Linux / Windows 的分支没有真机验过（2026-12-16 只有 macOS 实跑）。
 const std = @import("std");
 const builtin = @import("builtin");
 const wincompat = @import("wincompat.zig");
@@ -17,12 +21,14 @@ pub const ClipboardImage = struct {
 };
 
 pub const ClipboardError = error{
-    /// 这个平台还没接（Linux / Windows 待做）。
+    /// 这个平台没接 / 没有图形会话（Linux 既无 WAYLAND_DISPLAY 也无 DISPLAY）。
     UnsupportedPlatform,
     /// 剪贴板里没有图（只有文字）。
     NoImage,
     /// 系统工具跑不起来 / 超时 / 输出不认识。
     ReadFailed,
+    /// Linux 没装 xclip / wl-clipboard。
+    ToolMissing,
     OutOfMemory,
 };
 
@@ -81,12 +87,63 @@ fn capture(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![]u8
     return out;
 }
 
+/// Linux 上用哪个工具读剪贴板：Wayland（有 WAYLAND_DISPLAY）→ wl-paste；
+/// 否则有 DISPLAY → xclip；都没有 → null（没有图形会话）。
+pub const LinuxTool = enum { wl_paste, xclip };
+
+/// 列剪贴板里有哪些 MIME 类型（Linux）；macOS / Windows 不走这条。
+fn listTypesArgv(tool: LinuxTool) []const []const u8 {
+    return switch (tool) {
+        .wl_paste => &.{ "wl-paste", "--list-types" },
+        .xclip => &.{ "xclip", "-selection", "clipboard", "-t", "TARGETS", "-o" },
+    };
+}
+
+/// 读剪贴板里的 PNG（Linux）：输出直接是字节，不用解 hex。
+fn readArgv(tool: LinuxTool) []const []const u8 {
+    return switch (tool) {
+        .wl_paste => &.{ "wl-paste", "--type", "image/png" },
+        .xclip => &.{ "xclip", "-selection", "clipboard", "-t", "image/png", "-o" },
+    };
+}
+
+/// 类型清单里有没有图片类型（`image/png` 等）。
+pub fn typesListHasImage(list: []const u8) bool {
+    return std.mem.indexOf(u8, list, "image/png") != null or
+        std.mem.indexOf(u8, list, "image/jpeg") != null or
+        std.mem.indexOf(u8, list, "image/") != null;
+}
+
+const ps_has_image = "if (Get-Clipboard -Format Image) { 'yes' } else { 'no' }";
+
 /// 剪贴板里有没有图。
 pub fn hasImage(alloc: std.mem.Allocator, io: std.Io) bool {
-    if (builtin.os.tag != .macos) return false;
-    const info = capture(alloc, io, &.{ "osascript", "-e", "clipboard info" }) catch return false;
-    defer alloc.free(info);
-    return std.mem.indexOf(u8, info, "PNGf") != null or std.mem.indexOf(u8, info, "JPEG") != null;
+    switch (builtin.os.tag) {
+        .macos => {
+            const info = capture(alloc, io, &.{ "osascript", "-e", "clipboard info" }) catch return false;
+            defer alloc.free(info);
+            return std.mem.indexOf(u8, info, "PNGf") != null or std.mem.indexOf(u8, info, "JPEG") != null;
+        },
+        .linux => {
+            const tool = linuxToolEnv() orelse return false;
+            const list = capture(alloc, io, listTypesArgv(tool)) catch return false;
+            defer alloc.free(list);
+            return typesListHasImage(list);
+        },
+        .windows => {
+            const out = capture(alloc, io, &.{ "powershell", "-NoProfile", "-Command", ps_has_image }) catch return false;
+            defer alloc.free(out);
+            return std.mem.indexOf(u8, out, "yes") != null;
+        },
+        else => return false,
+    }
+}
+
+fn linuxToolEnv() ?LinuxTool {
+    const env_mod = @import("env.zig");
+    if (env_mod.get("WAYLAND_DISPLAY") != null) return .wl_paste;
+    if (env_mod.get("DISPLAY") != null) return .xclip;
+    return null;
 }
 
 /// `«data PNGf89504e47…»` → 字节。类名固定 4 个字符（PNGf / JPEG…——"f" 本身是
@@ -120,14 +177,40 @@ fn hexVal(c: u8) u8 {
     };
 }
 
-/// 读剪贴板里的图（macOS：PNG）。
+/// 读剪贴板里的图（统一成 PNG）。
 pub fn readImage(alloc: std.mem.Allocator, io: std.Io) ClipboardError!ClipboardImage {
-    if (builtin.os.tag != .macos) return error.UnsupportedPlatform;
-    if (!hasImage(alloc, io)) return error.NoImage;
-    const text = capture(alloc, io, &.{ "osascript", "-e", "the clipboard as «class PNGf»" }) catch return error.ReadFailed;
-    defer alloc.free(text);
-    const data = parseAppleScriptData(text, alloc) orelse return error.ReadFailed;
-    return .{ .media_type = .png, .data = data };
+    switch (builtin.os.tag) {
+        .macos => {
+            if (!hasImage(alloc, io)) return error.NoImage;
+            const text = capture(alloc, io, &.{ "osascript", "-e", "the clipboard as «class PNGf»" }) catch return error.ReadFailed;
+            defer alloc.free(text);
+            const data = parseAppleScriptData(text, alloc) orelse return error.ReadFailed;
+            return .{ .media_type = .png, .data = data };
+        },
+        .linux => {
+            // 没有图形会话 / 没装工具：分开说，用户知道该装什么。
+            const tool = linuxToolEnv() orelse return error.UnsupportedPlatform;
+            const list = capture(alloc, io, listTypesArgv(tool)) catch return error.ToolMissing;
+            defer alloc.free(list);
+            if (!typesListHasImage(list)) return error.NoImage;
+            const data = capture(alloc, io, readArgv(tool)) catch return error.ReadFailed;
+            return .{ .media_type = .png, .data = data };
+        },
+        .windows => {
+            // PowerShell 把剪贴板里的图存成临时 PNG 再读（Get-Clipboard 不能直接吐字节）。
+            const tmp = alloc.print("{s}\\ziv-clip-{d}.png", .{ @import("env.zig").get("TEMP") orelse "C:\\Windows\\Temp", std.crypto.random.int(u32) }) catch return error.OutOfMemory;
+            defer alloc.free(tmp);
+            const script = alloc.print("$i = Get-Clipboard -Format Image; if ($i -eq $null) {{ 'no' }} else {{ $i.Save('{s}'); 'yes' }}", .{tmp}) catch return error.OutOfMemory;
+            defer alloc.free(script);
+            const out = capture(alloc, io, &.{ "powershell", "-NoProfile", "-Command", script }) catch return error.ReadFailed;
+            defer alloc.free(out);
+            if (std.mem.indexOf(u8, out, "yes") == null) return error.NoImage;
+            const data = std.Io.Dir.cwd().readFileAlloc(io, tmp, alloc, .limited(CAP)) catch return error.ReadFailed;
+            std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+            return .{ .media_type = .png, .data = data };
+        },
+        else => return error.UnsupportedPlatform,
+    }
 }
 
 test "parseAppleScriptData decodes «data PNGf…» hex (2026-12-16)" {
@@ -138,4 +221,15 @@ test "parseAppleScriptData decodes «data PNGf…» hex (2026-12-16)" {
     try std.testing.expectEqualSlices(u8, &.{ 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0 }, bytes);
     try std.testing.expect(parseAppleScriptData("«data PNGf12»", alloc) == null); // 奇数长度 / 太短
     try std.testing.expect(parseAppleScriptData("plain text", alloc) == null);
+}
+
+test "linux clipboard: type-list parsing and tool argv tables (2026-12-16)" {
+    try std.testing.expect(typesListHasImage("image/png\ntext/plain"));
+    try std.testing.expect(typesListHasImage("image/jpeg"));
+    try std.testing.expect(!typesListHasImage("text/plain\nSTRING"));
+    try std.testing.expectEqualStrings("wl-paste", listTypesArgv(.wl_paste)[0]);
+    try std.testing.expectEqualStrings("--list-types", listTypesArgv(.wl_paste)[1]);
+    try std.testing.expectEqualStrings("xclip", readArgv(.xclip)[0]);
+    try std.testing.expectEqualStrings("-t", readArgv(.xclip)[3]);
+    try std.testing.expectEqualStrings("image/png", readArgv(.xclip)[4]);
 }

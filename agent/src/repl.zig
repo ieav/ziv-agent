@@ -198,7 +198,8 @@ fn onPasteImage() ?[]const u8 {
     const clip = clipboard.readImage(c.alloc, c.io) catch |err| {
         const why: []const u8 = switch (err) {
             error.NoImage => "剪贴板里没有图片",
-            error.UnsupportedPlatform => "这个平台的剪贴板还没接（目前只有 macOS）",
+            error.UnsupportedPlatform => "读不到剪贴板：这个平台没接，或 Linux 下没有图形会话",
+            error.ToolMissing => "没装读剪贴板的工具（Linux：X11 装 xclip，Wayland 装 wl-clipboard）",
             else => "读剪贴板失败",
         };
         lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&paste_token_buf, "\x1b[2m[{s}]\x1b[0m", .{why}) catch "[读剪贴板失败]");
@@ -269,6 +270,20 @@ fn takebackPopFree(h: *std.ArrayList(llm.Message)) void {
     turn_history.freeMessage(last, allocator);
 }
 
+/// 撤回时把提问里 **Ctrl+V 粘进来的图**收回待提交列表（所有权转移：块里的字节
+/// 指针清空，freeMessage 不会再释放），重发时自动重新附上——2026-12-16 审查：
+/// 此前图随提问一起释放，预填的 `[图 #N]` 还在、重发时图没了，没有提示。
+/// `@图` 的图块（source 是路径）不收回：重发时 `@` 会重新读文件，收回来会重复。
+fn harvestPastedImages(msg: llm.Message) void {
+    for (@constCast(msg.content)) |*b| {
+        if (b.* != .image) continue;
+        if (!std.mem.eql(u8, b.image.source, "clipboard")) continue;
+        pasted_images.append(allocator, b.image) catch continue;
+        b.image.data = "";
+        b.image.source = "";
+    }
+}
+
 /// 摘掉历史末尾紧邻的、重发会再生成的帧。
 fn takebackDropRegenerable(h: *std.ArrayList(llm.Message)) void {
     while (h.items.len > 1) {
@@ -308,6 +323,7 @@ fn takebackRewindTurn(h: *std.ArrayList(llm.Message), prompt_idx: usize) void {
         }
         turn_history.freeMessage(m, allocator);
     }
+    harvestPastedImages(h.items[prompt_idx]);
     turn_history.freeMessage(h.items[prompt_idx], allocator);
     h.shrinkRetainingCapacity(prompt_idx);
     var k = kept.items.len;
@@ -952,6 +968,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             if (prompt_idx) |pi| {
                 prompt_ts = h.items[pi].timestamp;
                 if (h.items.len - 1 == pi) {
+                    harvestPastedImages(h.items[h.items.len - 1]);
                     takebackPopFree(h); // 提问还没被回答：只弹它
                 } else {
                     takebackRewindTurn(h, pi);
@@ -1939,18 +1956,37 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     .timestamp = util_time.nowMillis(),
                 });
             }
-            // Ctrl+V 粘进来的图：随这条提问入史；命令行提交（/ 开头）时丢弃。
-            var n_pasted: usize = pasted_images.items.len;
-            if (n_pasted > 0 and std.mem.startsWith(u8, std.mem.trim(u8, input, " \t\r\n"), "/")) {
-                pastedFreeAll();
-                n_pasted = 0;
+            // Ctrl+V 粘进来的图：随这条提问入史——但只附占位 `[图 #N]` 还在文本里的
+            // 那些张（2026-12-16 审查：此前不管占位在不在全附上，用户删掉占位想丢图
+            // 丢不掉）。命令行提交（/ 开头）时全部丢弃。
+            var kept_images: usize = 0;
+            {
+                var keep: usize = 0;
+                for (pasted_images.items, 0..) |img, i| {
+                    var tok: [24]u8 = undefined;
+                    const tok_s = std.fmt.bufPrint(&tok, "[图 #{d}]", .{i + 1}) catch "";
+                    const wanted = tok_s.len > 0 and std.mem.indexOf(u8, input, tok_s) != null;
+                    if (wanted) {
+                        pasted_images.items[keep] = img;
+                        keep += 1;
+                    } else {
+                        allocator.free(img.data);
+                        if (img.source.len > 0) allocator.free(img.source);
+                    }
+                }
+                pasted_images.shrinkRetainingCapacity(keep);
+                kept_images = keep;
             }
-            var user_blocks = try allocator.alloc(llm.ContentBlock, 1 + prompt_images.len + n_pasted);
+            if (kept_images > 0 and std.mem.startsWith(u8, std.mem.trim(u8, input, " \t\r\n"), "/")) {
+                pastedFreeAll();
+                kept_images = 0;
+            }
+            var user_blocks = try allocator.alloc(llm.ContentBlock, 1 + prompt_images.len + kept_images);
             user_blocks[0] = .{ .text = try allocator.dupe(u8, input) };
             for (prompt_images, 0..) |img, i| user_blocks[1 + i] = .{ .image = img };
             if (prompt_images.len > 0) allocator.free(prompt_images);
             for (pasted_images.items, 0..) |img, i| user_blocks[1 + prompt_images.len + i] = .{ .image = img };
-            if (n_pasted > 0) pasted_images.clearRetainingCapacity(); // 所有权移交 history
+            if (kept_images > 0) pasted_images.clearRetainingCapacity(); // 所有权移交 history
             const prompt_at = util_time.nowMillis();
             try history.append(allocator, .{
                 .role = .user,

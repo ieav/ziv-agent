@@ -6747,6 +6747,93 @@ def s93_mcp_stdio_autostart_with_args():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s94_pasted_image_survives_takeback_and_follows_its_token():
+    """Ctrl+V 粘的图（2026-12-16 审查）：① 发送后 Esc 整回合撤回 → 图收回待提交列表，
+    重发的请求仍带图；② 文本里删掉 `[图 #1]` 占位再发 → 不附图（删占位 = 丢图）。"""
+    import platform, subprocess as _sp, json as _json
+    if platform.system() != "Darwin":
+        return "skipped (not macOS)"
+    _make_png("/tmp/ziv_s94_clip.png", 120, 90, (40, 40, 220))
+    try:
+        r = _sp.run(["osascript", "-e", 'set the clipboard to (read (POSIX file "/tmp/ziv_s94_clip.png") as «class PNGf»)'],
+                     capture_output=True, timeout=15)
+    except Exception:
+        return "skipped (osascript unavailable)"
+    if r.returncode != 0:
+        return "skipped (clipboard unavailable)"
+    mock = _ScriptedGateway("tool_then_slow")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.send("\x16")
+            z.read_until("[附图] 剪贴板", 10)
+            z.drain(0.4)
+            # ① 工具一轮 → 慢流里 Esc（整回合撤回）→ 重发
+            mock.mode = "tool_then_slow"
+            mock.steps = 0
+            mock.bodies.clear()
+            z.send("look and tell me\r")
+            z.read_until("⏺ Bash", 15)
+            n0 = len(mock.request_times)
+            for _ in range(1500):
+                if len(mock.request_times) >= n0 + 1:
+                    break
+                z.drain(0.05)
+            z.read_until_seen("第2轮", 15)
+            while time.time() - mock.request_times[n0] < 4.5:
+                time.sleep(0.02)
+            z.clear_buf()
+            z.send("\x1b")
+            z.read_until("已中断", 10)
+            z.drain(1.0)
+            first_req = _json.dumps(mock.bodies[0])
+            if '"image_url"' not in first_req:
+                raise Fail("the first request did not carry the pasted image")
+            # 重发：预填里 [图 #1] 还在；图应重新附上
+            mock.mode = "script"
+            mock.script = []
+            mock.steps = 0
+            mock.bodies.clear()
+            z.send("\r")  # 原样重发预填
+            z.read_until_seen("完成", 20)
+            z.drain(0.4)
+            _settle(z, 0.3)
+            if not mock.bodies:
+                raise Fail("the resend never reached the gateway")
+            resend_req = _json.dumps(mock.bodies[0], ensure_ascii=False)
+            if '"image_url"' not in resend_req:
+                raise Fail("the pasted image was lost on takeback + resend")
+            if "已附带" in resend_req and "@shot" in resend_req:
+                raise Fail("unexpected @-image path")
+            # ② 新一轮：Ctrl+V 再粘一张，然后把占位删掉再发 → 不附图
+            mock.mode = "script"
+            mock.steps = 0
+            mock.bodies.clear()
+            z.clear_buf()
+            z.send("\x16")
+            z.read_until("[附图] 剪贴板", 10)
+            z.drain(0.3)
+            z.send("\x15")  # Ctrl+U 删到行首（占位一起没了）
+            z.drain(0.2)
+            z.send("no image please\r")
+            z.read_until_seen("完成", 20)
+            z.drain(0.4)
+            # 只看最后一条 user 消息（前面的回合本来就带图）。
+            last_user = [mm for mm in mock.bodies[0]["messages"] if mm.get("role") == "user"][-1]
+            if isinstance(last_user.get("content"), list) and any(b.get("type") == "image_url" for b in last_user["content"]):
+                raise Fail("an image was attached although its placeholder was deleted")
+            last_text = last_user["content"] if isinstance(last_user.get("content"), str) else "".join(b.get("text", "") for b in last_user["content"])
+            if "图 #1" in last_text:
+                raise Fail("Ctrl+U did not remove the placeholder token: " + last_text[:120])
+            quit_and_wait(z)
+            return "pasted image: restored on takeback + resend; dropped when its placeholder is deleted ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -6840,6 +6927,7 @@ SCENARIOS = [
     ("S90 @image reaches the model as image_url; a 400 strips images and retries once", s90_at_image_goes_to_the_model_and_400_strips),
     ("S92 Ctrl+V pastes a clipboard image into the prompt", s92_ctrl_v_pastes_clipboard_image),
     ("S93 a stdio MCP server in mcp.json auto-connects at startup (args verbatim, tool callable)", s93_mcp_stdio_autostart_with_args),
+    ("S94 a pasted image survives Esc takeback + resend; deleting its placeholder drops it", s94_pasted_image_survives_takeback_and_follows_its_token),
 ]
 
 
