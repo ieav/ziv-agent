@@ -6834,6 +6834,55 @@ def s94_pasted_image_survives_takeback_and_follows_its_token():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s95_aborted_turn_summary():
+    """中断回合的耗时汇总（2026-12-16 审查）：此前那段写成 `if (regionUp()) {…}`，
+    中断路径 region 已撤、整块跳过——"⏱ 中断" 行与 turn(aborted) 日志从来没出过。"""
+    mock = _ScriptedGateway("tool_then_slow")
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            mock.mode = "tool_then_slow"
+            mock.steps = 0
+            n0 = len(mock.request_times)
+            z.send("run the probe\r")
+            z.read_until("⏺ Bash", 15)
+            for _ in range(1500):
+                if len(mock.request_times) >= n0 + 2:
+                    break
+                z.drain(0.05)
+            z.read_until_seen("第2轮", 15)
+            while time.time() - mock.request_times[n0 + 1] < 4.5:
+                time.sleep(0.02)
+            z.clear_buf()
+            z.send("\x1b")
+            out = z.read_until("已中断", 10)
+            out += z.drain(1.0)
+            if "⏱ 中断 · LLM 1次" not in out or "工具 1个" not in out:
+                raise Fail("no aborted-turn summary line: " + out[-400:])
+            with open(os.path.join(d, ".ziv", "logs", "ziv.log"), encoding="utf-8", errors="replace") as f:
+                if "turn(aborted): llm 1 calls" not in f.read():
+                    raise Fail("turn(aborted) not logged")
+            # 正常回合：完成行，不出现中断汇总
+            mock.mode = "script"
+            mock.script = []
+            mock.steps = 0
+            _settle(z, 0.4)
+            z.clear_buf()
+            z.send("plain question\r")
+            out = z.read_until_seen("完成", 20)
+            out += z.drain(0.5)
+            tail = out.split("plain question")[-1]
+            if "⏱" in tail or "✓ 完成" not in tail:
+                raise Fail("normal turn summary wrong: " + tail[-300:])
+            quit_and_wait(z)
+            return "aborted turn: ⏱ line + turn(aborted) log; normal turn unaffected ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -6928,6 +6977,7 @@ SCENARIOS = [
     ("S92 Ctrl+V pastes a clipboard image into the prompt", s92_ctrl_v_pastes_clipboard_image),
     ("S93 a stdio MCP server in mcp.json auto-connects at startup (args verbatim, tool callable)", s93_mcp_stdio_autostart_with_args),
     ("S94 a pasted image survives Esc takeback + resend; deleting its placeholder drops it", s94_pasted_image_survives_takeback_and_follows_its_token),
+    ("S95 an aborted turn prints its ⏱ summary and logs turn(aborted); normal turns don't", s95_aborted_turn_summary),
 ]
 
 

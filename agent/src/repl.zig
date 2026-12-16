@@ -3466,81 +3466,84 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // stays as the transcript tail, and the next prompt renders
         // exactly where the input row was. Zero-usage turns (nothing was
         // generated) keep the plain regionEnd + spacer.
-        if (lineinput.regionUp()) {
-            region_wr.flushTableBlock();
-            if (turn_in + turn_out > 0) {
-                var sb: [192]u8 = undefined;
-                var llm_tb: [24]u8 = undefined;
-                var tool_tb: [24]u8 = undefined;
-                var total_tb: [24]u8 = undefined;
+        if (turn_completed_normally) region_wr.flushTableBlock();
+        // 2026-12-16 审查修正：此前写成 `if (regionUp()) { … if (usage>0) {完成} else {中断} }`——
+        // 中断路径 region 已撤，整块被跳过，"⏱ 中断" 行和 turn(aborted) 日志从来没出过
+        // （实测确认）；正常完成但 usage 为 0 的回合反而会走进"中断"分支。改按显式的
+        // turn_completed_normally 分：正常且 usage>0 → 冻结完成行；其余 → regionEnd（幂等），
+        // 其中非正常的打中断汇总。
+        if (turn_completed_normally and turn_in + turn_out > 0) {
+            var sb: [192]u8 = undefined;
+            var llm_tb: [24]u8 = undefined;
+            var tool_tb: [24]u8 = undefined;
+            var total_tb: [24]u8 = undefined;
+            var think_tb: [40]u8 = undefined;
+            var ctb: [16]u8 = undefined;
+            const think_seg: []const u8 = if (turn_reasoning_tokens > 0)
+                (std.mem.print(&think_tb, " · 思考 {s}", .{format_mod.writeCompactTokens(&ctb, turn_reasoning_tokens)}) catch "")
+            else
+                "";
+            // Non-empty fallback: regionStatus("") would erase the
+            // region rows instead of freezing a summary.
+            // 时长走 util/time.writeElapsed（分/时分级）；思考 token
+            // （2026-12-06）只在 >0 时出现——优化/写功能类任务里它就是
+            // 回合耗时的九成，一眼看出"时间花在想还是花在做"。
+            const summary = std.mem.print(&sb, "✓ 完成 · in {d} → out {d} · LLM {d}次 {s} · 工具 {d}个 {s} · 总 {s}{s}", .{
+                turn_in,
+                turn_out,
+                turn_llm_calls,
+                util_time.writeElapsed(&llm_tb, turn_llm_ms, .precise),
+                turn_tool_calls,
+                util_time.writeElapsed(&tool_tb, turn_tool_ms, .precise),
+                util_time.writeElapsed(&total_tb, util_time.nowMillis() - turn_t0, .precise),
+                think_seg,
+            }) catch "✓ 完成";
+            lineinput.regionStatus(w, summary);
+            // 冻结进转写的是完整原文：实时状态缓冲只有 96 字节
+            // （lineinput.pending_status_buf），真实量级的回合里行尾的
+            // 「· 思考 N」会被它切掉（2026-12-06 复查实测）。
+            lineinput.regionFreeze(w, summary);
+            // Same numbers into the persistent log — the frozen row
+            // scrolls away; ziv.log is where post-mortems read.
+            logger.info("turn: llm {d} calls {d}ms · tools {d} calls {d}ms · reasoning {d} tok · total {d}ms", .{ turn_llm_calls, turn_llm_ms, turn_tool_calls, turn_tool_ms, turn_reasoning_tokens, util_time.nowMillis() - turn_t0 });
+        } else {
+            lineinput.regionEnd(w);
+            // Aborted/failed exits (Esc, TTFT give-up, transport error)
+            // arrive with the region already down — the frozen-row
+            // summary above never runs, so the turn's cost was silent
+            // (2026-11-05 23:51 incident: 157.9s spent, TUI showed
+            // nothing). Same breakdown, as a transcript line instead.
+            if (!turn_completed_normally and (turn_llm_calls > 0 or turn_tool_calls > 0)) {
+                var all_llm_tb: [24]u8 = undefined;
+                var all_tool_tb: [24]u8 = undefined;
+                var abort_tb: [24]u8 = undefined;
                 var think_tb: [40]u8 = undefined;
                 var ctb: [16]u8 = undefined;
                 const think_seg: []const u8 = if (turn_reasoning_tokens > 0)
                     (std.mem.print(&think_tb, " · 思考 {s}", .{format_mod.writeCompactTokens(&ctb, turn_reasoning_tokens)}) catch "")
                 else
                     "";
-                // Non-empty fallback: regionStatus("") would erase the
-                // region rows instead of freezing a summary.
-                // 时长走 util/time.writeElapsed（分/时分级）；思考 token
-                // （2026-12-06）只在 >0 时出现——优化/写功能类任务里它就是
-                // 回合耗时的九成，一眼看出"时间花在想还是花在做"。
-                const summary = std.mem.print(&sb, "✓ 完成 · in {d} → out {d} · LLM {d}次 {s} · 工具 {d}个 {s} · 总 {s}{s}", .{
-                    turn_in,
-                    turn_out,
+                const ts = task_store.global();
+                var tseg_b: [48]u8 = undefined;
+                const undone = ts.count() -| ts.completedCount();
+                const tseg: []const u8 = if (undone > 0)
+                    std.mem.print(&tseg_b, " · 未完任务 {d}（/tasks 查看）", .{undone}) catch ""
+                else
+                    "";
+                std.Io.Writer.print(ow, "  \x1b[2m⏱ 中断 · LLM {d}次 {s} · 工具 {d}个 {s} · 已进行 {s}{s}{s} · 逐步耗时见 .ziv/traces/（/trace 直读）\x1b[0m\n", .{
                     turn_llm_calls,
-                    util_time.writeElapsed(&llm_tb, turn_llm_ms, .precise),
+                    util_time.writeElapsed(&all_llm_tb, turn_llm_ms, .precise),
                     turn_tool_calls,
-                    util_time.writeElapsed(&tool_tb, turn_tool_ms, .precise),
-                    util_time.writeElapsed(&total_tb, util_time.nowMillis() - turn_t0, .precise),
+                    util_time.writeElapsed(&all_tool_tb, turn_tool_ms, .precise),
+                    util_time.writeElapsed(&abort_tb, util_time.nowMillis() - turn_t0, .precise),
                     think_seg,
-                }) catch "✓ 完成";
-                lineinput.regionStatus(w, summary);
-                // 冻结进转写的是完整原文：实时状态缓冲只有 96 字节
-                // （lineinput.pending_status_buf），真实量级的回合里行尾的
-                // 「· 思考 N」会被它切掉（2026-12-06 复查实测）。
-                lineinput.regionFreeze(w, summary);
-                // Same numbers into the persistent log — the frozen row
-                // scrolls away; ziv.log is where post-mortems read.
-                logger.info("turn: llm {d} calls {d}ms · tools {d} calls {d}ms · reasoning {d} tok · total {d}ms", .{ turn_llm_calls, turn_llm_ms, turn_tool_calls, turn_tool_ms, turn_reasoning_tokens, util_time.nowMillis() - turn_t0 });
-            } else {
-                lineinput.regionEnd(w);
-                // Aborted/failed exits (Esc, TTFT give-up, transport error)
-                // arrive with the region already down — the frozen-row
-                // summary above never runs, so the turn's cost was silent
-                // (2026-11-05 23:51 incident: 157.9s spent, TUI showed
-                // nothing). Same breakdown, as a transcript line instead.
-                if (turn_llm_calls > 0 or turn_tool_calls > 0) {
-                    var all_llm_tb: [24]u8 = undefined;
-                    var all_tool_tb: [24]u8 = undefined;
-                    var abort_tb: [24]u8 = undefined;
-                    var think_tb: [40]u8 = undefined;
-                    var ctb: [16]u8 = undefined;
-                    const think_seg: []const u8 = if (turn_reasoning_tokens > 0)
-                        (std.mem.print(&think_tb, " · 思考 {s}", .{format_mod.writeCompactTokens(&ctb, turn_reasoning_tokens)}) catch "")
-                    else
-                        "";
-                    const ts = task_store.global();
-                    var tseg_b: [48]u8 = undefined;
-                    const undone = ts.count() -| ts.completedCount();
-                    const tseg: []const u8 = if (undone > 0)
-                        std.mem.print(&tseg_b, " · 未完任务 {d}（/tasks 查看）", .{undone}) catch ""
-                    else
-                        "";
-                    std.Io.Writer.print(ow, "  \x1b[2m⏱ 中断 · LLM {d}次 {s} · 工具 {d}个 {s} · 已进行 {s}{s}{s} · 逐步耗时见 .ziv/traces/（/trace 直读）\x1b[0m\n", .{
-                        turn_llm_calls,
-                        util_time.writeElapsed(&all_llm_tb, turn_llm_ms, .precise),
-                        turn_tool_calls,
-                        util_time.writeElapsed(&all_tool_tb, turn_tool_ms, .precise),
-                        util_time.writeElapsed(&abort_tb, util_time.nowMillis() - turn_t0, .precise),
-                        think_seg,
-                        tseg,
-                    }) catch {};
-                    logger.info("turn(aborted): llm {d} calls {d}ms · tools {d} calls {d}ms · reasoning {d} tok · total {d}ms", .{ turn_llm_calls, turn_llm_ms, turn_tool_calls, turn_tool_ms, turn_reasoning_tokens, util_time.nowMillis() - turn_t0 });
-                }
-                try std.Io.Writer.writeAll(w, "\n");
+                    tseg,
+                }) catch {};
+                logger.info("turn(aborted): llm {d} calls {d}ms · tools {d} calls {d}ms · reasoning {d} tok · total {d}ms", .{ turn_llm_calls, turn_llm_ms, turn_tool_calls, turn_tool_ms, turn_reasoning_tokens, util_time.nowMillis() - turn_t0 });
             }
-            try std.Io.File.Writer.flush(&file_writer);
+            try std.Io.Writer.writeAll(w, "\n");
         }
+        try std.Io.File.Writer.flush(&file_writer);
 
         // T5.2 Stop 钩子：回合收尾（全退出路径汇聚于此）。exit 2 = 阻止
         // 收工——把续跑指令塞进 auto_submit，下一轮立即自动发送；连续
