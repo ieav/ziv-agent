@@ -6739,8 +6739,15 @@ def s93_mcp_stdio_autostart_with_args():
             # 工具真的能用：/run 调它。
             z.send('/run mcp__mock__echo {"msg":"s93"}\r')
             out = z.read_until("echo: s93", 15)
+            z.drain(0.4)
+            z.clear_buf()
+            # ToolSearch 搜的是运行时注册表：小写 "mcp" 能列出 MCP 工具（2026-12-16）。
+            z.send('/run ToolSearch {"query":"MCP"}\r')
+            out = z.read_until("mcp__mock__echo", 15)
+            if "No tools found" in out:
+                raise Fail("ToolSearch does not see runtime MCP tools: " + out[-300:])
             quit_and_wait(z)
-            return "stdio MCP: auto-connected at startup, args verbatim, tool callable ✓"
+            return "stdio MCP: auto-connected at startup, args verbatim, tool callable; ToolSearch finds it ✓"
         finally:
             z.close()
     finally:

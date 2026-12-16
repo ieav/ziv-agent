@@ -1395,6 +1395,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             entry.def.execute_ctx_fn = turn_ask.askUserExecute;
             entry.def.execute_ctx = @ptrCast(&ask_ctx);
         }
+        // ToolSearch（2026-12-16）：把运行时注册表交给它——搜的是当前真有的工具
+        // （含 agent 与 mcp__*），不再是内置静态表。
+        if (std.mem.eql(u8, entry.def.name, "ToolSearch")) {
+            entry.def.execute_ctx_fn = @import("tools/tool_search.zig").executeCtx;
+            entry.def.execute_ctx = @ptrCast(&reg);
+        }
     }
 
     // T9.1 plan 出环门：plan 模式下模型可调 plan_approve 呈批；批准后
