@@ -1645,15 +1645,15 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 
 **审查发现、本批未修——三档（🟢，2026-12-15 登记；锚点为登记时的行号）**
 
-- 中断回合的耗时汇总行（`⏱ 中断 · LLM N次 …`）是死代码：`repl.zig:3349` 附近的那段放在 `if (lineinput.regionUp())` 里，而所有中断路径都已先 `regionEnd(w)`——实际中断时永远不打印、不记 `turn(aborted)` 日志。
+- ~~中断回合的耗时汇总行是死代码~~ → **已修（2026-12-16 第三轮）**：那段写在 `if (regionUp())` 里、else 配的是 usage 判断——中断路径整块跳过；改按显式的 `turn_completed_normally` 分（pty S95）。原记录：`repl.zig:3349` 附近的那段放在 `if (lineinput.regionUp())` 里，而所有中断路径都已先 `regionEnd(w)`——实际中断时永远不打印、不记 `turn(aborted)` 日志。
 - ~~网关 5xx（502/503/504）不自动重试~~ → **已修（P62）**：408/502/503/504 走 2/4/8s 梯子。原记录：`llm/provider.zig:291` 归为 `ServerError`，`turn/error_recovery.zig:31-43` 只重试 429 / 断连 / 超时——网关偶发 502 直接中断整回合。
 - ~~Ollama：`llm/ollama.zig:257, 576, 607` 每轮重编 `ot_N` 且按 id 正向查名字，第 2 轮工具起 `tool_result` 的 `tool_name` 张冠李戴；请求未传 `num_ctx`（服务端默认 2K–4K，ziv 按 8K 估）；非流式路径漏 gzip 解压。~~ → **已修（P62）**
 - Claude：`llm/claude.zig` 漏读 `cache_read_input_tokens`，`/stats` 缓存命中率恒 0%。
 - Brave 搜索双层失效：`tools/web_search.zig:22` 只读环境变量、忽略 `/config` 配的 `api_keys.brave_api_key`；`knowledge/search.zig` 发的是 `Authorization: Bearer` 而非 Brave 要的 `X-Subscription-Token`（每次先失败一次再回退 DDG）。
-- `ToolSearch` 只搜内置静态表且大小写敏感：搜不到 `agent` / MCP 工具，`"bash"` 无结果（`tools/tool_search.zig`）。
+- ~~`ToolSearch` 只搜内置静态表且大小写敏感~~ → **已修（2026-12-16 第三轮）**：带上下文搜运行时注册表（含 agent / mcp__*），不区分大小写（单测 + S93）。原记录：搜不到 `agent` / MCP 工具，`"bash"` 无结果（`tools/tool_search.zig`）。
 - ~~`a = always allow` 合成的规则对危险命令偏宽~~ → **已修（P62，用户裁定 C1：精确匹配这一条，提示行写明规则）**。原记录：`rm -rf /tmp/x` → `rm -rf*`、`git push origin main` → `git push*`，并持久落盘（`tools/auth_mode.zig:285` `synthesizeAllowRule`）。
-- `FileWrite` / `FileEdit` 非原子写：写半截被杀或满盘会留下空 / 残文件（`tools/file_write.zig`、`tools/file_edit.zig`）。
-- 符号链接的技能目录和 `CLAUDE.md` / `ziv.md` 被静默忽略：`skills/loader.zig`、`rules/ziv_md.zig` 只认 `.directory` / `.file`。
+- ~~`FileWrite` / `FileEdit` 非原子写~~ → **已修（2026-12-16 第三轮）**：tmp + rename，保留原权限位、软链写到目标（单测）。原记录：写半截被杀或满盘会留下空 / 残文件（`tools/file_write.zig`、`tools/file_edit.zig`）。
+- ~~符号链接的技能目录和 `CLAUDE.md` / `ziv.md` 被静默忽略~~ → **已修（2026-12-16 第三轮）**：软链 stat 跟到目标再判类型（单测）。原记录：`skills/loader.zig`、`rules/ziv_md.zig` 只认 `.directory` / `.file`。
 - ~~记忆系统窄场景~~ → **三处都已修（P62）**。原记录：多窗口抢同一 `.reply` 时败者可能误报「连续 3 次解析失败放弃存档」（`memory_ops.zig`）；向量重建第一条就标记新版本、中途被杀会漏索引（`vec_dedup.zig`）；同步提取档超时丢弃的线程与 `existing_prompt_buf` 刷新有 UAF 竞态（`memory_ops.zig`）。
 - ~~`/run` 在主线程同步执行工具，没有 Esc 轮询~~ → **已修（2026-12-15，用户指示）**：`/run` 的工具改在工作线程上跑，主线程轮询按键，取消走与 agent 回合同一个批次取消槽位（`commands/dispatch.zig` `runToolWithEsc`）；Bash / MCP 的看门狗与 agent 派发的钩子看到槽位就停。pty **S87**（`/run Bash sleep 30` + Esc 立刻回来并打「/run 已取消」；普通 `/run` 不受影响）。
 
@@ -1729,3 +1729,12 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 核过没问题的：所有权（三入口 → history → freeMessage 的所有释放点、/run 与子代理的 owned）、三后端线格式的消息形状、线程（原子开关、主线程列表、剪贴板看门狗、连续读三次）、摘要 / 记忆 / 转录 / trace 不带图字节。没修的小项：Esc 撤回带 Ctrl+V 图的提问时图随历史释放、预填文本里的 `[图 #1]` 还在（`@图` 入口重发会重新读文件，不受影响）；`renderRefsEx` 的 OOM 路径会漏已分配的图。
 
 验证：单测 **714 pass / 7 skip / 0 fail**（721）；pty **91/91 ALL GREEN**。
+
+**第三轮（2026-12-16）：图片收口 3 条 + 三档里影响日常的 4 条 + 启动崩溃**
+
+- 🔴 **配了 stdio MCP 服务器的 ziv 自 P61 起起不来**（用户装新版后报"运行不起来"）：`connectMcpServer` 里释放 argv 的 `defer` 被写进 else 块——defer 的作用域是所在的块，if/else 一结束它就执行，argv 在 connect 之前释放、`cfg.argv` 悬空（Debug 构建 `@memcpy "arguments alias"` panic，Release 静默拷垃圾）。测试没抓到：单测直接调 `session.connect`，pty 套件的隔离 HOME 里没有 mcp.json。修：`argv_owned` 提到函数作用域；新增 `scripts/mcp_stdio_mock.py` + pty **S93**（mcp.json 带 args 的 stdio 服务器启动即连、args 原样到达子进程、工具可调）。
+- 图片三条：① Esc 撤回时 Ctrl+V 粘的图收回待提交列表（`source=="clipboard"` 的块所有权转移），重发自动附上；提交只附占位 `[图 #N]` 还在文本里的图（删占位 = 丢图）——pty **S94**。② Linux（wl-paste / xclip）/ Windows（PowerShell）剪贴板读取——**没有真机验**，只有 argv 表与类型清单的单测。③ `renderRefsEx` 错误路径 errdefer 释放已分配的图。
+- 三档里影响日常的 4 条：中断回合的 `⏱` 行与 `turn(aborted)` 日志真的出来了（实测此前从未出过；pty **S95**）；ToolSearch 搜运行时注册表、不区分大小写；FileWrite / FileEdit 原子写（保留权限位、软链写到目标——现成的 writeFileAtomic 权限写死 0o600 不能直接套）；符号链接的技能目录 / 规则文件能扫到（顺带修一处同名技能的泄漏）。
+- **没修（用户取舍）**：Claude 缓存统计（用户不用 Claude）、Brave 鉴权头与设置键（用户用 DDG）。
+
+验证：单测 **718 pass / 7 skip / 0 fail**（725）；pty **94/94 ALL GREEN**（新增 S93、S94、S95）。
