@@ -6701,6 +6701,52 @@ def s92_ctrl_v_pastes_clipboard_image():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s93_mcp_stdio_autostart_with_args():
+    """mcp.json 的 stdio 服务器在启动时自动连接（2026-12-16 启动崩溃 RCA）：P61 把
+    `defer freeArgv` 写进了 else 块——defer 的作用域是所在的块，argv 在 connect 之前
+    就被释放，Debug 构建 @memcpy "arguments alias" panic：配了 stdio MCP 服务器的
+    ziv 从 P61 起都起不来。现在：ziv 正常启动、服务器连上、`args` 原样到达子进程。"""
+    import json as _json
+    mock = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_stdio_mock.py")
+    argv_log = "/tmp/ziv_s93_argv.log"
+    try:
+        os.remove(argv_log)
+    except OSError:
+        pass
+    d = tempfile.mkdtemp(prefix="ziv-s93-")
+    try:
+        user_cfg = os.path.join(d, ".config", "ziv")
+        os.makedirs(user_cfg, exist_ok=True)
+        with open(os.path.join(user_cfg, "mcp.json"), "w") as f:
+            f.write(_json.dumps({"mcpServers": {"mock": {"command": "python3", "args": [mock, "--flag-with space", "ziv-s93-token"]}}}))
+        mock_gw = _ScriptedGateway("script")
+        mock_gw.script = []
+        z = ZivSession(reuse_dir=d, settings=_json.dumps({
+            "permission_mode": "bypass",
+            "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{mock_gw.port}/v1"}}),
+            env_extra={"MOCK_ARGV_LOG": argv_log})
+        try:
+            z.wait_prompt(30)
+            out = z.buf.decode("utf-8", "replace")
+            if "panic" in out:
+                raise Fail("ziv panicked at startup with a stdio MCP server configured: " + out[-400:])
+            if "mock connected" not in out:
+                raise Fail("the stdio MCP server was not auto-connected: " + out[-400:])
+            with open(argv_log) as f:
+                got = f.read().split("\n")
+            if got != ["--flag-with space", "ziv-s93-token"]:
+                raise Fail(f"mcp.json args did not reach the server process as-is: {got!r}")
+            # 工具真的能用：/run 调它。
+            z.send('/run mcp__mock__echo {"msg":"s93"}\r')
+            out = z.read_until("echo: s93", 15)
+            quit_and_wait(z)
+            return "stdio MCP: auto-connected at startup, args verbatim, tool callable ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -6793,6 +6839,7 @@ SCENARIOS = [
     ("S89 always-allow for a destructive command is exact and shown in the prompt", s89_always_allow_exact_for_destructive),
     ("S90 @image reaches the model as image_url; a 400 strips images and retries once", s90_at_image_goes_to_the_model_and_400_strips),
     ("S92 Ctrl+V pastes a clipboard image into the prompt", s92_ctrl_v_pastes_clipboard_image),
+    ("S93 a stdio MCP server in mcp.json auto-connects at startup (args verbatim, tool callable)", s93_mcp_stdio_autostart_with_args),
 ]
 
 

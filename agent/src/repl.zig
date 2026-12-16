@@ -4057,6 +4057,13 @@ pub fn connectMcpServer(
     errdefer alloc.free(sess.name);
     var cfg = mcp_mod.session.ServerConfig{ .name = entry.name };
     if (handshake_timeout_ms > 0) cfg.handshake_timeout_ms = handshake_timeout_ms;
+    // argv 的所有权归本函数：释放放在**函数作用域**（2026-12-16 启动崩溃 RCA）。
+    // 此前 `defer freeArgv` 写在下面的 else 块里——defer 的作用域是所在的块，
+    // if/else 一结束它就执行了：argv 提前释放、cfg.argv 悬空，session 记配置时
+    // 拷贝的是已释放内存（Debug 构建 @memcpy "arguments alias" panic，Release
+    // 静默拷垃圾）。凡是配了 stdio 类型 MCP 服务器的 ziv 从 P61 起都起不来。
+    var argv_owned: ?[][]const u8 = null;
+    defer if (argv_owned) |v| mcp_mod.config.freeArgv(alloc, v);
     if (entry.url) |u| {
         cfg.url = u;
         cfg.headers = blk: {
@@ -4075,7 +4082,7 @@ pub fn connectMcpServer(
         };
         cfg.argv = argv;
         cfg.env = entry.env;
-        defer mcp_mod.config.freeArgv(alloc, argv);
+        argv_owned = argv;
     }
     cfg.call_timeout_ms = entry.timeout_ms;
     defer if (cfg.headers.len > 0) alloc.free(cfg.headers);

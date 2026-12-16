@@ -860,3 +860,4 @@ fn scratchArena(io: std.Io) std.mem.Allocator {
     if (scratch_arena_state == null) scratch_arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     return scratch_arena_state.?.allocator();
 }
+
