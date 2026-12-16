@@ -134,10 +134,7 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     }
 
     // Write back
-    std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = path,
-        .data = new_contents.items,
-    }) catch |err| {
+    @import("../util/fs_ops.zig").writeFileAtomicPreserving(io, path, new_contents.items, alloc) catch |err| {
         return registry.ToolResult{
             .output = try alloc.print("Cannot write file: {}", .{err}),
             .is_error = true,

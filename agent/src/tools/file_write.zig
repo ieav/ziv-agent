@@ -19,10 +19,7 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     if (std.fs.path.dirname(path)) |dir| {
         if (dir.len > 0) std.Io.Dir.cwd().createDirPath(io, dir) catch {};
     }
-    std.Io.Dir.cwd().writeFile(io, .{
-        .sub_path = path,
-        .data = content,
-    }) catch |err| {
+    @import("../util/fs_ops.zig").writeFileAtomicPreserving(io, path, content, alloc) catch |err| {
         const msg = alloc.print("Failed to write '{s}': {}", .{ path, err }) catch return error.OutOfMemory;
         return registry.ToolResult{ .output = msg, .is_error = true };
     };

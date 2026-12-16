@@ -139,6 +139,45 @@ pub fn entryKindFollowing(io: std.Io, dir_path: []const u8, name: []const u8, re
     return st.kind;
 }
 
+/// 源码 / 配置文件的原子写（2026-12-16，FileWrite / FileEdit 改走这里）：
+/// tmp + rename，**保留原文件的权限**（此前两个工具直接 writeFile：写到一半被杀或
+/// 满盘会留下空 / 残文件；而 writeFileAtomic 把权限写死 0o600，源码文件套它会
+/// 丢可执行位、变 0600）。新文件用默认权限。路径是软链时写到链接指向的目标——
+/// rename 会把软链本身换成普通文件。
+pub fn writeFileAtomicPreserving(io: std.Io, path: []const u8, data: []const u8, alloc: std.mem.Allocator) !void {
+    const target = try resolveSymlink(io, path, alloc);
+    defer if (target.ptr != path.ptr) alloc.free(target);
+    var mode: std.Io.File.Permissions = .default_file;
+    if (std.Io.Dir.cwd().statFile(io, target, .{})) |st| {
+        mode = st.permissions;
+    } else |_| {}
+    const tmp = try alloc.print("{s}.ziv-{d}.tmp", .{ target, @import("wincompat.zig").pid() });
+    defer alloc.free(tmp);
+    std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{
+        .sub_path = tmp,
+        .data = data,
+        .flags = .{ .permissions = mode },
+    }) catch |err| {
+        std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+        return err;
+    };
+    const cwd = std.Io.Dir.cwd();
+    cwd.rename(tmp, cwd, target, io) catch |err| {
+        std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+        return err;
+    };
+}
+
+/// 路径是软链 → 它指向的目标（相对路径按所在目录解析）；不是 / 读不出 → 原路径。
+fn resolveSymlink(io: std.Io, path: []const u8, alloc: std.mem.Allocator) ![]const u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.Io.Dir.cwd().readLink(io, path, &buf) catch return path;
+    const link = buf[0..n];
+    if (std.fs.path.isAbsolute(link)) return alloc.dupe(u8, link);
+    const dir = std.fs.path.dirname(path) orelse ".";
+    return alloc.print("{s}/{s}", .{ dir, link });
+}
+
 pub fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8, alloc: std.mem.Allocator) !void {
     const tmp = try alloc.print("{s}.tmp", .{path});
     defer alloc.free(tmp);
@@ -160,4 +199,53 @@ pub fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8, alloc: st
         std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
         return err;
     };
+}
+
+test "writeFileAtomicPreserving: keeps the mode, writes via the symlink target, leaves no tmp (2026-12-16)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // 权限位 / 软链语义不同
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const dir = try alloc.print("{s}/ziv_atomic_{d}", .{ @import("time.zig").tmpRoot(), @import("wincompat.zig").pid() });
+    defer alloc.free(dir);
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const path = try alloc.print("{s}/script.sh", .{dir});
+    defer alloc.free(path);
+
+    // 0755 的脚本：改写后权限不变（直接 writeFileAtomic 会把它变成 0600）。
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "old", .flags = .{ .permissions = @enumFromInt(0o755) } });
+    try writeFileAtomicPreserving(io, path, "new", alloc);
+    const st = try std.Io.Dir.cwd().statFile(io, path, .{});
+    const got_mode: u32 = @intCast(@as(std.posix.mode_t, @intFromEnum(st.permissions)));
+    try std.testing.expectEqual(@as(u32, 0o755), got_mode & 0o777); // stat 带文件类型位（S_IFREG）
+    const body = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64));
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings("new", body);
+    // 目录里没有残留的 tmp。
+    var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    var names: usize = 0;
+    while (try it.next(io)) |e| {
+        names += 1;
+        try std.testing.expect(std.mem.indexOf(u8, e.name, ".ziv-") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), names);
+
+    // 软链：写到链接指向的目标，链接本身还是链接。
+    const real = try alloc.print("{s}/real.txt", .{dir});
+    defer alloc.free(real);
+    const link = try alloc.print("{s}/link.txt", .{dir});
+    defer alloc.free(link);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = real, .data = "r0" });
+    try std.Io.Dir.cwd().symLink(io, "real.txt", link, .{});
+    try writeFileAtomicPreserving(io, link, "via link", alloc);
+    const rb = try std.Io.Dir.cwd().readFileAlloc(io, real, alloc, .limited(64));
+    defer alloc.free(rb);
+    try std.testing.expectEqualStrings("via link", rb);
+    var lbuf: [256]u8 = undefined;
+    try std.testing.expect(std.Io.Dir.cwd().readLink(io, link, &lbuf) catch 0 > 0);
 }
