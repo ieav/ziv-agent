@@ -148,7 +148,9 @@ pub const SkillLoader = struct {
         while (true) {
             const entry_opt = it.next(self.io) catch null;
             const entry = entry_opt orelse break;
-            if (entry.kind != .directory) continue;
+            // 软链指向的技能目录也算（dotfiles / 共享技能包常这么组织）。
+            var kb: [std.fs.max_path_bytes]u8 = undefined;
+            if (@import("../util/fs_ops.zig").entryKindFollowing(self.io, root, entry.name, entry.kind, &kb) != .directory) continue;
             const skill_md = self.allocator.print("{s}/{s}/SKILL.md", .{ root, entry.name }) catch continue;
             defer self.allocator.free(skill_md);
             const text = std.Io.Dir.cwd().readFileAlloc(self.io, skill_md, self.allocator, .limited(256 * 1024)) catch |e| {
@@ -183,7 +185,16 @@ pub const SkillLoader = struct {
             // Name collision: project-local replaces user-global (more
             // specific); a user skill never overwrites a project one.
             if (self.findByName(skill.name)) |existing| {
-                if (existing.source == .project or skill.source == .user) continue;
+                if (existing.source == .project or skill.source == .user) {
+                    // 丢弃的这份也要释放（2026-12-16 软链测试抓到：同层同名——真目录 +
+                    // 指向它的软链——第二个的五段字符串此前直接漏掉）。
+                    self.allocator.free(skill.name);
+                    self.allocator.free(skill.description);
+                    if (skill.when_to_use) |w| self.allocator.free(w);
+                    if (skill.tools.len > 0) self.allocator.free(skill.tools);
+                    self.allocator.free(skill.path);
+                    continue;
+                }
                 self.allocator.free(existing.name);
                 self.allocator.free(existing.description);
                 if (existing.when_to_use) |w| self.allocator.free(w);
@@ -519,4 +530,36 @@ test "reload drops stale skills and surfaces problems" {
     loader.reload();
     try std.testing.expectEqual(@as(usize, 0), loader.skills.items.len);
     try std.testing.expectEqual(@as(usize, 1), loader.problems.items.len);
+}
+
+test "a symlinked skill directory is discovered (2026-12-16)" {
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    const a = std.testing.allocator;
+    const root = try a.print("{s}/ziv_skill_symlink_{d}", .{ time_mod.tmpRoot(), wincompat.pid() });
+    defer a.free(root);
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    std.Io.Dir.cwd().createDirPath(io, root) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    const real = try a.print("{s}/real-skill", .{root});
+    defer a.free(real);
+    try std.Io.Dir.cwd().createDirPath(io, real);
+    const md = try a.print("{s}/SKILL.md", .{real});
+    defer a.free(md);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = md, .data = "---\nname: linked\ndescription: via symlink\n---\nBody.\n" });
+    const link = try a.print("{s}/link-skill", .{root});
+    defer a.free(link);
+    // 软链目录：dotfiles / 共享技能包的常见组织方式，此前被 iterate 的 .sym_link 跳过。
+    std.Io.Dir.cwd().symLink(io, real, link, .{}) catch |e| {
+        if (e == error.Unsupported or e == error.AccessDenied) return error.SkipZigTest;
+        return e;
+    };
+    var loader = SkillLoader.init(a, io);
+    defer loader.deinit();
+    loader.user_dir_override = root;
+    loader.load();
+    // 真目录 + 软链都扫到，同名去重 → 1 个。
+    try std.testing.expectEqual(@as(usize, 1), loader.skills.items.len);
+    try std.testing.expectEqualStrings("via symlink", loader.findByName("linked").?.description);
 }

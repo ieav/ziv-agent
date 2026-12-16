@@ -74,7 +74,9 @@ pub fn findInsensitive(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u
     var it = dir.iterate();
     while (true) {
         const ent = (it.next(io) catch return null) orelse return null;
-        if (ent.kind != .file) continue;
+        // 软链指向的规则文件也算（CLAUDE.md → ziv.md 这类链接）。
+        var kb: [std.fs.max_path_bytes]u8 = undefined;
+        if (@import("../util/fs_ops.zig").entryKindFollowing(io, dir_path, ent.name, ent.kind, &kb) != .file) continue;
         var nb: [64]u8 = undefined;
         if (ent.name.len > nb.len) continue;
         if (std.mem.eql(u8, std.ascii.lowerString(&nb, ent.name), want_l)) {
@@ -392,6 +394,19 @@ test "findInsensitive matches any case" {
     const hit = findInsensitive(a, io, base, "ziv.md") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("ZIV.MD", hit);
     try std.testing.expect(findInsensitive(a, io, base, "agents.md") == null);
+    // 软链指向的规则文件也算（CLAUDE.md → ziv.md 这类链接，2026-12-16）。
+    const link_path = try a.print("{s}/CLAUDE.md", .{base});
+    const target = try a.print("{s}/ZIV.MD", .{base});
+    if (std.Io.Dir.cwd().symLink(io, target, link_path, .{})) |_| {
+        const via_link = findInsensitive(a, io, base, "claude.md") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("CLAUDE.md", via_link);
+        // 指向目录的软链不算文件。
+        const dir_link = try a.print("{s}/subdir", .{base});
+        try std.Io.Dir.cwd().createDirPath(io, dir_link);
+        const dir_link_path = try a.print("{s}/dirlink", .{base});
+        try std.Io.Dir.cwd().symLink(io, dir_link, dir_link_path, .{});
+        try std.testing.expect(findInsensitive(a, io, base, "dirlink") == null);
+    } else |_| {} // 不支持软链的平台：这段跳过
 }
 
 test "generation template stitches foreign files between markers" {

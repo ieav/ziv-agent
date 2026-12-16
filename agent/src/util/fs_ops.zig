@@ -128,6 +128,17 @@ test "ensureDir" {
 /// 后即最终权限,带密钥的文件不落默认 0644)。与同文件其它一次性工具
 /// 不同,本函数接受调用方 io——调用点均在持 io 的路径上,省线程起停。
 /// 写败/rename 败原样上抛,残留 .tmp 尽力清理。
+pub const EntryKind = @TypeOf(@as(std.Io.Dir.Entry, undefined).kind);
+
+/// 目录项的真实类型：`iterate()` 对符号链接报 `.sym_link`，这里跟到目标再判
+/// （2026-12-16：技能目录 / CLAUDE.md 是软链时此前被静默跳过）。stat 失败 → 入参的 kind。
+pub fn entryKindFollowing(io: std.Io, dir_path: []const u8, name: []const u8, reported: EntryKind, buf: []u8) EntryKind {
+    if (reported != .sym_link) return reported;
+    const full = std.mem.print(buf, "{s}/{s}", .{ dir_path, name }) catch return reported;
+    const st = std.Io.Dir.cwd().statFile(io, full, .{}) catch return reported;
+    return st.kind;
+}
+
 pub fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8, alloc: std.mem.Allocator) !void {
     const tmp = try alloc.print("{s}.tmp", .{path});
     defer alloc.free(tmp);
