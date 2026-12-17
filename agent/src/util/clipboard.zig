@@ -1,9 +1,11 @@
 //! 系统剪贴板里的图（2026-12-16，TODO P63）：Ctrl+V 粘贴截图。
 //!
 //! 终端的粘贴事件只传文本，图要自己读剪贴板。
-//!   macOS   `osascript`（系统自带，不用装 pngpaste）：`clipboard info` 看有没有
-//!           «class PNGf»，`the clipboard as «class PNGf»` 拿到 `«data PNGf<hex>»`
-//!           文本，hex 解开就是 PNG 字节。
+//!   macOS   `osascript -l JavaScript`（系统自带，不用装 pngpaste）：JXA 经 AppKit
+//!           把剪贴板的 PNG 直接**写成临时文件**再读（2026-12-16 改）。此前走
+//!           `the clipboard as «class PNGf»` 让 AppleScript 吐十六进制文本——一张
+//!           385 KB 的图 osascript 自己 2.2 s、再解 77 万字符 hex 又 3 s；JXA
+//!           写文件 0.05 s。剪贴板只有 JPEG/TIFF 时经 NSImage 转 PNG。
 //!   Linux   Wayland `wl-paste --type image/png` / X11 `xclip -t image/png -o`：输出
 //!           直接是字节；类型清单看有没有图。两个工具都要用户自己装。
 //!   Windows PowerShell `Get-Clipboard -Format Image` 存成临时 PNG 再读。
@@ -116,6 +118,13 @@ pub fn typesListHasImage(list: []const u8) bool {
 
 const ps_has_image = "if (Get-Clipboard -Format Image) { 'yes' } else { 'no' }";
 
+/// 临时文件名去重：pid + 进程内序号（Zig 0.17 没有 std.crypto.random）。
+var tmp_seq: std.atomic.Value(u32) = .init(0);
+fn tmpUniq() u32 {
+    const pid32: u32 = @truncate(@as(u64, @bitCast(wincompat.pid())));
+    return pid32 ^ tmp_seq.fetchAdd(1, .monotonic) *% 7919;
+}
+
 /// 剪贴板里有没有图。
 pub fn hasImage(alloc: std.mem.Allocator, io: std.Io) bool {
     switch (builtin.os.tag) {
@@ -146,8 +155,28 @@ fn linuxToolEnv() ?LinuxTool {
     return null;
 }
 
+/// JXA：剪贴板的 PNG 字节原样写到 argv[0]；没有 PNG 类型（只有 JPEG/TIFF）就经
+/// NSImage → bitmap rep 转 PNG。成功 'yes'，剪贴板没有图 'no'。
+const jxa_write_png =
+    \\ObjC.import('AppKit');
+    \\function run(argv) {
+    \\  const pb = $.NSPasteboard.generalPasteboard;
+    \\  var d = pb.dataForType($.NSPasteboardTypePNG);
+    \\  if (d.isNil()) {
+    \\    const img = $.NSImage.alloc.initWithPasteboard(pb);
+    \\    if (img.isNil()) return 'no';
+    \\    const rep = $.NSBitmapImageRep.imageRepWithData(img.TIFFRepresentation);
+    \\    if (rep.isNil()) return 'no';
+    \\    d = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+    \\    if (d.isNil()) return 'no';
+    \\  }
+    \\  return d.writeToFileAtomically(argv[0], true) ? 'yes' : 'no';
+    \\}
+;
+
 /// `«data PNGf89504e47…»` → 字节。类名固定 4 个字符（PNGf / JPEG…——"f" 本身是
 /// 十六进制字符，不能按"到第一个 hex 为止"切）；到 `»` 为止是 hex。不认识 → null。
+/// 读取已改走 JXA 写文件，这里只留给旧路径的单测。
 pub fn parseAppleScriptData(text: []const u8, alloc: std.mem.Allocator) ?[]u8 {
     const marker = std.mem.indexOf(u8, text, "«data ") orelse return null;
     const rest_all = text[marker + "«data ".len ..];
@@ -181,10 +210,14 @@ fn hexVal(c: u8) u8 {
 pub fn readImage(alloc: std.mem.Allocator, io: std.Io) ClipboardError!ClipboardImage {
     switch (builtin.os.tag) {
         .macos => {
-            if (!hasImage(alloc, io)) return error.NoImage;
-            const text = capture(alloc, io, &.{ "osascript", "-e", "the clipboard as «class PNGf»" }) catch return error.ReadFailed;
-            defer alloc.free(text);
-            const data = parseAppleScriptData(text, alloc) orelse return error.ReadFailed;
+            // JXA 把剪贴板的图写成临时 PNG（见文件头）；'no' = 剪贴板里没有图。
+            const tmp = alloc.print("{s}/ziv-clip-{d}.png", .{ @import("env.zig").get("TMPDIR") orelse "/tmp", tmpUniq() }) catch return error.OutOfMemory;
+            defer alloc.free(tmp);
+            const out = capture(alloc, io, &.{ "osascript", "-l", "JavaScript", "-e", jxa_write_png, tmp }) catch return error.ReadFailed;
+            defer alloc.free(out);
+            if (std.mem.indexOf(u8, out, "yes") == null) return error.NoImage;
+            const data = std.Io.Dir.cwd().readFileAlloc(io, tmp, alloc, .limited(CAP)) catch return error.ReadFailed;
+            std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
             return .{ .media_type = .png, .data = data };
         },
         .linux => {
@@ -198,7 +231,7 @@ pub fn readImage(alloc: std.mem.Allocator, io: std.Io) ClipboardError!ClipboardI
         },
         .windows => {
             // PowerShell 把剪贴板里的图存成临时 PNG 再读（Get-Clipboard 不能直接吐字节）。
-            const tmp = alloc.print("{s}\\ziv-clip-{d}.png", .{ @import("env.zig").get("TEMP") orelse "C:\\Windows\\Temp", std.crypto.random.int(u32) }) catch return error.OutOfMemory;
+            const tmp = alloc.print("{s}\\ziv-clip-{d}.png", .{ @import("env.zig").get("TEMP") orelse "C:\\Windows\\Temp", tmpUniq() }) catch return error.OutOfMemory;
             defer alloc.free(tmp);
             const script = alloc.print("$i = Get-Clipboard -Format Image; if ($i -eq $null) {{ 'no' }} else {{ $i.Save('{s}'); 'yes' }}", .{tmp}) catch return error.OutOfMemory;
             defer alloc.free(script);

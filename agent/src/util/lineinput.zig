@@ -1354,13 +1354,13 @@ pub var on_verbose_expand: ?*const fn () void = null;
 pub var on_style_toggle: ?*const fn () []const u8 = null;
 
 /// Ctrl+V：从系统剪贴板粘一张图（2026-12-16，TODO P63）。回调自己读剪贴板、
-/// 把图存进待提交列表，返回要插进编辑器的占位文本（如 `[图 #1]`）；null = 没有
+/// 把图存进待提交列表，返回要插进编辑器的占位文本（如 `[Image #1]`）；null = 没有
 /// 图 / 失败（回调自己打说明行）。与 on_style_toggle 同形——lineinput 不懂剪贴板。
 pub var on_paste_image: ?*const fn () ?[]const u8 = null;
 
 /// 终端粘贴落编辑器前的改写钩子（2026-12-16）：整段粘贴内容交给回调，返回
 /// 非null = 用返回文本替代原文插进编辑器（回调自己打说明行）；null = 原样插入。
-/// 用途：终端把剪贴板里的图粘成文件路径（Herdr / iTerm2 / 拖文件）→ 换成 `[图 #N]`。
+/// 用途：终端把剪贴板里的图粘成文件路径（Herdr / iTerm2 / 拖文件）→ 换成 `[Image #N]`。
 /// 提示符与回合中两条路径都经 absorbPasted，一处挂钩两边生效。
 pub var on_paste_text: ?*const fn (body: []const u8) ?[]const u8 = null;
 
@@ -3557,7 +3557,7 @@ const Editor = struct {
     /// of the exact-sized body moves into the slot (caller skips its
     /// free).
     fn absorbPasted(self: *Editor, body: []u8, plines: usize, staged: *[]u8, staged_is_slot: *bool) !void {
-        // 改写钩子先行（2026-12-16）：图片文件路径的粘贴换成 [图 #N] 占位，
+        // 改写钩子先行（2026-12-16）：图片文件路径的粘贴换成 [Image #N] 占位，
         // 不走折叠判定；回调返回 null 才按原文走下面的老路。
         if (on_paste_text) |cb| {
             if (cb(body)) |rep| {

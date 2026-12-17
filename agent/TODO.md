@@ -1704,7 +1704,7 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 | 2 | `util/image_prep.zig`：stb_image / stb_image_write 经 translate-c 门面（`deps/stb/stb_ziv.h/.c`，符号全 STATIC）解码 / 编码；缩放自己写（面积平均，只缩不放；stb 的 resize 头已从 master 移走）。规则：像素上限 8000×8000、源文件 10 MB、透明底铺白、长边 1568、JPEG q85 | 单测（手搓存储块 PNG → JPEG 同尺寸可解回；3000×2000 → 1568×1045；box 均值） |
 | 1 | `at_ref.renderRefsEx`：图片后缀 → 读 → 预处理 → 作为**提问消息的兄弟块**入史（OpenAI 格式要求图与文字同一条 user 消息）；reminder 帧留「已附带（W×H）」；提示符下打 `[附图] shot.png W×H → JPEG N KB`。老接口 `renderRefs` 不变 | 单测 + pty **S90** ① + 真机（GLM-5.4 答 "Red"） |
 | 1b | FileRead 读图片：`ToolResult.images`，`finishToolCall` 把图作为同一条 user 消息里 tool_result 之后的兄弟块（Claude 要求 tool_result 在前、图在后；OpenAI 的 tool 消息后接 user 内容也合法——Claude Code 同一绕法）；子代理 `executeWhitelistedFull` 带图入史、字节登记进 owned；`/run` 不入史的结果释放图；开关 `image_prep.setModelAcceptsImages` 每批次前按模型设置 | 单测 + 真机（让它 FileRead red.png + blue.png → RED=red BLUE=blue） |
-| 3 | Ctrl+V（0x16）→ `util/clipboard.zig`：macOS 走系统自带 osascript（`clipboard info` 看有没有 «class PNGf»，`the clipboard as «class PNGf»` 拿 `«data PNGf<hex>»`，类名固定 4 字符——"f" 本身是 hex 字符的坑；5s 看门狗）→ 预处理 → 待提交列表 → 编辑器插 `[图 #N]`、打 `[附图] 剪贴板 W×H`；提交时随提问入史，命令行提交时丢弃；提示符与回合中两个按键循环都接。Linux / Windows 未接 | 单测（hex 解析）+ pty **S92** + 真机（剪贴板放红图 → "Red"） |
+| 3 | Ctrl+V（0x16）→ `util/clipboard.zig`：macOS 走系统自带 osascript（`clipboard info` 看有没有 «class PNGf»，`the clipboard as «class PNGf»` 拿 `«data PNGf<hex>»`，类名固定 4 字符——"f" 本身是 hex 字符的坑；5s 看门狗）→ 预处理 → 待提交列表 → 编辑器插 `[Image #N]`、打 `[Image] 剪贴板 W×H`；提交时随提问入史，命令行提交时丢弃；提示符与回合中两个按键循环都接。Linux / Windows 未接 | 单测（hex 解析）+ pty **S92** + 真机（剪贴板放红图 → "Red"） |
 | 5 | `provider.imageSupport` 三态：Claude yes；OpenAI 兼容 / Ollama 按名字（glm-5/4.xv、gpt-4o/4.1/5、-vl、vision、llava、gemma3…→ yes；qwen3-coder、qwen2.5-coder、codegeex、gemma2…→ no；其余 unknown = 试一次）。`.no` 时三个入口都当场提示。**网关 400 兜底**：带图请求被 400 → 去掉历史里所有的图、打提示、同回合按文字重发一次，本会话不再附图 | 单测（能力表）+ pty S90 ② |
 | 6 | 存档往返（content_json 带 base64；坏 base64 降级成 `[image: undecodable]`）；trace 不存请求体，不用处理 | 单测（encode → decode） |
 
@@ -1726,14 +1726,14 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 - 🟡 子代理 fork 预算 `agent_dispatch.messageTokens` 把 image 记 0：fork 尾部带图不计数会超窗。改：按 `estimateTokens()` 算。
 - 🟡 顺带：`/run FileRead x.png` 的输出去掉"图紧随本结果"（/run 不入史，图直接释放）；删掉没人调的 `executeWhitelisted` 包装。
 
-核过没问题的：所有权（三入口 → history → freeMessage 的所有释放点、/run 与子代理的 owned）、三后端线格式的消息形状、线程（原子开关、主线程列表、剪贴板看门狗、连续读三次）、摘要 / 记忆 / 转录 / trace 不带图字节。没修的小项：Esc 撤回带 Ctrl+V 图的提问时图随历史释放、预填文本里的 `[图 #1]` 还在（`@图` 入口重发会重新读文件，不受影响）；`renderRefsEx` 的 OOM 路径会漏已分配的图。
+核过没问题的：所有权（三入口 → history → freeMessage 的所有释放点、/run 与子代理的 owned）、三后端线格式的消息形状、线程（原子开关、主线程列表、剪贴板看门狗、连续读三次）、摘要 / 记忆 / 转录 / trace 不带图字节。没修的小项：Esc 撤回带 Ctrl+V 图的提问时图随历史释放、预填文本里的 `[Image #1]` 还在（`@图` 入口重发会重新读文件，不受影响）；`renderRefsEx` 的 OOM 路径会漏已分配的图。
 
 验证：单测 **714 pass / 7 skip / 0 fail**（721）；pty **91/91 ALL GREEN**。
 
 **第三轮（2026-12-16）：图片收口 3 条 + 三档里影响日常的 4 条 + 启动崩溃**
 
 - 🔴 **配了 stdio MCP 服务器的 ziv 自 P61 起起不来**（用户装新版后报"运行不起来"）：`connectMcpServer` 里释放 argv 的 `defer` 被写进 else 块——defer 的作用域是所在的块，if/else 一结束它就执行，argv 在 connect 之前释放、`cfg.argv` 悬空（Debug 构建 `@memcpy "arguments alias"` panic，Release 静默拷垃圾）。测试没抓到：单测直接调 `session.connect`，pty 套件的隔离 HOME 里没有 mcp.json。修：`argv_owned` 提到函数作用域；新增 `scripts/mcp_stdio_mock.py` + pty **S93**（mcp.json 带 args 的 stdio 服务器启动即连、args 原样到达子进程、工具可调）。
-- 图片三条：① Esc 撤回时 Ctrl+V 粘的图收回待提交列表（`source=="clipboard"` 的块所有权转移），重发自动附上；提交只附占位 `[图 #N]` 还在文本里的图（删占位 = 丢图）——pty **S94**。② Linux（wl-paste / xclip）/ Windows（PowerShell）剪贴板读取——**没有真机验**，只有 argv 表与类型清单的单测。③ `renderRefsEx` 错误路径 errdefer 释放已分配的图。
+- 图片三条：① Esc 撤回时 Ctrl+V 粘的图收回待提交列表（`source=="clipboard"` 的块所有权转移），重发自动附上；提交只附占位 `[Image #N]` 还在文本里的图（删占位 = 丢图）——pty **S94**。② Linux（wl-paste / xclip）/ Windows（PowerShell）剪贴板读取——**没有真机验**，只有 argv 表与类型清单的单测。③ `renderRefsEx` 错误路径 errdefer 释放已分配的图。
 - 三档里影响日常的 4 条：中断回合的 `⏱` 行与 `turn(aborted)` 日志真的出来了（实测此前从未出过；pty **S95**）；ToolSearch 搜运行时注册表、不区分大小写；FileWrite / FileEdit 原子写（保留权限位、软链写到目标——现成的 writeFileAtomic 权限写死 0o600 不能直接套）；符号链接的技能目录 / 规则文件能扫到（顺带修一处同名技能的泄漏）。
 - **没修（用户取舍）**：Claude 缓存统计（用户不用 Claude）、Brave 鉴权头与设置键（用户用 DDG）。
 
@@ -1743,7 +1743,15 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 
 用户在 Herdr 里 Cmd+V 粘一张图，ziv 打 `Unknown command: /Users/…/xxx.png`。根因：Herdr / iTerm2 / Terminal.app 不传图，只把**文件路径**当文本粘进来；路径以 `/` 开头，进了斜杠命令分发（`commands/dispatch.zig` 的 Unknown 分支）。Claude Code 同场景显示 `[Image #N]`。
 
-- 修法：`lineinput` 加 `on_paste_text` 钩子，挂在 `absorbPasted` 顶部（提示符与回合中两条路径共用一处）；repl 的 `onPastedText` 认「整段粘贴只含图片文件路径」（先按整体试一次——iTerm2 不转义空格；再按空白拆——Terminal.app 把空格转义成 `\ `；`~/` 展开；最多 8 个），先验后附——读文件走 `image_prep.prepare` 进待提交列表，编辑器里换成 `[图 #N]`，打 `[附图] 文件名 W×H → JPEG N KB`。非图片内容一律原样插入。
+- 修法：`lineinput` 加 `on_paste_text` 钩子，挂在 `absorbPasted` 顶部（提示符与回合中两条路径共用一处）；repl 的 `onPastedText` 认「整段粘贴只含图片文件路径」（先按整体试一次——iTerm2 不转义空格；再按空白拆——Terminal.app 把空格转义成 `\ `；`~/` 展开；最多 8 个），先验后附——读文件走 `image_prep.prepare` 进待提交列表，编辑器里换成 `[Image #N]`，打 `[Image] 文件名 W×H → JPEG N KB`。非图片内容一律原样插入。
 - 顺手：手输 / 拖进来的绝对路径是已存在的文件 → 不再报 Unknown command（图片改成 `@` 引用附图，其它当普通消息发）；附图说明里小于 10 KB 的图不再显示 `0 KB`。
-- 闭环复查（用户要求）补一处：撤回收图原来只认 `source=="clipboard"`，终端粘的路径图撤回后占位还在、图没了（重发静默丢图）。现在粘贴来源统一带标记（`pasted:<path>`），撤回时一并收回；收回到列表末尾后序号会变（之前 Ctrl-C 丢过带图的草稿就错位），文本里第 j 个 `[图 #N]` 对应第 j 张收回的图，预填文本按「原 N → 新序号」改写——Ctrl+V 那条老路同样受益。
-- 验证：单测 +3（分词、去转义、来源判定 + 占位序号查找/改写）；pty **S96**（转义 / 不转义两种带空格路径 → `[图 #N]`、请求带 image_url 且 user 文本无路径、`/etc/hosts` 原样、丢草稿后粘成 `[图 #2]` → 回合中 Esc 撤回 → 预填改成 `[图 #1]`、重发带图）；S1 / S2 / S6 / S7 / S10 / S13 / S20 / S24 / S35 / S90 / S92 / S94 回归通过。单测 **721 pass / 7 skip / 0 fail**（728）。
+- 闭环复查（用户要求）补一处：撤回收图原来只认 `source=="clipboard"`，终端粘的路径图撤回后占位还在、图没了（重发静默丢图）。现在粘贴来源统一带标记（`pasted:<path>`），撤回时一并收回；收回到列表末尾后序号会变（之前 Ctrl-C 丢过带图的草稿就错位），文本里第 j 个 `[Image #N]` 对应第 j 张收回的图，预填文本按「原 N → 新序号」改写——Ctrl+V 那条老路同样受益。
+- 验证：单测 +3（分词、去转义、来源判定 + 占位序号查找/改写）；pty **S96**（转义 / 不转义两种带空格路径 → `[Image #N]`、请求带 image_url 且 user 文本无路径、`/etc/hosts` 原样、丢草稿后粘成 `[Image #2]` → 回合中 Esc 撤回 → 预填改成 `[Image #1]`、重发带图）；S1 / S2 / S6 / S7 / S10 / S13 / S20 / S24 / S35 / S90 / S92 / S94 回归通过。单测 **721 pass / 7 skip / 0 fail**（728）。
+
+### 用户实测补修二（2026-12-16）：Ctrl+V 大图慢；占位改 `[Image #N]`
+
+实测 4032×3024 的 RGBA 图（385 KB）：Herdr 粘路径 0.93 s（debug 构建；ReleaseFast 0.07 s——用户本地装的是 debug 版），**Ctrl+V 5.4 s**。根因：macOS 读剪贴板走 `the clipboard as «class PNGf»`，AppleScript 把图转成十六进制文本（osascript 自己 2.2 s），ziv 再逐字节解 77 万字符（debug 下 ~3 s）。改成 `osascript -l JavaScript` 经 AppKit 把剪贴板 PNG 直接写成临时文件再读（`clipboard.zig` `jxa_write_png`；只有 JPEG/TIFF 时经 NSImage 转 PNG）：同一张图 **1.1 s**（debug）。顺带把 Windows 分支里编不过的 `std.crypto.random` 换成 pid+序号（该分支在 mac 上从不编译，此前没暴露）。
+
+占位符 `[图 #N]` → `[Image #N]`（Claude Code 同款，用户要求），说明行标签 `[附图]` → `[Image]`。匹配新旧前缀都认（旧会话撤回的草稿），生成只出新前缀。本地安装脚本（ReleaseFast + 环境识别）讨论后用户决定不要。
+
+没动：发送后的等待（454 KB JPEG → base64 上传 + 模型视觉编码）是网关 / 模型侧的；长边 1568 不降（GLM 看小图会错）。

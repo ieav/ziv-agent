@@ -6598,7 +6598,7 @@ def _make_png(path, w, h, rgb):
 
 def s90_at_image_goes_to_the_model_and_400_strips():
     """`@图片`（2026-12-16，TODO P63）：① 请求里带 image_url（base64 JPEG），提示符下打
-    [附图] 行；② 网关对带图请求回 400 → ziv 去掉图按文字重发一次、打提示，本会话不再附图。"""
+    [Image] 行；② 网关对带图请求回 400 → ziv 去掉图按文字重发一次、打提示，本会话不再附图。"""
     import json as _json
     mock = _ScriptedGateway("script")
     mock.script = []
@@ -6614,8 +6614,8 @@ def s90_at_image_goes_to_the_model_and_400_strips():
             z.send("describe @shot.png\r")
             out = z.read_until_seen("完成", 20)
             out += z.drain(0.5)
-            if "[附图] shot.png" not in out:
-                raise Fail("no [附图] line: " + out[-400:])
+            if "[Image] shot.png" not in out:
+                raise Fail("no [Image] line: " + out[-400:])
             req = _json.dumps(mock.bodies[0], ensure_ascii=False)
             if '"image_url"' not in req or "data:image/jpeg;base64," not in req:
                 raise Fail("the request carried no image_url: " + req[:300])
@@ -6658,8 +6658,8 @@ def s90_at_image_goes_to_the_model_and_400_strips():
 
 
 def s92_ctrl_v_pastes_clipboard_image():
-    """Ctrl+V 粘贴剪贴板里的图（2026-12-16，TODO P63，macOS）：编辑器插 `[图 #N]`、
-    打 [附图] 行，提交后请求里带 image_url。需要 osascript（macOS 自带）；
+    """Ctrl+V 粘贴剪贴板里的图（2026-12-16，TODO P63，macOS）：编辑器插 `[Image #N]`、
+    打 [Image] 行，提交后请求里带 image_url。需要 osascript（macOS 自带）；
     会覆盖系统剪贴板。其它平台 / 无剪贴板时跳过。"""
     import platform, subprocess as _sp, json as _json
     if platform.system() != "Darwin":
@@ -6679,10 +6679,10 @@ def s92_ctrl_v_pastes_clipboard_image():
         try:
             z.wait_prompt()
             z.send("\x16")  # Ctrl+V
-            out = z.read_until("[附图] 剪贴板 120×90", 10)
+            out = z.read_until("[Image] 剪贴板 120×90", 10)
             out += z.drain(0.5)
-            if "[图 #1]" not in out:
-                raise Fail("the editor did not get the [图 #1] token: " + out[-300:])
+            if "[Image #1]" not in out:
+                raise Fail("the editor did not get the [Image #1] token: " + out[-300:])
             mock.mode = "script"
             mock.steps = 0
             mock.bodies.clear()
@@ -6691,10 +6691,10 @@ def s92_ctrl_v_pastes_clipboard_image():
             z.drain(0.3)
             if not mock.bodies or '"image_url"' not in _json.dumps(mock.bodies[0], ensure_ascii=False):
                 raise Fail("the pasted image did not reach the request")
-            if "[图 #1]" not in _json.dumps(mock.bodies[0], ensure_ascii=False):
+            if "[Image #1]" not in _json.dumps(mock.bodies[0], ensure_ascii=False):
                 raise Fail("the token text is not in the prompt")
             quit_and_wait(z)
-            return "Ctrl+V → [图 #1] in the editor, image_url on the wire ✓"
+            return "Ctrl+V → [Image #1] in the editor, image_url on the wire ✓"
         finally:
             z.close()
     finally:
@@ -6756,7 +6756,7 @@ def s93_mcp_stdio_autostart_with_args():
 
 def s94_pasted_image_survives_takeback_and_follows_its_token():
     """Ctrl+V 粘的图（2026-12-16 审查）：① 发送后 Esc 整回合撤回 → 图收回待提交列表，
-    重发的请求仍带图；② 文本里删掉 `[图 #1]` 占位再发 → 不附图（删占位 = 丢图）。"""
+    重发的请求仍带图；② 文本里删掉 `[Image #1]` 占位再发 → 不附图（删占位 = 丢图）。"""
     import platform, subprocess as _sp, json as _json
     if platform.system() != "Darwin":
         return "skipped (not macOS)"
@@ -6774,7 +6774,7 @@ def s94_pasted_image_survives_takeback_and_follows_its_token():
         try:
             z.wait_prompt()
             z.send("\x16")
-            z.read_until("[附图] 剪贴板", 10)
+            z.read_until("[Image] 剪贴板", 10)
             z.drain(0.4)
             # ① 工具一轮 → 慢流里 Esc（整回合撤回）→ 重发
             mock.mode = "tool_then_slow"
@@ -6797,7 +6797,7 @@ def s94_pasted_image_survives_takeback_and_follows_its_token():
             first_req = _json.dumps(mock.bodies[0])
             if '"image_url"' not in first_req:
                 raise Fail("the first request did not carry the pasted image")
-            # 重发：预填里 [图 #1] 还在；图应重新附上
+            # 重发：预填里 [Image #1] 还在；图应重新附上
             mock.mode = "script"
             mock.script = []
             mock.steps = 0
@@ -6819,7 +6819,7 @@ def s94_pasted_image_survives_takeback_and_follows_its_token():
             mock.bodies.clear()
             z.clear_buf()
             z.send("\x16")
-            z.read_until("[附图] 剪贴板", 10)
+            z.read_until("[Image] 剪贴板", 10)
             z.drain(0.3)
             z.send("\x15")  # Ctrl+U 删到行首（占位一起没了）
             z.drain(0.2)
@@ -6831,7 +6831,7 @@ def s94_pasted_image_survives_takeback_and_follows_its_token():
             if isinstance(last_user.get("content"), list) and any(b.get("type") == "image_url" for b in last_user["content"]):
                 raise Fail("an image was attached although its placeholder was deleted")
             last_text = last_user["content"] if isinstance(last_user.get("content"), str) else "".join(b.get("text", "") for b in last_user["content"])
-            if "图 #1" in last_text:
+            if "Image #1" in last_text:
                 raise Fail("Ctrl+U did not remove the placeholder token: " + last_text[:120])
             quit_and_wait(z)
             return "pasted image: restored on takeback + resend; dropped when its placeholder is deleted ✓"
@@ -6893,7 +6893,7 @@ def s95_aborted_turn_summary():
 def s96_pasted_image_path_becomes_a_placeholder():
     """终端把剪贴板里的图粘成文件路径（2026-12-16，用户在 Herdr 里实测报 Unknown
     command）：① 括号粘贴一段图片路径（带空格：`\ ` 转义 / 不转义两种）→ 编辑器里是
-    `[图 #1]`、打 [附图] 行、不是命令；② 发出去的请求带 image_url，文本里没有路径；
+    `[Image #1]`、打 [Image] 行、不是命令；② 发出去的请求带 image_url，文本里没有路径；
     ③ 粘一段非图片路径（/etc/hosts）原样留在编辑器。"""
     import json as _json
     mock = _ScriptedGateway("script")
@@ -6911,8 +6911,8 @@ def s96_pasted_image_path_becomes_a_placeholder():
                 if "Unknown command" in out:
                     raise Fail("the image path was dispatched as a slash command: " + out[-300:])
                 # Ctrl-C 丢草稿不清待提交列表，序号接着涨——只认占位形状
-                if "[图 #" not in out or "[附图] my shot.png 160×120" not in out:
-                    raise Fail("paste did not become a [图 #1] placeholder: " + out[-400:])
+                if "[Image #" not in out or "[Image] my shot.png 160×120" not in out:
+                    raise Fail("paste did not become a [Image #1] placeholder: " + out[-400:])
                 if form in out:
                     raise Fail("the raw path is still in the editor")
                 z.send("\x03")  # 丢草稿（占位不在了 → 提交时不附）
@@ -6944,8 +6944,8 @@ def s96_pasted_image_path_becomes_a_placeholder():
             utext = _json.dumps(users, ensure_ascii=False)
             if "my shot.png" in utext or "/etc/hosts" in utext:
                 raise Fail("the path leaked into the user message: " + utext[:400])
-            # ④ 撤回闭环：粘一张（[图 #1]）Ctrl-C 丢草稿，再粘一张（占位 [图 #2]）→ 发送 →
-            #    回合中 Esc 撤回 → 图收回列表（新序号 1）、预填改写成 [图 #1] → 原样重发带图
+            # ④ 撤回闭环：粘一张（[Image #1]）Ctrl-C 丢草稿，再粘一张（占位 [Image #2]）→ 发送 →
+            #    回合中 Esc 撤回 → 图收回列表（新序号 1）、预填改写成 [Image #1] → 原样重发带图
             z.send("\x03")
             z.drain(0.3)
             z.clear_buf()
@@ -6959,8 +6959,8 @@ def s96_pasted_image_path_becomes_a_placeholder():
             z.clear_buf()
             z.send_raw("\x1b[200~" + img + "\x1b[201~")
             out = z.drain(1.0)
-            if "[图 #2]" not in out:
-                raise Fail("second paste (after a dropped draft) was not [图 #2]: " + out[-300:])
+            if "[Image #2]" not in out:
+                raise Fail("second paste (after a dropped draft) was not [Image #2]: " + out[-300:])
             z.send(" and this one\r")
             z.read_until("⏺ Bash", 15)
             n0 = len(mock.request_times)
@@ -6975,8 +6975,8 @@ def s96_pasted_image_path_becomes_a_placeholder():
             z.send("\x1b")
             out = z.read_until("已中断", 10)
             out += z.drain(1.0)
-            if "[图 #1]" not in out or "[图 #2]" in out:
-                raise Fail("takeback did not renumber the prefilled placeholder to [图 #1]: " + out[-400:])
+            if "[Image #1]" not in out or "[Image #2]" in out:
+                raise Fail("takeback did not renumber the prefilled placeholder to [Image #1]: " + out[-400:])
             mock.mode = "script"
             mock.script = []
             mock.steps = 0

@@ -225,8 +225,8 @@ fn onPasteImage() ?[]const u8 {
         return null;
     };
     var nb: [160]u8 = undefined;
-    lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&nb, "\x1b[2m[附图] 剪贴板 {d}×{d} → JPEG {s}（随下一条消息发送）\x1b[0m", .{ prep.width, prep.height, fmtKb(&kb_buf, prep.data.len) }) catch "[附图]");
-    return std.fmt.bufPrint(&paste_token_buf, "[图 #{d}]", .{pasted_images.items.len}) catch null;
+    lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&nb, "\x1b[2m[Image] 剪贴板 {d}×{d} → JPEG {s}（随下一条消息发送）\x1b[0m", .{ prep.width, prep.height, fmtKb(&kb_buf, prep.data.len) }) catch "[附图]");
+    return std.fmt.bufPrint(&paste_token_buf, "[Image #{d}]", .{pasted_images.items.len}) catch null;
 }
 
 var kb_buf: [24]u8 = undefined;
@@ -244,7 +244,7 @@ var pasted_tokens_buf: [192]u8 = undefined;
 /// **文件路径**——Herdr / iTerm2 / 往终端里拖文件都这样（Claude Code 同场景显示
 /// [Image #N]）。此前路径以 / 开头被当斜杠命令，报 Unknown command。整段粘贴
 /// 只含图片文件路径（一个或多个；Terminal.app 把空格转义成 `\ `，也认）→ 逐个
-/// 读文件附图，返回 `[图 #N]` 占位串替代原文；其它内容 → null，原样插入。
+/// 读文件附图，返回 `[Image #N]` 占位串替代原文；其它内容 → null，原样插入。
 /// 先验后附：任一路径不是图片文件就整段原样插入，不附一半。
 fn onPastedText(body_in: []const u8) ?[]const u8 {
     const c = paste_ctx orelse return null;
@@ -357,7 +357,7 @@ fn pastedAttachPath(c: *PasteCtx, raw: []const u8) bool {
         return false;
     };
     var nb: [320]u8 = undefined;
-    const note = std.fmt.bufPrint(&nb, "\x1b[2m[附图] {s} {d}×{d} → JPEG {s}（随下一条消息发送）\x1b[0m", .{ std.fs.path.basename(path), prep.width, prep.height, fmtKb(&kb_buf, prep.data.len) }) catch "[附图]";
+    const note = std.fmt.bufPrint(&nb, "\x1b[2m[Image] {s} {d}×{d} → JPEG {s}（随下一条消息发送）\x1b[0m", .{ std.fs.path.basename(path), prep.width, prep.height, fmtKb(&kb_buf, prep.data.len) }) catch "[附图]";
     lineinput.regionPrintLine(c.w, note);
     return true;
 }
@@ -367,7 +367,7 @@ fn pastedTokens(from: usize) ?[]const u8 {
     var f = std.Io.Writer.fixed(&pasted_tokens_buf);
     for (from..pasted_images.items.len) |k| {
         if (k > from) std.Io.Writer.writeAll(&f, " ") catch return null;
-        std.Io.Writer.print(&f, "[图 #{d}]", .{k + 1}) catch return null;
+        std.Io.Writer.print(&f, "[Image #{d}]", .{k + 1}) catch return null;
     }
     return f.buffered();
 }
@@ -415,12 +415,12 @@ fn takebackPopFree(h: *std.ArrayList(llm.Message)) void {
 
 /// 撤回时把提问里 **粘进来的图**（Ctrl+V 剪贴板图、终端粘的图片文件路径）收回
 /// 待提交列表（所有权转移：块里的字节指针清空，freeMessage 不会再释放），重发时
-/// 自动重新附上——2026-12-16 审查：此前图随提问一起释放，预填的 `[图 #N]` 还在、
+/// 自动重新附上——2026-12-16 审查：此前图随提问一起释放，预填的 占位 还在、
 /// 重发时图没了，没有提示。`@图` 的图块（source 是裸路径）不收回：重发时 `@`
 /// 会重新读文件，收回来会重复。
 ///
 /// 序号：收回的图追加在列表末尾，新序号未必等于原占位里的（之前 Ctrl-C 丢过
-/// 带图的草稿就会错位）——文本里第 j 个 `[图 #N]` 对应第 j 张收回的图，把
+/// 带图的草稿就会错位）——文本里第 j 个 占位 对应第 j 张收回的图，把
 /// 「原 N → 新序号」记进 pasted_renum，预填文本按它改写（renumberPasteTokens）。
 fn harvestPastedImages(msg: llm.Message) void {
     pasted_renum_n = 0;
@@ -447,22 +447,37 @@ fn isPastedImageSource(source: []const u8) bool {
     return std.mem.eql(u8, source, "clipboard") or std.mem.startsWith(u8, source, "pasted:");
 }
 
-/// 文本里第 `n` 个（0 起）`[图 #N]` 的 N；没有 → null。`[图 #` 的字节数不能数错：
-/// 图 是 3 字节，前缀共 6 字节。
-const PASTE_TOK_PFX = "[图 #";
+/// 粘贴图的占位：`[Image #N]`（2026-12-16 起，Claude Code 同款；此前是 `[图 #N]`）。
+/// 旧前缀只认不生成——旧会话撤回的草稿里还有，匹配时不能把它当普通文字。
+const PASTE_TOK_PFX = "[Image #";
+const PASTE_TOK_OLD_PFX = "[图 #";
 
+const PasteTok = struct { at: usize, v: usize, close: usize };
+
+/// 从 `from` 起找下一个占位（新旧前缀都认），数字后必须紧跟 `]`。
+fn nextPasteTok(text: []const u8, from: usize) ?PasteTok {
+    var i = from;
+    while (true) {
+        const n1 = std.mem.indexOfPos(u8, text, i, PASTE_TOK_PFX);
+        const n2 = std.mem.indexOfPos(u8, text, i, PASTE_TOK_OLD_PFX);
+        const at = if (n1 != null and n2 != null) @min(n1.?, n2.?) else (n1 orelse n2 orelse return null);
+        const digits = at + (if (n2 != null and n2.? == at) PASTE_TOK_OLD_PFX.len else PASTE_TOK_PFX.len);
+        var k = digits;
+        var v: usize = 0;
+        while (k < text.len and std.ascii.isDigit(text[k])) : (k += 1) v = v * 10 + (text[k] - '0');
+        if (k < text.len and text[k] == ']' and k > digits) return .{ .at = at, .v = v, .close = k };
+        i = digits;
+    }
+}
+
+/// 文本里第 `n` 个（0 起）占位的序号；没有 → null。
 fn nthPasteToken(text: []const u8, n: usize) ?usize {
     var seen: usize = 0;
     var i: usize = 0;
-    while (std.mem.indexOfPos(u8, text, i, PASTE_TOK_PFX)) |at| {
-        var k = at + PASTE_TOK_PFX.len;
-        var v: usize = 0;
-        while (k < text.len and std.ascii.isDigit(text[k])) : (k += 1) v = v * 10 + (text[k] - '0');
-        if (k < text.len and text[k] == ']' and k > at + PASTE_TOK_PFX.len) {
-            if (seen == n) return v;
-            seen += 1;
-        }
-        i = at + PASTE_TOK_PFX.len;
+    while (nextPasteTok(text, i)) |t| {
+        if (seen == n) return t.v;
+        seen += 1;
+        i = t.close + 1;
     }
     return null;
 }
@@ -476,24 +491,18 @@ fn renumberPasteTokens(text: []const u8) []const u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     var i: usize = 0;
     while (i < text.len) {
-        const at = std.mem.indexOfPos(u8, text, i, PASTE_TOK_PFX) orelse break;
-        const digits = at + PASTE_TOK_PFX.len;
-        var k = digits;
-        var v: usize = 0;
-        while (k < text.len and std.ascii.isDigit(text[k])) : (k += 1) v = v * 10 + (text[k] - '0');
+        const t = nextPasteTok(text, i) orelse break;
         var to: ?usize = null;
-        if (k < text.len and text[k] == ']' and k > digits) {
-            for (pasted_renum[0..pasted_renum_n]) |r| {
-                if (r[0] == v) to = r[1];
-            }
+        for (pasted_renum[0..pasted_renum_n]) |r| {
+            if (r[0] == t.v) to = r[1];
         }
-        if (to) |t| {
-            aw.writer.writeAll(text[i..at]) catch {};
-            aw.writer.print("[图 #{d}]", .{t}) catch {};
-            i = k + 1;
+        if (to) |tv| {
+            aw.writer.writeAll(text[i..t.at]) catch {};
+            aw.writer.print("[Image #{d}]", .{tv}) catch {};
+            i = t.close + 1;
         } else {
-            aw.writer.writeAll(text[i..@min(text.len, digits)]) catch {};
-            i = digits;
+            aw.writer.writeAll(text[i..t.close]) catch {};
+            i = t.close;
         }
     }
     if (i < text.len) aw.writer.writeAll(text[i..]) catch {};
@@ -2058,7 +2067,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         var input = std.mem.trim(u8, line, " \t\r\n");
         if (input.len == 0) continue;
         // 手输/拖进来的绝对路径以 / 开头但不是命令（2026-12-16；粘贴进来的由
-        // lineinput.on_paste_text 在落编辑器时就换成 [图 #N]）：图片文件改成
+        // lineinput.on_paste_text 在落编辑器时就换成 [Image #N]）：图片文件改成
         // @引用附图，不再报 Unknown command。带空格的路径交给粘贴钩子，这里不碰。
         var at_input: ?[]u8 = null;
         defer if (at_input) |x| allocator.free(x);
@@ -2192,7 +2201,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     rendered.text = null; // 所有权已移交 history，下面的 deinit 不许再释放
                 }
                 for (rendered.notes) |n| {
-                    std.Io.Writer.print(ow, "\x1b[2m  [附图] {s}\x1b[0m\n", .{n}) catch {};
+                    std.Io.Writer.print(ow, "\x1b[2m  [Image] {s}\x1b[0m\n", .{n}) catch {};
                 }
                 prompt_images = rendered.images;
                 rendered.images = &.{}; // 所有权移交到下面的 user_blocks
@@ -2210,16 +2219,21 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     .timestamp = util_time.nowMillis(),
                 });
             }
-            // Ctrl+V 粘进来的图：随这条提问入史——但只附占位 `[图 #N]` 还在文本里的
+            // Ctrl+V 粘进来的图：随这条提问入史——但只附占位 `[Image #N]` 还在文本里的
             // 那些张（2026-12-16 审查：此前不管占位在不在全附上，用户删掉占位想丢图
             // 丢不掉）。命令行提交（/ 开头）时全部丢弃。
             var kept_images: usize = 0;
             {
                 var keep: usize = 0;
                 for (pasted_images.items, 0..) |img, i| {
-                    var tok: [24]u8 = undefined;
-                    const tok_s = std.fmt.bufPrint(&tok, "[图 #{d}]", .{i + 1}) catch "";
-                    const wanted = tok_s.len > 0 and std.mem.indexOf(u8, input, tok_s) != null;
+                    // 新旧两种占位前缀都认（旧会话撤回的草稿里是 [图 #N]）
+                    const wanted = nthPasteToken(input, 0) != null and blk: {
+                        var j: usize = 0;
+                        while (nextPasteTok(input, j)) |t| : (j = t.close + 1) {
+                            if (t.v == i + 1) break :blk true;
+                        }
+                        break :blk false;
+                    };
                     if (wanted) {
                         pasted_images.items[keep] = img;
                         keep += 1;
@@ -2518,8 +2532,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // P2.5 提炼优先压力梯子（2026-11-07 定纲：信息先提炼存续，
             // 截断只兜底，回合尽量不断——"任务能一直往下执行，信息能一直
             // 压缩"）。收敛性由 turn/history.zig 的滚动压缩不变量测试锁定。
-            //   ≤61.8%   不动
-            //   >61.8%   LLM 深压（摘要+近5轮原文+瘦身）——信息以摘要滚动存续
+            //   ≤75%     不动（COMPACT_ONSET；提示符 ≥80% 标红）
+            //   >75%     LLM 深压（摘要+近5轮原文+瘦身）——信息以摘要滚动存续
             //   不可用    φ 截断 + 瘦身（maybeCompact 旧路径，有损兜底）
             //   仍 >92%  收窄保留窗（keep=2）再深压；再不行 φ 硬砍
             //   仍 >92%  病态（单条消息/系统提示自身超窗）——唯一断点
@@ -4557,7 +4571,7 @@ test "takeback: pasted image sources are told apart from @-image blocks; token l
     try std.testing.expect(isPastedImageSource("clipboard"));
     try std.testing.expect(isPastedImageSource("pasted:/a b/c.png"));
     try std.testing.expect(!isPastedImageSource("/a b/c.png"));
-    const text = "look [图 #3] and [图 #5] then [图 #x] [图 #7]";
+    const text = "look [Image #3] and [图 #5] then [Image #x] [Image #7]";
     try std.testing.expectEqual(@as(?usize, 3), nthPasteToken(text, 0));
     try std.testing.expectEqual(@as(?usize, 5), nthPasteToken(text, 1));
     try std.testing.expectEqual(@as(?usize, 7), nthPasteToken(text, 2));
@@ -4568,7 +4582,8 @@ test "takeback: pasted image sources are told apart from @-image blocks; token l
     defer pasted_renum_n = 0;
     const out = renumberPasteTokens(text);
     defer if (out.ptr != text.ptr) allocator.free(@constCast(out));
-    try std.testing.expectEqualStrings("look [图 #1] and [图 #2] then [图 #x] [图 #7]", out);
+    // 旧前缀的占位改写后也变成新前缀
+    try std.testing.expectEqualStrings("look [Image #1] and [Image #2] then [Image #x] [Image #7]", out);
     const same = renumberPasteTokens("no tokens [图 #9]");
     defer if (same.ptr != "no tokens [图 #9]".ptr) allocator.free(@constCast(same));
     try std.testing.expectEqualStrings("no tokens [图 #9]", same);
