@@ -2159,7 +2159,10 @@ fn renderTableBlock(alloc: std.mem.Allocator, rows: []const []const u8, term_w: 
 
     // 行宽口径（2026-11-10 修正）：一行 = │×(cols+1) + 每列(2 空格+宽)
     // = widthsTotal + 3*cols + 1（旧式少算 cols，宽表会超预算一列宽）。
-    const budget: usize = if (term_w > 4) term_w - 2 else 10; // small margin
+    // 2026-12-17：左右各留缝——左边 1 空格缩进（与流式正文的 margin seed 对齐，
+    // 边框不贴第 0 列），右边 2 列余量。
+    const indent: usize = 1;
+    const budget: usize = if (term_w > 4 + indent) term_w - 2 - indent else 10; // small margin
     // Shrink the widest column by one display column until the table
     // fits the terminal (cells then clip with an ellipsis at emit time).
     while (widthsTotal(widths, max_cols) + 3 * max_cols + 1 > budget) {
@@ -2179,6 +2182,7 @@ fn renderTableBlock(alloc: std.mem.Allocator, rows: []const []const u8, term_w: 
     const rst = "\x1b[0m";
     // 顶边
     try out.appendSlice(alloc, dim);
+    try out.append(alloc, ' ');
     try out.appendSlice(alloc, "\u{250C}");
     for (widths, 0..) |wd, i| {
         if (i > 0) try out.appendSlice(alloc, "\u{252C}");
@@ -2191,6 +2195,7 @@ fn renderTableBlock(alloc: std.mem.Allocator, rows: []const []const u8, term_w: 
     for (cell_rows.items, 0..) |cr, ri| {
         if (has_sep and ri == 1) {
             try out.appendSlice(alloc, dim);
+            try out.append(alloc, ' ');
             try out.appendSlice(alloc, "\u{251C}");
             for (widths, 0..) |wd, i| {
                 if (i > 0) try out.appendSlice(alloc, "\u{253C}");
@@ -2200,6 +2205,7 @@ fn renderTableBlock(alloc: std.mem.Allocator, rows: []const []const u8, term_w: 
             try out.appendSlice(alloc, "\u{2524}");
             try out.appendSlice(alloc, rst ++ "\n");
         }
+        try out.append(alloc, ' ');
         try out.appendSlice(alloc, "\u{2502}");
         for (0..max_cols) |ci| {
             const cell = if (ci < cr.len) cr[ci] else "";
@@ -2213,6 +2219,7 @@ fn renderTableBlock(alloc: std.mem.Allocator, rows: []const []const u8, term_w: 
     }
     // 底边
     try out.appendSlice(alloc, dim);
+    try out.append(alloc, ' ');
     try out.appendSlice(alloc, "\u{2514}");
     for (widths, 0..) |wd, i| {
         if (i > 0) try out.appendSlice(alloc, "\u{2534}");
@@ -4340,6 +4347,7 @@ pub fn readLine(
                         termio.writeProtocol(false);
                         termio.settleInput(60);
                         g.restore();
+                        termio.discardPendingInput();
                         const dfl_tstp: std.posix.Sigaction = .{
                             .handler = .{ .handler = @ptrFromInt(0) },
                             .mask = std.posix.sigemptyset(),
@@ -5452,12 +5460,14 @@ test "ambiguous-width chars (em dash) align as narrow (2026-11-10 取证)" {
     rw.flushTableBlock();
     const out = aw.written();
     // 收集 │ 行，比较每行 │ 的显示列位置（歧义字符按 1 计后应全一致）。
+    // 2026-12-17 起表格左边有 1 空格缩进，识别前先剥掉。
     var rows: std.ArrayList([]const u8) = .empty;
     defer rows.deinit(alloc);
     var it = std.mem.splitScalar(u8, out, '\n');
     while (it.next()) |ln| {
         var t2 = std.mem.trimStart(u8, ln, "\x1b8");
         t2 = std.mem.trimStart(u8, t2, "\x1b[2m");
+        t2 = std.mem.trimStart(u8, t2, " ");
         if (std.mem.startsWith(u8, t2, "\u{2502}")) rows.append(alloc, t2) catch break;
     }
     try std.testing.expectEqual(@as(usize, 4), rows.items.len);
@@ -5511,13 +5521,15 @@ test "markdown table renders aligned and width-clipped" {
     rw.flushTableBlock();
 
     // Collect the rendered DATA lines (start with │——border lines start
-    // with ┌/├/└ and are excluded by construction).
+    // with ┌/├/└ and are excluded by construction). 2026-12-17 起左边有
+    // 1 空格缩进，识别前先剥掉；存原行（含缩进），每行同加 1 列不影响对齐。
     var lines: std.ArrayList([]const u8) = .empty;
     defer lines.deinit(alloc);
     var it = std.mem.splitScalar(u8, aw.written(), '\n');
     while (it.next()) |ln| {
         var t2 = std.mem.trimStart(u8, ln, "\x1b8");
         t2 = std.mem.trimStart(u8, t2, "\x1b[2m");
+        t2 = std.mem.trimStart(u8, t2, " ");
         if (std.mem.startsWith(u8, t2, "\u{2502}")) try lines.append(alloc, ln);
     }
     try std.testing.expectEqual(@as(usize, 3), lines.items.len);

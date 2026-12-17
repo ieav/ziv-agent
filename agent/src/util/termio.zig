@@ -254,15 +254,56 @@ pub fn popProtocolsNonBlocking() void {
 /// 真正切换按键编码之间有延迟（终端仿真器忙、tmux / ssh 这类中间层转发
 /// 都会放大它）。这期间按下的 Ctrl 键**仍按 CSI-u 编码**到达，落在一次性的
 /// TCSAFLUSH 之后，于是漏给 shell（`9;5u7;5u` 即此）。所以弹完协议再等一小段，
-/// 期间持续丢弃到达的输入。只在退出 / 挂起链上调用，一次性 60–80 ms。
+/// 期间持续丢弃到达的输入。只在退出 / 挂起链上调用。
 /// 调用期间终端应保持 raw（ISIG 关），到达的只是被丢弃的字节，不产生信号。
-pub fn settleInput(grace_ms: u32) void {
+///
+/// 2026-12-17：固定时长改为「等安静」——此前固定 80 ms，终端处理 pop 的延迟
+/// 一旦更长，80 ms 之后到达的 CSI-u 仍会漏；现在每 10 ms 看一眼 fd，有数据就
+/// 丢弃并把静默计时归零，连续 `quiet_ms` 无数据才算沉降完，总时长封顶
+/// `max(quiet_ms, 4×quiet_ms)`（终端迟迟不切编码时不至于把退出卡住）。
+/// `quiet_ms` 为 0 退化为原来的固定时长。
+/// 「退出链上等安静仍不够」的情况见 `keepDrainingUntilExit`。
+pub fn settleInput(quiet_ms: u32) void {
     if (builtin.os.tag == .windows) return;
+    // 总时长 = 至少 quiet_ms，至多 max(quiet_ms, 4×quiet_ms)：80 → 320 ms。
+    const max_ms = @max(quiet_ms, quiet_ms * 4);
     var waited: u32 = 0;
-    while (waited < grace_ms) : (waited += 10) {
-        _ = pollInput(10);
+    var quiet: u32 = 0;
+    while (waited < max_ms) : (waited += 10) {
+        const ready = pollInput(10);
         discardPendingInput();
+        if (ready > 0) quiet = 0 else quiet += 10;
+        if (quiet_ms > 0 and quiet >= quiet_ms and waited >= quiet_ms) break;
     }
+}
+
+/// 退出链专用（2026-12-17）：`settleInput` 等到安静就返回，但终端处理 pop 的
+/// 延迟可以比「安静窗口」更长——延迟期间到达的 CSI-u 按键落在沉降之后、
+/// 进程退出之前，留在 cooked 队列里给 shell（Herdr 实测退出后提示符上稳定
+/// 出现 `9;5u9;5u`）。进程没退 shell 就不读（它在 waitpid），所以这段窗口
+/// 内 ziv 仍持有 fd 0、仍能 TCSAFLUSH。这里起一个 detached 线程，从现在起
+/// 每 10 ms 清一次输入队列，直到进程退出——不增加退出耗时（主线程照常回收
+/// 资源），窗口被完整覆盖。cooked 下回放当前模式只清队列、模式零变化
+/// （macOS pty 实测）。只在退出链上调用一次；挂起链不用（挂起后 shell 立刻
+/// 接管，线程会和 shell 抢读）。
+var drain_thread_spawned: bool = false;
+
+pub fn keepDrainingUntilExit() void {
+    if (builtin.os.tag == .windows) return;
+    if (drain_thread_spawned) return;
+    drain_thread_spawned = true;
+    const th = std.Thread.spawn(.{}, struct {
+        fn run() void {
+            while (true) {
+                _ = pollInput(10);
+                discardPendingInput();
+            }
+        }
+    }.run, .{}) catch {
+        drain_thread_spawned = false; // 没起来：下次调用可再试
+        return;
+    };
+    th.detach(); // 进程退出即消亡，不 join
 }
 
 /// One cooked-with-echo confirmation read (menu.CookedGuard primitive).

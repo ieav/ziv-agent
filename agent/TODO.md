@@ -1765,3 +1765,23 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 **压前预警（做了）**：`repl.zig` 2514 行注释写的「≥80% 转录提示行」实际早已不在（`ctx_warned` 只管压后回执），压前用户看不到任何征兆。现在提示符百分比 **≥80% 标红**（`CONTEXT_WARN_PCT`，用户定）：SGR 嵌在提示符文本里，`lineinput.strWidth` 跳过 CSI 序列量宽（光标定位不受影响，S97 断言打完 8 个字符后停第 38 列），进转录的三处回显（已提交 / 排队）与 region 未挂的流式渲染路径（`Editor.render` → `emitLineP`，提示符本来就不带色）经 `stripCsi` 还原纯文本，红色后恢复青色而非 `[0m`（否则 `] > ` 掉色）。复审补的一处：流式路径原先原样写 `self.prompt`，红色后的恢复序列会把该行后续正文染青——补了单测锁定（纯文本 + 光标右移 18+3 格）。2535 行「≤61.8% 不动」的过期注释一并对齐成 75%。
 
 **验证**：单测 723 pass / 7 skip / 0 fail（731；新增两条：strWidth/stripCsi、流式渲染去 SGR）；pty 新增 S97（context_window 1100 让空会话就 82% → 红色、/version 回显纯文本、光标列不漂、不设窗口的对照组 0% 无红色）；全量 pty 96 条：95 过，S87（Esc 中断 /run 起的 sleep 30）在全量里等 10 s 超时一次，单独重跑 3/3 过——时序抖动，与本批无关（它停在 0% 的普通提示符，光标列正确）。没做：压前「还剩 N 轮」预估（需要每轮增量模型，没有可靠依据）。
+
+### 退出乱码 `9;5u9;5u` 第二轮 + 排版留缝（2026-12-17）
+
+**乱码**：用户在 Herdr 里退出 ziv 后 shell 提示符上又出现 `9;5u9;5u`（2026-12-10 那批修过同一症状）。复核退出链：pop → settleInput(80) → restore → 回收 → exit，基线 S59/S60/S61 全过，TCSAFLUSH 在 macOS pty 上确实清队列（探针实证）。用 `_KittyTerminal` 把夹具的 pop 延迟拉到 300 ms、在 pop 后 100 ms 按键——**`/quit` 干净，但双击 Ctrl-C / Ctrl-D 退出漏、按键原样给接手的程序，且任何时刻到达的都漏**。
+
+- **根因（双层）**：① `releaseSessionTty`（2026-12-10）只是 `repl.run` **函数体的最后一行**，而 run 里有两处提前 `return`（读输入出错、`line orelse` 的 Ctrl-D / 双击 Ctrl-C 退出）根本不经过它——注释写的「所有正常退出都汇到这里」不成立。用户最常用的双击 Ctrl-C 只靠两个兜底 defer（pop + 一次性清队列，**没有沉降**），实测该路径 pop→exit 仅 8 ms。② 即使经过它，`settleInput` 是固定 80 ms 窗口，而「终端处理 pop 的延迟」可以更长；延迟期间到达的 CSI-u 落在沉降之后、进程退出之前（~114 ms），留在 cooked 队列里给 shell。进程没退 shell 不读（它在 waitpid），这段 ziv 仍持有 fd 0、仍能清。
+- **修**：`releaseSessionTty` 挂成 `run` 的 defer（在 `file_writer` 与 tty_guard 两个兜底 defer **之后**声明 → 离开作用域时先于它们执行，兜底被 `tty_released` 短路；顺序反了会双重 pop、连带弹掉终端里更早的协议栈条目），函数末尾的显式调用保留（`/quit` 路径仍在回收 defer 之前尽早归还）。`termio.settleInput`：固定时长改「等安静」——每 10 ms 看一眼 fd，有数据就丢弃并把静默计时归零，连续 `quiet_ms` 无数据才算完，总时长封顶 4×（80 → 320 ms），空闲时不多等。`termio.keepDrainingUntilExit`（新）：restore 之后起一个 detached 线程，每 10 ms TCSAFLUSH 一次直到进程退出——覆盖 restore→exit 这段，不拖慢回收；cooked 下回放当前模式只清队列、模式零变化。挂起链不用它（挂起后 shell 立刻接管，会抢读），挂起链改为 restore 之后再清一次。修后三条路径 POP→exit 一致（105–135 ms）。
+- **边界（如实）**：按键晚于进程退出（> ~130 ms）仍会漏——那时 ziv 已死，属终端侧窗口，ziv 无能为力。Herdr 的真实 pop 延迟这边测不到（Claude Code 的 Bash 没有控制终端，`/dev/tty` 不可用）。改后若仍见乱码，就是这个窗口，得看 Herdr 的 kitty 实现。
+- 验证：pty 新增 **S98**（夹具 lag 300 ms、按键在 pop 后 40 / 80 ms，覆盖 `/quit` / 双击 Ctrl-C / Ctrl-D 三条路径；改前 Ctrl-C 路径任何延迟都漏）；S59/S60/S61 回归通过。
+
+**排版**：用户诉求「文字不要左右抵死边框，稍微留缝；切记不少显示信息」。抓真实帧（100 列 pty）定位：① 流式正文折行 `stream.zig` 用 `line_cols + 1 >= W`，而 `flushLine` 的 margin seed（1 空格）不计入 `line_cols`——实际 1 + (W-1) 正好铺满 W 列，右边抵死；② markdown 表格边框 `┌`/`│` 贴第 0 列，budget `W-2`。
+
+- `stream.zig`：折行阈值 `+1` → `+2`，正文 W-1 列就折，右边多 1 列空。宽字符判断在追加之前，不会截半个字。
+- `lineinput.zig` 表格：左边加 1 空格缩进（与正文 margin seed 对齐），budget 相应减 1；两条表格单测的数据行识别先剥缩进（对齐断言不变）。
+- 没动：工具头（已有 2 空格）、`/help` 分组标题顶格（列表样式）、状态旁白 `[Image] …`/`(thinking…)` 顶格（短行、与 CC 一致）。`/help` 在 100 列终端上 `/mode` `/skill` `/mcp` 三行超宽不折行——另一类问题，没碰。
+- 验证：pty 新增 **S99**（100 列：150 字无空格正文按 `\x1b8` 切段量宽 ≤ 99、全文到齐、表格行 ` │` / ` ┌` 缩进）；单测 730 全过；全量 pty 98 条 **ALL GREEN ×3**（defer 修复后；之前一次全量里 S87 / S92 各抖一次，单独重跑过）。
+
+### release.sh 顺带刷新 zig-out/bin/ziv（2026-12-17）
+
+发版脚本上面几步都写到临时 `--prefix`，`zig-out/bin/ziv` 原先不更新——跑完发版本地装的还是旧 debug 版（用户本机装的是 debug 版，Herdr 粘路径 0.93 s / ReleaseFast 0.07 s 的差距即此）。现在构建完后显式 `zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget=<native>` 刷一遍：必须写与上面**相同的 `-Dtarget`**（`native` 按 LLVM 本机 CPU 特性编，和 `aarch64-macos` 基线特性输入不同、缓存不互通——实测 native 冷编 68 s，显式 target 命中 0.2 s）。非 macOS 不刷（Linux 发的是 musl 交叉包，与本机 glibc 不同）。USAGE §2.1 两处「不覆盖 zig-out / 始终是开发版」的描述一并对齐。

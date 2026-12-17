@@ -3215,6 +3215,7 @@ class _ScriptedGateway:
         self.gzip_all = False  # S63: gzip every response when the client offers gzip
         self.gzip_calls = 0  # responses that were actually gzipped
         self.script = []  # mode "script": [(tool name, arguments)] per streaming round, then final
+        self.final_text = "done"  # mode "final_text": the streamed final answer (S99 layout)
         mock = self
         probe = ("Bash", {"command": "echo effort-probe"})
         read = ("FileRead", {"path": "notes.txt"})
@@ -3415,6 +3416,8 @@ class _ScriptedGateway:
                                       "completion_tokens_details": {"reasoning_tokens": 60}})
                 deltas = [{"content": "done"}]
                 finish = "stop"
+                if mock.mode == "final_text":
+                    deltas = [{"content": mock.final_text}]
                 if call:
                     deltas = [{"tool_calls": [{"index": 0, "id": f"c{mock.steps}", "type": "function", "function": {
                         "name": call[0], "arguments": _json.dumps(call[1])}}]}]
@@ -5427,6 +5430,148 @@ def s61_sigterm_pops_protocol():
     return "SIGTERM / SIGINT death pops the keyboard protocol and keeps the signal exit status ✓"
 
 
+def s98_exit_drains_beyond_settle():
+    """退出链上「沉降窗口之后、进程退出之前」的 CSI-u 按键（2026-12-17，用户在
+    Herdr 里退出后 shell 提示符上稳定出现 `9;5u9;5u`）。S59 只覆盖 pop 后 40 ms
+    内（夹具 lag）；终端处理 pop 更慢时，按键落在 settleInput 的安静窗口之后、
+    ziv 还没退出的那 ~100 ms 里——此前留在 cooked 队列里给 shell。现在退出链
+    起一个线程持续清队列到进程退出（termio.keepDrainingUntilExit）。
+    **更重要的是退出路径覆盖**：`releaseSessionTty` 此前只是 repl.run 函数末尾
+    的一行，双击 Ctrl-C / Ctrl-D 退出走 `line orelse { … return; }` 根本不经过
+    它，只靠兜底 defer（pop + 一次性清队列，无沉降）——改前实测这两条路径
+    pop→exit 仅 8 ms、任何时刻到达的 CSI-u 都漏。现在它挂成 defer，三条路径
+    （/quit、双击 Ctrl-C、Ctrl-D）同一套归还流程。
+    夹具 lag=300 ms，按键在 pop 后 40 / 80 ms 到达。按键晚于进程退出的属
+    终端侧窗口，ziv 已死，不在此断言。"""
+    exits = {
+        "/quit": lambda term: term.send(b"/quit\r"),
+        "double Ctrl-C": lambda term: (term.send(term.ctrl("c")), time.sleep(0.3), term.send(term.ctrl("c"))),
+        "Ctrl-D": lambda term: term.send(b"\x04"),
+    }
+    for how, trigger in exits.items():
+        # 80 ms 稳在 POP→exit（实测 105–135 ms，三条路径一致）之内；100 ms 贴边会抖。
+        for delay in (0.040, 0.080):
+            d = tempfile.mkdtemp(prefix="ziv-drain-")
+            try:
+                os.makedirs(os.path.join(d, ".ziv"))
+                with open(os.path.join(d, ".ziv", "settings.json"), "w") as f:
+                    f.write('{"permission_mode":"bypass"}\n')
+                leakf = os.path.join(d, "leak.txt")
+                pid, fd = pty.fork()
+                if pid == 0:
+                    _ziv_then_raw_reader(d, leakf)()
+                term = _KittyTerminal(fd, lag=0.3)
+                try:
+                    term.wait(b"Type your message", 20)
+                    trigger(term)
+                    term.wait(b"Goodbye!", 15)
+                    term.wait(_KittyTerminal.POP, 15)
+                    t_pop = term.last_pop_seen
+                    while time.time() < t_pop + delay:
+                        time.sleep(0.002)
+                    term.send(b"\x1b[9;5u\x1b[9;5u")     # Ctrl-Tab press+release ×2，kitty 编码
+                    end = time.time() + 12
+                    while time.time() < end:
+                        term.read(0.1)
+                        if os.waitpid(pid, os.WNOHANG)[0]:
+                            break
+                    leaked = open(leakf, "rb").read() if os.path.exists(leakf) else b"<no file>"
+                    if b"\x1b" in leaked or b";5u" in leaked:
+                        raise Fail(f"[{how} / delay {delay*1000:.0f}ms] CSI-u keys leaked to the next program: {leaked!r}")
+                    if term.pops != term.pushes:
+                        raise Fail(f"[{how}] protocol stack unbalanced: {term.pushes} push / {term.pops} pop")
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                    except Exception:
+                        pass
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+    return "CSI-u keys arriving after the settle window are drained until exit, on /quit, double Ctrl-C and Ctrl-D ✓"
+
+
+def _display_width(s):
+    """Approximate display width: CJK/fullwidth = 2, combining = 0, else 1."""
+    w = 0
+    for ch in s:
+        cp = ord(ch)
+        if cp == 0:
+            continue
+        if 0x1100 <= cp <= 0x115F or 0x2E80 <= cp <= 0xA4CF or 0xAC00 <= cp <= 0xD7A3 \
+                or 0xF900 <= cp <= 0xFAFF or 0xFE30 <= cp <= 0xFE4F or 0xFF00 <= cp <= 0xFF60 \
+                or 0xFFE0 <= cp <= 0xFFE6 or 0x1F300 <= cp <= 0x1FAFF or 0x20000 <= cp <= 0x3FFFD:
+            w += 2
+        elif 0x0300 <= cp <= 0x036F or 0x200B <= cp <= 0x200F or cp == 0xFE0F:
+            w += 0
+        else:
+            w += 1
+    return w
+
+
+def s99_layout_margins():
+    """排版留缝（2026-12-17，用户诉求：文字不要左右抵死边框）。100 列终端：
+    ① 流式正文折行右边留 1 列——此前 1 空格 margin seed + (W-1) 字正好铺满
+    W 列；② markdown 表格左边 1 空格缩进（边框不贴第 0 列）、budget 相应减 1。
+    不少显示信息：正文按原文全文到齐（去空白后比对），只是折行位置右移 1 列。
+    度量：流式每行是 regionPrintLine 透传的「\x1b8 <line>\r」段，按 \x1b8 切开、
+    剥 CSI、去尾 \r 后量显示宽度（含 1 空格 margin seed）。"""
+    mock = _ScriptedGateway("final_text")
+    # 150 个无空格 ASCII 字：折行点完全由宽度决定（不受词边界影响）。
+    body = "abcdefghij" * 15
+    tbl = ("| name | value |\n|---|---|\n| alpha | 1 |\n| beta | 22 |\n")
+    mock.final_text = body + "\n" + tbl
+    d, z = _effort_session(mock)
+    try:
+        try:
+            z.wait_prompt()
+            z.clear_buf()
+            z.send("hi\r")
+            z.read_until("完成", 30)
+            raw = z.drain(0.8)
+            import re
+            csi = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+            segs = raw.split("\x1b8")
+            body_rows = []
+            table_rows = []
+            for seg in segs:
+                seg = csi.sub("", seg).replace("\x1b7", "").rstrip("\r")
+                # 正文行：margin seed 空格 + 只含 body 字母
+                st = seg.strip()
+                if st and set(st) <= set("abcdefghij") and len(st) >= 20:
+                    body_rows.append(seg)
+                # 表格整块一次输出、内含 \n：按行拆开逐行判。
+                for ln in seg.split("\n"):
+                    if "│" in ln and ("alpha" in ln or "beta" in ln):
+                        table_rows.append(ln)
+                    if ln.startswith("┌") or ln.startswith(" ┌"):
+                        table_rows.append(ln)
+            if not body_rows:
+                raise Fail("no wrapped body rows found in transcript")
+            worst = max(_display_width(r) for r in body_rows)
+            if worst > 99:
+                raise Fail(f"a wrapped body line is {worst} cols wide on a 100-col terminal (no right margin): {body_rows[0]!r}")
+            flat = "".join("".join(body_rows).split())
+            if body not in flat:
+                raise Fail("body text was lost or reordered while wrapping")
+            if len(table_rows) < 3:
+                raise Fail(f"table rows not found in transcript (got {len(table_rows)}): {table_rows!r}")
+            for ln in table_rows:
+                if not (ln.startswith(" │") or ln.startswith(" ┌")):
+                    raise Fail(f"table row not indented by 1 col: {ln!r}")
+            quit_and_wait(z)
+            return f"body wraps at ≤99 cols (right gap 1), table indented 1 col; widest body line {worst} ✓"
+        finally:
+            z.close()
+    finally:
+        mock.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 
 def s62_gzip_gateway():
     """2026-12-10 RCA——网关对非流式 JSON 响应启用 gzip：Zig 的 HTTP 客户端默认声明
@@ -7141,6 +7286,8 @@ SCENARIOS = [
     ("S95 an aborted turn prints its ⏱ summary and logs turn(aborted); normal turns don't", s95_aborted_turn_summary),
     ("S96 a pasted image file path becomes a [Image #N] placeholder instead of an Unknown command", s96_pasted_image_path_becomes_a_placeholder),
     ("S97 the prompt's context % turns red at >=80% (context_window); transcript echoes stay plain", s97_context_pct_red_when_hot),
+    ("S98 exit drains CSI-u keys arriving after the settle window, until exit — /quit, double Ctrl-C, Ctrl-D", s98_exit_drains_beyond_settle),
+    ("S99 layout margins: body wraps at W-1 (right gap 1 col); tables indented 1 col from the left edge", s99_layout_margins),
 ]
 
 

@@ -1014,8 +1014,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // cooked (menu.CookedGuard) around their reads.
     var tty_guard = menu.RawGuard{};
     tty_guard.enterNoSig();
-    // 正常退出在收尾一开始就把终端还给 shell（releaseSessionTty，2026-12-10）；
-    // 这两个 defer 只剩「出错返回」时兜底。
+    // 正常退出在收尾一开始就把终端还给 shell（releaseSessionTty，2026-12-10，
+    // 函数末尾显式调用）；它同时挂成 defer（见下）——run 里有两处提前 `return`
+    // 不经过函数末尾（读输入出错、Ctrl-D / 双击 Ctrl-C 退出），此前只靠这两个
+    // 兜底 defer（pop + 一次性清队列，没有沉降、没有后续清队列），
+    // Herdr 里双击 Ctrl-C 退出后 shell 上的 `9;5u9;5u` 即此（2026-12-17 pty
+    // 实测：该路径 pop→exit 仅 8 ms，pop 后到达的 CSI-u 原样漏）。
     var tty_released = false;
     defer if (!tty_released) tty_guard.restore();
     lineinput.setSessionGuard(&tty_guard);
@@ -1100,6 +1104,11 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     var write_buf: [4096]u8 = undefined;
     var file_writer = std.Io.File.Writer.initStreaming(stdout_file, io, &write_buf);
     const w = &file_writer.interface;
+    // 退出归还终端挂成 defer（2026-12-17）：run 里两处提前 `return`（读输入出错、
+    // Ctrl-D / 双击 Ctrl-C 退出）不经过函数末尾的显式调用。在 tty_guard 那两个
+    // 兜底 defer 与 file_writer 之后声明 → 离开作用域时先于它们执行，兜底被
+    // `tty_released` 短路（否则双重 pop，会连带弹掉终端里更早的协议栈条目）。
+    defer releaseSessionTty(&tty_guard, &file_writer, &tty_released);
     // Turn-body transcript writer (P0-b mechanism): funnels every business
     // print through the live-region protocol — line-atomic ABOVE the
     // region while it is up, verbatim passthrough while it is down. A
@@ -3949,6 +3958,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
 /// 卡住或被 kill，这些字节就原样漏给 shell（zsh 显示成 `9;5u7;5u`），
 /// 被信号杀掉时协议还永远留在终端里。现在：输出发完 → 弹协议 → 短暂
 /// 沉降（丢掉在途的按键，见 termio.settleInput）→ 恢复模式 → 之后才回收。
+/// 2026-12-17 起除函数末尾显式调用外还挂成 run() 的 defer：run 有两处提前
+/// `return` 不经过末尾（读输入出错、Ctrl-D / 双击 Ctrl-C 退出）。
 /// `released` 置位后 run() 的那两个 defer 不再重复 pop（重复弹会连带弹掉
 /// 终端里更早的协议栈条目）。
 fn releaseSessionTty(guard: *menu.RawGuard, file_writer: *std.Io.File.Writer, released: *bool) void {
@@ -3958,8 +3969,13 @@ fn releaseSessionTty(guard: *menu.RawGuard, file_writer: *std.Io.File.Writer, re
     // 旧按键编码，而这段输出之后才到。
     std.Io.File.Writer.flush(file_writer) catch {};
     termio.writeProtocol(false);
-    termio.settleInput(80);
+    termio.settleInput(80); // 等安静 80 ms（封顶 320 ms），不再固定 80 ms
     guard.restore();
+    // 恢复模式之后继续清队列直到进程退出（2026-12-17）：终端处理 pop 的延迟
+    // 长于沉降窗口时，这期间到达的 CSI-u 按键（Herdr 退出后 shell 上的
+    // `9;5u9;5u`）会留在 cooked 队列里等 shell 读。进程没退 shell 不读，
+    // ziv 仍能 TCSAFLUSH——起一个 detached 线程每 10 ms 清一次，不拖慢回收。
+    termio.keepDrainingUntilExit();
     menu.ignoreInterrupt();
 }
 

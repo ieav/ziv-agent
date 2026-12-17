@@ -287,7 +287,10 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
                 // already reached the terminal width — the soft-wrap
                 // point the terminal would take anyway, so single-line
                 // responses stream visibly below… above the region.
-                if (self.line_cols + 1 >= lineinput.currentTermWidth()) {
+                // 2026-12-17：右侧留 1 列缝——flushLine 的 margin seed 是 1 个
+                // 空格但不计入 line_cols，此前 1 + (W-1) 正好铺满 W 列、正文
+                // 右边抵死终端边缘；现在 W-1 列就折，右边多出 1 列空。
+                if (self.line_cols + 2 >= lineinput.currentTermWidth()) {
                     self.flushLine();
                 }
                 try self.line_buf.append(self.alloc, ch);
