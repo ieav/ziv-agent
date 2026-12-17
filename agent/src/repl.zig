@@ -609,6 +609,12 @@ fn takebackNote(ow: *std.Io.Writer, merged_extras: bool) void {
 // 1..200) — see the turn loop's max_agent_iters.
 pub const MAX_CONTEXT_TOKENS: u32 = 128_000;
 
+/// 提示符百分比标红的水位（2026-12-17，用户定 80%）：压缩梯子 75% 起压
+/// （turn/history.zig COMPACT_ONSET），压前没有别的征兆——≥ 这个值把 [NN%]
+/// 染红。高于起压线 5 个点是用户口径：回合末尾停在 75–80% 的会话，下一条
+/// 消息会在没有标红的情况下压缩。
+pub const CONTEXT_WARN_PCT: u32 = 80;
+
 /// Code-change diff preview (TUI) — see renderCodeDiff. Cap one edit's
 /// block at 15 rows × 110 display columns so a big rewrite can't flood
 /// the screen; oversized files skip the preview instead of diffing them.
@@ -1991,8 +1997,18 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // must not diverge on small-context models.
         const ctx_ceiling = effectiveContextCeiling(&switcher);
         const ctx_pct = @as(u32, @intFromFloat(@as(f64, @floatFromInt(turn_history.applyCalibration(est_ctx, token_calib))) / @as(f64, @floatFromInt(ctx_ceiling)) * 100.0));
+        // 压前预警（2026-12-17）：≥80% 把百分比染红——梯子 75% 起压，但压前
+        // 用户在界面上看不到任何征兆（旧的 ≥80% 转录提示行早已不在）。序列
+        // 嵌在提示符文本里：lineinput.strWidth 量宽时跳过 CSI；进转录的回显
+        // 走 stripCsi 还原成纯文本。红色后恢复青色（活输入行的提示符本色），
+        // 不能用 [0m——那会把后面的 "] > " 掉成默认色。
+        const ctx_hot = ctx_pct >= CONTEXT_WARN_PCT;
         var prompt_buf: [160]u8 = undefined;
-        const prompt = std.mem.print(&prompt_buf, "{s} ({s}) [{d}%] > ", .{ mode_str, switcher.modelName(), ctx_pct }) catch "> ";
+        const prompt = std.mem.print(&prompt_buf, "{s} ({s}) [{s}{d}%{s}] > ", .{
+            mode_str,                            switcher.modelName(),
+            if (ctx_hot) "\x1b[1;31m" else "",    ctx_pct,
+            if (ctx_hot) "\x1b[36m" else "",
+        }) catch "> ";
         // The turn-scoped live region's input row renders with this SAME
         // prefix — one input area identity across turn and prompt.
         lineinput.regionPromptSet(prompt);
@@ -2511,9 +2527,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // only the region lifecycle calls below keep `w`.
         turn_clock.turnStart(turn_t0);
         lineinput.regionBegin(w, "⏳ 本轮 0.0s · 累计 0.0s · Esc 中断 · Enter 排队");
-        // v0.7.7: context low-water WARNING (Claude-Code parity) — one dim
-        // transcript line at >=80% of the model's ceiling, before the φ
-        // auto-compaction ever fires, so the squeeze is never a surprise.
+        // 压后回执（每回合一次）：压缩确实发生过之后打一行"已压缩至 X% —
+        // 继续本回合"。压前的预警是提示符百分比标红（CONTEXT_WARN_PCT）——
+        // 旧的 ≥80% 转录提示行（v0.7.7）已不在。
         var ctx_warned = false;
 
         // Per-turn read (hot-reloadable): settings.json agent_loop_limit,

@@ -6990,12 +6990,59 @@ def s96_pasted_image_path_becomes_a_placeholder():
             if not (isinstance(last_user.get("content"), list) and any(b.get("type") == "image_url" for b in last_user["content"])):
                 raise Fail("the path-pasted image was lost on takeback + resend")
             quit_and_wait(z)
-            return "pasted image path → [图 #N] (escaped and bare spaces); image_url on the wire; non-image paths untouched; takeback harvests it and renumbers the placeholder ✓"
+            return "pasted image path → [Image #N] (escaped and bare spaces); image_url on the wire; non-image paths untouched; takeback harvests it and renumbers the placeholder ✓"
         finally:
             z.close()
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
+
+def s97_context_pct_red_when_hot():
+    """压前预警（2026-12-17）：上下文占用 ≥80% 时提示符里的百分比标红——
+    梯子 75% 起压，压前此前没有任何界面征兆。用项目级 context_window 把窗口
+    压到 ~1.1K token，让空会话的 system 提示就占到 80%+；对照组不设窗口
+    （0%）不能出现红色序列。标红只属于活输入行：/version 的已提交回显
+    （进转录）仍是纯文本提示符。"""
+    live_red = re.compile(r"\x1b\[36mziv[^\r\n]*\[\x1b\[1;31m(\d+)%\x1b\[36m\] > ")
+    z = ZivSession(settings='{"permission_mode":"bypass","context_window":1100}\n')
+    try:
+        z.wait_prompt(40)
+        z.read_until("] > ", 15)
+        out = z.drain(0.5)
+        m = live_red.search(out)
+        if not m:
+            tail = out[-600:]
+            raise Fail("hot context did not paint the % red: " + repr(tail))
+        pct = int(m.group(1))
+        if pct < 80:
+            raise Fail(f"red but below 80%: {pct}%")
+        # 已提交回显进转录：提示符纯文本（stripCsi），没有标红序列。
+        z.clear_buf()
+        z.send("/version\n")
+        out = z.drain(2.5)
+        # 回显 = 纯文本提示符 + 洋红命令（活输入行是 红色% + 青色尾巴，形状不同）。
+        echoes = re.findall(r"ziv\[bypass\] \(gpt-4o\) \[(\d+)%\] > \x1b\[1;35m/version", out)
+        if not echoes:
+            raise Fail("transcript echo of /version lost the plain prompt: " + repr(out[-600:]))
+        if re.search(r"\x1b\[1;31m\d+%\x1b\[36m\] > \x1b\[1;35m", out):
+            raise Fail("red SGR leaked into the transcript echo")
+        # 嵌入的序列不占列：打完 8 个字符后光标停在 提示符宽(29)+8+1 = 第 38 列。
+        if "] > /version\x1b[0m" in out and ";38H" not in out:
+            raise Fail("caret column drifted — strWidth counted the SGR bytes: " + repr(out[-300:]))
+        quit_and_wait(z)
+        z.close()
+        # 对照：不设窗口 → 0%，不得出现标红序列。
+        z = ZivSession()
+        z.wait_prompt(40)
+        z.read_until("] > ", 15)
+        out = z.drain(0.5)
+        if "\x1b[1;31m" in out:
+            raise Fail("cold context (0%) painted something red")
+        if not re.search(r"\x1b\[36mziv\[bypass\] \(gpt-4o\) \[0%\] > ", out):
+            raise Fail("control prompt not found: " + repr(out[-400:]))
+        return f"hot prompt [{pct}%] red · transcript echo plain · cold prompt 0% untouched ✓"
+    finally:
+        z.close()
 
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
@@ -7092,7 +7139,8 @@ SCENARIOS = [
     ("S93 a stdio MCP server in mcp.json auto-connects at startup (args verbatim, tool callable)", s93_mcp_stdio_autostart_with_args),
     ("S94 a pasted image survives Esc takeback + resend; deleting its placeholder drops it", s94_pasted_image_survives_takeback_and_follows_its_token),
     ("S95 an aborted turn prints its ⏱ summary and logs turn(aborted); normal turns don't", s95_aborted_turn_summary),
-    ("S96 a pasted image file path becomes a [图 #N] placeholder instead of an Unknown command", s96_pasted_image_path_becomes_a_placeholder),
+    ("S96 a pasted image file path becomes a [Image #N] placeholder instead of an Unknown command", s96_pasted_image_path_becomes_a_placeholder),
+    ("S97 the prompt's context % turns red at >=80% (context_window); transcript echoes stay plain", s97_context_pct_red_when_hot),
 ]
 
 

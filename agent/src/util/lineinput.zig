@@ -49,10 +49,44 @@ fn charWidthCp(cp: u21, lead_byte: u8) usize {
     return charWidth(lead_byte);
 }
 
+/// ESC [ … 终止字节（0x40–0x7E）的 CSI 序列不占列——提示符文本里嵌着
+/// SGR（上下文 ≥80% 时百分比标红，2026-12-17），量宽时跳过序列本身。
+/// 没有终止字节的残缺序列返回 null，交给老口径逐字节数（不吞后面的正文）。
+fn csiSeqLen(s: []const u8, i: usize) ?usize {
+    if (s[i] != 0x1b or i + 1 >= s.len or s[i + 1] != '[') return null;
+    var j = i + 2;
+    while (j < s.len) : (j += 1) {
+        if (s[j] >= 0x40 and s[j] <= 0x7E) return j - i + 1;
+    }
+    return null;
+}
+
+/// 去掉 CSI 序列的副本——提示符进**转录**（已提交回显 / 排队回显）时用：
+/// 标红只属于活输入行，转录里的提示符保持纯文本。
+fn stripCsi(dst: []u8, s: []const u8) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (csiSeqLen(s, i)) |len| {
+            i += len;
+            continue;
+        }
+        if (n >= dst.len) break;
+        dst[n] = s[i];
+        n += 1;
+        i += 1;
+    }
+    return dst[0..n];
+}
+
 fn strWidth(s: []const u8) usize {
     var w: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
+        if (csiSeqLen(s, i)) |len| {
+            i += len;
+            continue;
+        }
         const len = std.unicode.utf8ByteSequenceLength(s[i]) catch {
             i += 1;
             continue;
@@ -149,6 +183,22 @@ pub const MAX_VIEW_ROWS: usize = 16;
 /// (≤ MAX_VIEW_ROWS + edge rows), but a SIGWINCH between renders can shrink
 /// the screen under an older, taller block — stays bounded regardless.
 const CLEAR_ROW_CAP: usize = 32;
+
+test "strWidth skips CSI sequences; stripCsi removes them (prompt % in red, 2026-12-17)" {
+    const hot = "ziv (glm) [\x1b[1;31m82%\x1b[36m] > ";
+    try std.testing.expectEqual(@as(usize, 18), strWidth(hot));
+    try std.testing.expectEqual(strWidth("ziv (glm) [82%] > "), strWidth(hot));
+    // 残缺序列（没有终止字节）不吞后面的正文，按老口径逐字节数（ESC 0 列）。
+    try std.testing.expectEqual(@as(usize, 3), strWidth("a\x1b[3"));
+    try std.testing.expect(csiSeqLen("ab", 0) == null);
+    try std.testing.expect(csiSeqLen("\x1b[3", 0) == null);
+    try std.testing.expectEqual(@as(usize, 7), csiSeqLen("\x1b[1;31m", 0).?);
+    var pb: [192]u8 = undefined;
+    try std.testing.expectEqualStrings("ziv (glm) [82%] > ", stripCsi(&pb, hot));
+    // 目标太短：截断在字符边界，不越界。
+    var tiny: [6]u8 = undefined;
+    try std.testing.expectEqualStrings("ziv (g", stripCsi(&tiny, hot));
+}
 
 test "committed input echoes in full: magenta, multi-line, capped pastes" {
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -2531,7 +2581,8 @@ pub fn regionEchoCommitted(w: *std.Io.Writer, line: []const u8) void {
             while (cut > 0 and (rest[cut] & 0xC0) == 0x80) cut -= 1;
         }
         if (shown_lines == 0) {
-            regionPrintLine(w, echoLine(&echo_head_buf, pendingPrompt(), "\x1b[1;35m", rest[0..cut], "\x1b[0m", false));
+            var pb: [192]u8 = undefined;
+            regionPrintLine(w, echoLine(&echo_head_buf, stripCsi(&pb, pendingPrompt()), "\x1b[1;35m", rest[0..cut], "\x1b[0m", false));
         } else {
             regionPrintLine(w, echoLine(&echo_body_buf, "", "\x1b[1;35m", rest[0..cut], "\x1b[0m", false));
         }
@@ -2582,7 +2633,8 @@ pub fn echoCommittedDirect(w: *std.Io.Writer, line: []const u8) void {
 /// the trailing SGR reset and bleed magenta into the transcript.
 fn committedBuf(buf: []u8, line: []const u8) []const u8 {
     var f = std.Io.Writer.fixed(buf);
-    std.Io.Writer.writeAll(&f, pendingPrompt()) catch return "\n";
+    var pb: [192]u8 = undefined;
+    std.Io.Writer.writeAll(&f, stripCsi(&pb, pendingPrompt())) catch return "\n";
     std.Io.Writer.writeAll(&f, "\x1b[1;35m") catch return "\n";
     var cut = @min(line.len, 380);
     while (cut > 0 and cut < line.len and (line[cut] & 0xC0) == 0x80) cut -= 1;
@@ -2764,7 +2816,8 @@ fn liveQueueSubmit(ed: *Editor, w: ?*std.Io.Writer) bool {
         // counter. Injection/auto-send skip their own echo (the flag).
         var buf: [768]u8 = undefined;
         var f = std.Io.Writer.fixed(&buf);
-        std.Io.Writer.writeAll(&f, pendingPrompt()) catch {};
+        var pb: [192]u8 = undefined;
+        std.Io.Writer.writeAll(&f, stripCsi(&pb, pendingPrompt())) catch {};
         std.Io.Writer.writeAll(&f, "\x1b[1;35m") catch {};
         var cut = @min(line.len, 380);
         while (cut > 0 and cut < line.len and (line[cut] & 0xC0) == 0x80) cut -= 1;
@@ -3321,6 +3374,11 @@ const Editor = struct {
         var col: usize = 0;
         var i: usize = 0;
         var started = false;
+        // 流式路径（region 未挂）的提示符不带颜色：去掉嵌着的 SGR（标红的
+        // 百分比只属于挂载区），否则红色后的恢复序列会把这一行后续的
+        // 正文染青。
+        var ppb: [192]u8 = undefined;
+        const prompt_plain = stripCsi(&ppb, self.prompt);
         const pills = self.pasteStats();
         while (i < seg.len) {
             const is_marker = markerLen(seg, i) == 3;
@@ -3336,7 +3394,7 @@ const Editor = struct {
                 try p.openRow();
                 if (!prompt_done.*) {
                     prompt_done.* = true;
-                    if (p.row_open and st.allow_prompt and p.gr == 0) try self.w.writeAll(self.prompt);
+                    if (p.row_open and st.allow_prompt and p.gr == 0) try self.w.writeAll(prompt_plain);
                 }
             }
             if (p.row_open) {
@@ -3381,7 +3439,7 @@ const Editor = struct {
             try p.openRow();
             if (!prompt_done.*) {
                 prompt_done.* = true;
-                if (p.row_open and st.allow_prompt and p.gr == 0) try self.w.writeAll(self.prompt);
+                if (p.row_open and st.allow_prompt and p.gr == 0) try self.w.writeAll(prompt_plain);
             }
         }
         p.gr += 1;
@@ -4551,6 +4609,31 @@ test "render paints a bounded block and clears it whole on repaint" {
         idx = p + 1;
     }
     try std.testing.expectEqual(@as(usize, 4), clears);
+}
+
+test "flow-mode render strips the prompt's SGR and still measures its true width (2026-12-17)" {
+    const alloc = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const nf = try std.Io.Dir.openFileAbsolute(io_state.io(), "/dev/null", .{ .mode = .write_only });
+    defer nf.close(io_state.io());
+    var fw_buf: [256]u8 = undefined;
+    var fw = std.Io.File.Writer.initStreaming(.{ .handle = nf.handle, .flags = .{ .nonblocking = false } }, io_state.io(), &fw_buf);
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    const old_w = force_width;
+    defer force_width = old_w;
+    force_width = 40;
+    var buf: [64]u8 = undefined;
+    var ed = testEditor(&aw, &fw, &buf);
+    ed.prompt = "ziv (glm) [\x1b[1;31m82%\x1b[36m] > ";
+    try ed.insertBytes("abc");
+    try ed.render();
+    const out = aw.written();
+    // 提示符纯文本（18 列），没有红色序列；光标右移 18+3 = 21 格。
+    try std.testing.expect(std.mem.indexOf(u8, out, "ziv (glm) [82%] > abc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[1;31m") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[21C") != null);
 }
 
 test "render shows every logical line, not just the cursor's" {
