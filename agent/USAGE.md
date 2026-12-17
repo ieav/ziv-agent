@@ -75,7 +75,7 @@ scp -r dist/ziv-vX.Y.Z user@server:             # 分发后在目标机 ./instal
 
 脚本流程：
 1. `rm -rf dist` —— 先清空整个 dist/（旧版本目录会被删除；dist/ 不进 git，对 git 状态无影响）
-2. 并行交叉编译 5 个 target（`zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget=...`，各 target 独立 `--prefix`，不覆盖本地开发版的 `zig-out/bin/ziv`）→ 裸二进制
+2. 并行交叉编译 5 个 target（`zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget=...`，各 target 独立 `--prefix`）→ 裸二进制；macOS 上顺带把 `zig-out/bin/ziv` 刷成本机 ReleaseFast 版（2026-12-17：此前发版后本地装的还是旧 debug 版；非 macOS 不刷——Linux 发的是 musl 交叉包）
 3. 4 个 posix target 各打 `tar.gz`（CLI 工具标准发布形态）；Windows 打 `.zip`（内含 `install.ps1`，资源管理器原生形态）
 4. `lipo` 合并 arm64+x86_64 → `pkgbuild` 出 macOS 安装包；构建机有 `dpkg-deb` 则再出 2 个 `.deb`
 5. 生成离线安装器 `install.sh`（posix）/ `install.ps1`（Windows）+ 覆盖全部产物的 `SHA256SUMS.txt`
@@ -92,7 +92,7 @@ scp -r dist/ziv-vX.Y.Z user@server:             # 分发后在目标机 ./instal
 
 注意：
 - 脚本每次运行先 `rm -rf dist`，只保留**最新一个版本**的产物目录；要保留历史版本需自行归档（如 `mv dist/ziv-vX.Y.Z ~/releases/`）
-- 各 target 用独立 `--prefix` 安装，`zig-out/bin/ziv` 始终是本地 `zig build` 的开发版，发版不会把它覆盖成交叉产物——分发请用 dist/ 内对应平台的文件
+- 各 target 用独立 `--prefix` 安装，交叉产物不会互相覆盖；macOS 上发版会把 `zig-out/bin/ziv` 刷成本机 ReleaseFast 版（不是交叉产物），本地 `zig build` 一下即回到开发版——分发请用 dist/ 内对应平台的文件
 - 脚本依赖 `rg`（提取版本号）、`shasum`；`lipo`/`pkgbuild` 为 macOS 原生自带；`dpkg-deb` 可选
 - `.pkg` 未签名公证（需 Apple 开发者账号）：首次安装如被 Gatekeeper 拦，右键→打开，或 `xattr -d com.apple.quarantine ziv-*.pkg`
 

@@ -59,6 +59,21 @@ for t in "${targets[@]}"; do
 done
 [ "$fail" = 0 ] || exit 1
 
+# 顺带刷新 zig-out/bin/ziv（2026-12-17）：上面的构建都写到临时 --prefix，zig-out
+# 原先不更新，跑完发版本地装的还是旧 debug 版。必须显式写与上面相同的 -Dtarget
+# （native 按 LLVM 本机 CPU 特性编，和 aarch64-macos 基线特性输入不同、缓存不
+# 互通——实测 native 冷编 68 s，显式 target 命中 0.2 s）。非 macOS 不刷（Linux
+# 发的是 musl 交叉包，与本机 glibc 不同）。
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64)  NATIVE_T=aarch64-macos ;;
+  Darwin-x86_64) NATIVE_T=x86_64-macos ;;
+  *) NATIVE_T="" ;;
+esac
+if [ -n "$NATIVE_T" ]; then
+  zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget="$NATIVE_T"
+  echo "✓ zig-out/bin/ziv refreshed ($NATIVE_T, ReleaseFast)"
+fi
+
 # ── tar.gz per target (standard CLI-tool release form)
 # 可复现打包（2026-11-07 修）：bsdtar 无 --mtime/--sort，改为三件事——
 #   ① 打包前把待归档文件 mtime 钉到固定 epoch（SOURCE_DATE_EPOCH 风格）
