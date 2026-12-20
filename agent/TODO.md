@@ -1785,3 +1785,63 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 ### release.sh 顺带刷新 zig-out/bin/ziv（2026-12-17）
 
 发版脚本上面几步都写到临时 `--prefix`，`zig-out/bin/ziv` 原先不更新——跑完发版本地装的还是旧 debug 版（用户本机装的是 debug 版，Herdr 粘路径 0.93 s / ReleaseFast 0.07 s 的差距即此）。现在构建完后显式 `zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget=<native>` 刷一遍：必须写与上面**相同的 `-Dtarget`**（`native` 按 LLVM 本机 CPU 特性编，和 `aarch64-macos` 基线特性输入不同、缓存不互通——实测 native 冷编 68 s，显式 target 命中 0.2 s）。非 macOS 不刷（Linux 发的是 musl 交叉包，与本机 glibc 不同）。USAGE §2.1 两处「不覆盖 zig-out / 始终是开发版」的描述一并对齐。
+
+## P64（2026-12-20）四路审查修复批：18 项（安全绕过 / 崩溃 / 数据丢失 / 挂死）
+
+来源：一次只读的全仓四路深审（LLM 后端 / 记忆会话 / 工具权限 / REPL·TUI，Explore 代理带锚点回源码 + 主会话对头部发现逐条复核）。用户裁定「把这些严重问题都修复，然后 /code-review-skill 检查一遍」。
+
+### 第一梯队（复核实锤）
+
+| # | 问题 | 修法 | 锚点 |
+|---|---|---|---|
+| 1 | **权限规则匹配不识别命令替换**：`git status $(rm -rf ~/x)` 不含链分隔符 → 整串 glob 命中学习来的 `git status*`，default/auto/accept_edits 免提示执行；deny 同形绕过；只读子代理继承 allow 规则随之失守。`bashIsReadOnly` 早查了 `$(`（registry.zig:662），规则匹配侧没查 | `allowRulesMatch` 见替换语法一律 fail-closed 回 ask；deny/ask 侧 `anySubstitutionBodyMatches` 逐层剥出替换体（`$(`/反引号/`<(`，括号深度配对、递归嵌套）再匹配；`synthesizeAllowRule` 不为替换形态合成持久规则 | 表驱动单测（deny 命中四种替换形态 / allow 回落 ask / 干净命令回归 / 不合成） |
+| 2 | **MCP stdio 自动重连用已释放的 argv spawn**：`rememberConfig` 浅拷指针数组，字符串本体被 `connectMcpServer` 的函数级 `defer freeArgv` 释放；调用超时/Esc → 下次调用自动重连拿垃圾串 exec。2026-12-16 RCA 修了 defer 作用域，漏了重连路径（测试的 argv 全是字面量测不出） | argv 深拷（逐串 dupe），deinit 连字符串释放；url/env/headers 借自 mcp.json 条目维持浅拷 | 单测路径不变（字面量），代码审查锚 `session.zig` rememberConfig |
+| 3 | **usage 整数 `@intCast` 无符号检查**：网关回负数/溢出值 → panic（Debug/ReleaseSafe）或 UB（ReleaseFast）；`cachedOf`/`reasoningTokensOf` 早已钳制，主链路最常用的两个字段没做 | `provider.clampTokens` 统一钳制，三处接线（openai 非流式 + 流式、claude 非流式） | 既有 usage 用例回归 |
+| 4 | **回合中排队的消息硬截 2048B，无 UTF-8 对齐、无提示**：截点落 CJK 中间产出非法 UTF-8 进历史（可能整回合 400）；同函数回显路径有边界回退，排队路径没有 | `liveQueueSubmit` 截断对齐 UTF-8 边界；被截时提示行明说「超过排队上限，已截断」 | — |
+| 5 | **`find -fls` 逃过只读白名单**：GNU find 的写文件原语不在 `-fprint` 前缀族里，Linux 版 default 免确认、plan 也能写文件 | 黑名单补 `-fls` | 只读表驱动补两行（`env` / `find . -fls`） |
+| 6 | **坏 JSON 工具参数一律当「被截断」**：无证据判别，完整但非严格 JSON（尾逗号/裸控制字符，本地小模型经兼容代理常见）也进预算恢复梯子——升档加倍到 32768 白烧一路 | `parseToolArgumentsEx` 按**错误类型**判别：截断的串必然在输入尽头失败（`UnexpectedEndOfInput`，实测 std.json），完整但坏的在中间报 `SyntaxError` → `.malformed`；截断证据（finish=length / 输出顶到帽）兜底把 SyntaxError 也算截断。`malformed_calls` 全链路（三后端 → StreamAgg → repl）：同样整份作废不执行，但 stop_reason 保持原判、不进梯子，只打一行提示。Claude 的 content_block_stop 早于 stop_reason——先记 `parse_failed`，message_stop 时 `settleParseFailures` 分桶/改判 | 单测 ×2（openai 流式+非流式三形状；Claude settle 四形状） |
+| 7 | **裸 `env` 在只读白名单**：免确认 dump 全部环境变量（含 API key）进历史进存档 | 移出 `ro_verbs`；相关断言翻转 | auth_mode / registry 两处表驱动 |
+
+### 第二梯队
+
+- **hooks stdin 阻塞写在超时循环之前**（大载荷 × 不读 stdin 的钩子 = 挂死，10s 强杀失效、Esc 无效）：写挪独立线程（`StdinWrite`），收割后 join；超时杀进程令读端关闭、写线程以 EPIPE 解除；无线程退化同步写。注释里「32 KiB < 管道缓冲」的事实错误一并改正（双段各 32K + 转义膨胀 ×6 vs macOS 16K）。
+- **/rewind 恢复非原子且丢权限位**：安全网比正向写路径弱——改用 `writeFileAtomicPreserving`（tmp+rename、stat 保 mode、穿软链）。
+- **双窗口提取互踩**：`writeFileAtomic` / `writePendingFile` 的 tmp 名补 pid（带 pid 的 Preserving 版本早已存在，主路径漏了）；`.attempt` 加续租线程（100ms 粒度睡、每 60s 重写开始时间）——一次提取超 5 分钟不再被另一窗口判陈旧而重复提取。`deletePendingSidecars` 四种 tmp 命名都清。
+- **16 槽弃置提取登记表溢出**：第 17 个线程脱离管理 → `existing_prompt_buf` UAF 变体。登记失败置 `abandoned_overflow`，`abandonedExtractionRunning` 恒真 = 本会话清单冻结（陈旧可接受，崩溃不可接受）。
+- **启动迁移失败 = 整会话记忆静默禁用**：并发启动撞 `BEGIN IMMEDIATE` 图去重事务（2s busy_timeout 可超）——两层库都在弃用前等 1.5s 重试一次（迁移幂等）。
+- **MemoryForget 是唯一硬删且无恢复**：删除前把整行（tier/id/原文，JSONL）追加到 `.ziv/memory.db-forget.log` 审计；提示行指路。写失败不拦删除。
+- **Claude/Ollama 缺「HTTP 200 + 零流数据」检测**（openai 2026-12-06 起就有）：干净 EOF 不再当成功收尾报空 `.done`，改报 NetworkTimeout 进自动重试梯子（本方 idle watchdog 杀的不算）。
+- **SSE 多 `data:` 行**：按规范以 `\n` 拼接（此前覆盖赋值——前一行泄漏、载荷只剩最后一行）。
+- **OpenAI 流式 name 追加 vs id 覆写不对称**：重发全名的兼容网关拼出 `FileReadFileRead`——「累计是新值前缀 = 全量重发 → 覆写」。
+- **线程局部错误详情陈旧覆盖**：泵线程没记原因时（ConnectionRefused/首字节超时），UI 线程槽还留着上一次的 429 正文——`adoptErrDetail` n==0 改为**清掉**本线程槽（入口 clear 跑在泵线程上够不到 UI 槽）。
+- **提示符下 Esc + rewind_pending 不撤历史**：与 ↑ 路径及注释宣传对齐——召回的同时 `takebackLastMessage()`，重发不再重复提问。
+- **400 去图重发留下空 content user 消息**：函数头注释承诺的「换成一行说明」落地（`[image removed: …]`），避免严格网关二次 400、提问白费。
+
+### 复核后不成立（不动）
+
+- 「关键词兜底写入不计 `landed_batches`、supersedes 清单失明」：`storeCandidates` 自身入库成功即 `landed_batches += 1`（:1683），关键词路径全走它——审查代理看错了函数归属。
+- 「S87 Esc 中断 /run」在全量里偶发超时：今天 5 次执行挂 3 次，单独重跑 1 挂 2 过——仍是时序抖动非硬回归；与「非泵窗口 Esc 被预排空吞掉」（turn/stream.zig 的 drain）可能同根，**该发现本批未动**（改预排空语义影响面大，另立任务）。
+
+### 没修的（如实）
+
+- 结构债（repl.zig 4622 / memory_ops 8416 / lineinput 5837 行，近 75 笔提交 37 笔动 repl.zig）——属专项重构非缺陷修复。
+- Claude 后端 cache 统计、Brave 鉴权头——用户此前两次裁定搁置。
+- 功能建议清单（MultiEdit / `/rules` / 文件三件套 / MCP prompts+resources / 子代理 DAG / 记忆 export 等）另行排期。
+
+**验证**：单测 **727 pass / 7 skip / 0 fail**（734，新增 4 条）；`zig fmt` 仅对新增漂移的两个文件执行（registry/streaming；repl 等四个文件的存量不 fmt 状态保持原样未动）。pty 全量与 /code-review-skill 复核见下。
+
+### 闭环审查（/code-review-skill，2026-12-20，对整批 diff 逐 hunk）——审查中抓到并当场修掉的三处
+
+- 🔴 **`/mcp remove` 销毁会话与飞行调用竞态**（对修复本身的复审发现）：初次实现在 unbridge+disconnect 后直接 deinit+destroy——若该服务器有工具调用在飞（trampoline 持指回会话的指针在工具线程上跑），此刻销毁就是新 UAF。加 `call_mutex.tryLock` 占用守卫：锁得住才销毁；有调用在飞退回旧行为（对象存活）并提示「留待下次连接时回收」。
+- 🔴 **`stripImagesFromHistory` 的 OOM 路径悬空**：初次实现在 alloc 失败时 `catch continue`——但此时旧 content 已释放、新 blocks 没建成，`msg.content` 悬空。改为 alloc 成功后才释放旧切片；OOM 退回空切片（不悬空）。
+- 🟡 **续租线程两处**：整睡 60s 会让收尾 join 等满一个周期（worker 闸门挂 60s，三个既有测试超时红）——改 100ms 粒度睡眠；另改自带 `Io.Threaded`，不与提取线程共享 `io2` 做并发文件写。
+
+其余核过没问题的：hooks 的 stdin 线程在收割与 join 之间无提前 return；argv 深拷的失败路径逐串释放；SSE 多 data 行拼接的旧串 defer 释放；`takebackLastMessage` 自清 `rewind_pending`（Esc 与 ↑ 两条召回路径不会双触发）；`adoptErrDetail` 清空语义对 EscCancelled 路径无害；`malformed_calls` 全链路（三后端 → DoneInfo → StreamAgg.resetForRetry → CompleteResponse → repl 提示）读写点对齐。
+
+**最终验证**：单测 **727 pass / 7 skip / 0 fail**（734）；pty 全量 **98/98 ALL GREEN**（含此前抖动的 S87）；`zig fmt` 仅 registry/streaming 两个新漂移文件已格式化（repl/memory_ops 等四个文件的存量不 fmt 状态未动）。改动：16 个源文件 + TODO.md，~741 insertions / 72 deletions。未提交——等用户指令。
+
+### 第二梯队复核追加（2026-12-20 晚）：存档 stem TOCTOU 收口
+
+用户要求复核第二梯队后确认的残留：`nextArchiveStem` 的「查存在→算 stem→再写」不是原子的——同项目两个 ziv 窗口**同一毫秒**退出会算出同一个 stem，各自 rename 到同一个 `<stem>.txt`，后写者把先写者的存档**静默覆盖**（一份会话的记忆提取整份丢失；P64 主批的 pid-tmp 只防了写坏、没防丢）。修法：`claimArchiveStem`——先以 O_EXCL 零字节占位**原子占下** `<stem>.txt` 本身（`Dir.createFile{.exclusive=true, .truncate=false}`），占了再 `writeFileAtomic` 正文覆掉自己的占位；撞名 stem+1 重试（有界 1000）。崩溃落在占位与正文之间留下空 `.txt`，提取侧按「没有可用内容」有界处理。验证：单测新增 1 条（顺序递增 + 双线程同 now 并发 20 轮，互异性用改红再复原证明真的在跑）——**728 pass / 7 skip / 0 fail**（735）。
+
+（stem 收口批终验：pty 全量 **98/98 ALL GREEN**，含退出链 S59/S60/S61。P64 累计：单测 728 pass / 7 skip / 0 fail、pty 98/98，未提交。）

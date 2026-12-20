@@ -81,7 +81,15 @@ pub const SSEParser = struct {
                     if (std.mem.eql(u8, field, "event")) {
                         event.event = try self.allocator.dupe(u8, value);
                     } else if (std.mem.eql(u8, field, "data")) {
-                        event.data = try self.allocator.dupe(u8, value);
+                        // SSE 规范：一个事件的多个 data: 行按 '\n' 拼接
+                        // （2026-12-20）。此前直接覆盖——前一行泄漏、载荷
+                        // 只剩最后一行，送进 JSON 解析失败被静默丢弃。
+                        if (event.data) |prev| {
+                            defer self.allocator.free(prev);
+                            event.data = try self.allocator.print("{s}\n{s}", .{ prev, value });
+                        } else {
+                            event.data = try self.allocator.dupe(u8, value);
+                        }
                     } else if (std.mem.eql(u8, field, "id")) {
                         event.id = try self.allocator.dupe(u8, value);
                     } else if (std.mem.eql(u8, field, "retry")) {
@@ -139,8 +147,15 @@ pub const ClaudeStreamState = struct {
     /// REPL surfaces a `max_tokens` cap honestly instead of defaulting to
     /// end_turn — see provider.DoneInfo.
     stop_reason: ?provider.CompleteResponse.StopReason = null,
-    /// 参数被截断、因此没发出的调用个数（见 flushTool）。
+    /// 参数被截断、因此没发出的调用个数（见 flushTool / settleParseFailures）。
     truncated: u32 = 0,
+    /// 解析失败且是完整但非严格 JSON 的调用个数（2026-12-20，见
+    /// provider.parseToolArgumentsEx）。flushTool 在 content_block_stop 发生、
+    /// 早于 message_delta 的 stop_reason：UnexpectedEndOfInput 形态先记
+    /// parse_failed，message_stop 时由 settleParseFailures 结算分桶。
+    malformed: u32 = 0,
+    parse_failed: u32 = 0,
+    parse_failed_settled: bool = false,
 
     const ToolAcc = struct {
         index: usize,
@@ -259,6 +274,7 @@ pub const ClaudeStreamState = struct {
                 }
             }
         } else if (std.mem.eql(u8, t, "message_stop")) {
+            self.settleParseFailures();
             return true;
         } else if (std.mem.eql(u8, t, "error")) {
             // The event body carries the gateway's own reason
@@ -272,6 +288,22 @@ pub const ClaudeStreamState = struct {
             return true;
         }
         return false;
+    }
+
+    /// flushTool 阶段按错误类型初判（UnexpectedEndOfInput → parse_failed），
+    /// message_stop 时结算（2026-12-20）：parse_failed 全部是真截断；另有
+    /// max_tokens 证据时 malformed 也一并改判截断——上限处的硬切可能切出
+    /// SyntaxError 形态，恢复梯子比提示更有用。兜底：done 消费方（claude.zig）
+    /// 读计数前也调它，幂等——网关不发 message_stop 就收尾的边路不悬空。
+    pub fn settleParseFailures(self: *Self) void {
+        if (self.parse_failed_settled) return;
+        self.parse_failed_settled = true;
+        self.truncated += self.parse_failed;
+        self.parse_failed = 0;
+        if (self.stop_reason == .max_tokens and self.malformed > 0) {
+            self.truncated += self.malformed;
+            self.malformed = 0;
+        }
     }
 
     /// Merged usage across message_start/message_delta, or null if the
@@ -303,12 +335,18 @@ pub const ClaudeStreamState = struct {
             var acc = self.tools.orderedRemove(i);
             defer acc.json.deinit(self.allocator);
             const a = self.arena.allocator();
-            // partial_json 拼完仍解析不出 JSON = 被输出上限截断（见
-            // provider.parseToolArguments）：不发出这个调用。
-            const input = switch (provider.parseToolArguments(a, acc.json.items)) {
+            // partial_json 拼完仍解析不出 JSON：不发出这个调用。错误类型判别
+            // （provider.parseToolArgumentsEx）：切在半路 = UnexpectedEndOfInput
+            // → parse_failed（message_stop 时结算进 truncated）；完整但非严格
+            // → malformed（stop_reason 报 max_tokens 时也会被结算改判截断）。
+            const input = switch (provider.parseToolArgumentsEx(a, acc.json.items, false)) {
                 .ok => |v| v,
                 .truncated => {
-                    self.truncated += 1;
+                    self.parse_failed += 1;
+                    return;
+                },
+                .malformed => {
+                    self.malformed += 1;
                     return;
                 },
             };
@@ -372,6 +410,45 @@ const StreamSink = struct {
         self.calls.deinit(self.alloc);
     }
 };
+
+test "ClaudeStreamState: cut args vs malformed args settle by error type + stop evidence (2026-12-20)" {
+    // content_block_stop 在 stop_reason 之前到达：解析失败先记 parse_failed
+    // 或 malformed，message_stop 时 settleParseFailures 按证据分桶/改判。
+    const Case = struct { json: []const u8, json_escaped: []const u8, stop: []const u8, want_truncated: u32, want_malformed: u32 };
+    const cases = [_]Case{
+        // 切在半路（UnexpectedEndOfInput）→ truncated，无论 stop_reason。
+        .{ .json = "{\"pa", .json_escaped = "{\\\"pa", .stop = "end_turn", .want_truncated = 1, .want_malformed = 0 },
+        .{ .json = "{\"pa", .json_escaped = "{\\\"pa", .stop = "max_tokens", .want_truncated = 1, .want_malformed = 0 },
+        // 完整但尾逗号（SyntaxError）+ 无证据 → malformed。
+        .{ .json = "{\"path\":\"a\",}", .json_escaped = "{\\\"path\\\":\\\"a\\\",}", .stop = "end_turn", .want_truncated = 0, .want_malformed = 1 },
+        // 同上 + max_tokens 证据 → 改判截断（恢复梯子比提示有用）。
+        .{ .json = "{\"path\":\"a\",}", .json_escaped = "{\\\"path\\\":\\\"a\\\",}", .stop = "max_tokens", .want_truncated = 1, .want_malformed = 0 },
+    };
+    const a = std.testing.allocator;
+    for (cases) |c| {
+        var sink: StreamSink = .{ .alloc = a };
+        defer sink.deinit();
+        var state = ClaudeStreamState.init(a);
+        defer state.deinit();
+        const start_line = try a.print("{{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"FileRead\",\"input\":{{}}}}}}", .{});
+        defer a.free(start_line);
+        const delta_line = try a.print("{{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{s}\"}}}}", .{c.json_escaped});
+        defer a.free(delta_line);
+        const stop_line = try a.print("{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}}}}", .{c.stop});
+        defer a.free(stop_line);
+        const lines = [_][]const u8{
+            start_line,                                      delta_line,
+            "{\"type\":\"content_block_stop\",\"index\":0}", stop_line,
+            "{\"type\":\"message_stop\"}",
+        };
+        for (lines) |line| {
+            if (try state.feed(line, @ptrCast(&sink), StreamSink.cb)) break;
+        }
+        try std.testing.expectEqual(c.want_truncated, state.truncated);
+        try std.testing.expectEqual(c.want_malformed, state.malformed);
+        try std.testing.expectEqual(@as(usize, 0), sink.calls.items.len);
+    }
+}
 
 test "ClaudeStreamState reassembles tool_use and merges usage" {
     var sink: StreamSink = .{ .alloc = std.testing.allocator };

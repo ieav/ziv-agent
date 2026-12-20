@@ -251,6 +251,11 @@ pub fn classifyHeadless(tool: *const registry.ToolDefinition, input: std.json.Va
 /// classifier) and Step 2b (default mode).
 fn allowRulesMatch(rules: []const PermissionRule, tool: anytype, input: std.json.Value) bool {
     if (registry.getStringField(input, "command")) |cmd| {
+        // 命令替换（2026-12-20 权限审查批）：`git status $(rm -rf ~/x)` 不含
+        // 链分隔符，会走整串 glob 命中 `git status*`——替换体先于外层命令
+        // 执行，allow 一律 fail-closed 回落 ask。bashIsReadOnly 对同类形态
+        // 已查（registry.zig），这里是规则匹配侧的同一道闸。
+        if (hasShellSubstitution(cmd)) return false;
         if (std.mem.indexOfAny(u8, cmd, ";&|\n") != null) {
             // 链式命令（2026-12-08 修订）：支持多条 allow 规则联合覆盖各段
             // （如同时允许 `cd /repo*` 与 `g++ *` 时放行 `cd /repo && g++ a.cpp`），
@@ -295,6 +300,10 @@ pub fn synthesizeAllowRule(alloc: std.mem.Allocator, tool_name: []const u8, inpu
         //   同样合成 `sh -c*`，其后任意载荷全部命中。
         // 两者都退化为一次性放行（用户本次明确允许的只是这一条命令）。
         if (std.mem.indexOfAny(u8, cmd, "\"'`") != null) return null;
+        // 命令替换不合成（2026-12-20）：`git status $(rm -rf /x)` 会合成
+        // `git status*`，配上上面的匹配守卫等于合成即永久失效，且替换体
+        // 本身就是被 smuggle 的载荷。退化为一次性放行。
+        if (hasShellSubstitution(cmd)) return null;
         var tit = std.mem.tokenizeAny(u8, cmd, " \t");
         if (tit.next()) |t1| {
             if (interpreterToken(t1)) return null;
@@ -358,12 +367,64 @@ fn interpreterToken(t: []const u8) bool {
 /// Pattern match for deny/ask rules: the whole operative field, or — for
 /// shell commands — ANY single segment of a chained command. Chaining used
 /// to smuggle "cd x && git push --force" past a deny on "git push*".
+/// 命令替换体（$(…) / `…` / <(…)）另算一段（2026-12-20）：deny `rm *`
+/// 要能命中 `echo $(rm -rf ~/x)` 里的载荷。
 fn inputMatchesPatternAny(input: std.json.Value, pattern: []const u8) bool {
     if (registry.getStringField(input, "command")) |cmd| {
         if (glob_match.match(pattern, cmd)) return true;
-        return anySegmentMatches(pattern, cmd);
+        if (anySegmentMatches(pattern, cmd)) return true;
+        if (hasShellSubstitution(cmd) and anySubstitutionBodyMatches(pattern, cmd)) return true;
+        return false;
     }
     if (registry.getStringField(input, "path")) |p| return glob_match.match(pattern, p);
+    return false;
+}
+
+/// 命令替换语法出现即视为不可静态判定（2026-12-20）：替换体在 shell 里
+/// 先于外层命令执行，glob 规则罩不住它。与 registry.zig 的 bashIsReadOnly
+/// 同一判定集（`$(`、反引号、`<(`）。
+fn hasShellSubstitution(cmd: []const u8) bool {
+    return std.mem.indexOf(u8, cmd, "$(") != null or
+        std.mem.indexOfScalar(u8, cmd, '`') != null or
+        std.mem.indexOf(u8, cmd, "<(") != null;
+}
+
+/// 逐层剥出替换体按规则匹配（deny/ask 侧）。`$(…)` 与 `<(…)` 按括号深度
+/// 找配对闭界（嵌套形态剥完外层后递归内层）；反引号找下一个反引号。
+/// 替换体内部可能是链，复用 anySegmentMatches；未闭合时取到串尾
+/// （多匹配不放过，deny 是安全网）。
+fn anySubstitutionBodyMatches(pattern: []const u8, cmd: []const u8) bool {
+    var i: usize = 0;
+    while (i < cmd.len) : (i += 1) {
+        var close: u8 = 0;
+        var start: usize = 0;
+        if (cmd[i] == '`') {
+            close = '`';
+            start = i + 1;
+        } else if (cmd[i] == '(' and i > 0 and (cmd[i - 1] == '$' or cmd[i - 1] == '<')) {
+            close = ')';
+            start = i + 1;
+        } else continue;
+
+        var j = start;
+        var depth: usize = 1;
+        while (j < cmd.len) : (j += 1) {
+            if (close == ')') {
+                if (cmd[j] == '(') depth += 1;
+                if (cmd[j] == ')') {
+                    depth -= 1;
+                    if (depth == 0) break;
+                }
+            } else if (cmd[j] == close) break;
+        }
+        const body = std.mem.trim(u8, cmd[start..@min(j, cmd.len)], " \t");
+        if (body.len > 0) {
+            if (glob_match.match(pattern, body)) return true;
+            if (anySegmentMatches(pattern, body)) return true;
+            if (hasShellSubstitution(body) and anySubstitutionBodyMatches(pattern, body)) return true;
+        }
+        i = @max(i, j); // 外层 while 的 +1 越过闭界
+    }
     return false;
 }
 
@@ -619,6 +680,70 @@ test "chained commands cannot smuggle past pattern rules (P28)" {
         defer bad_multi.deinit(std.testing.allocator);
         try bad_multi.put(std.testing.allocator, "command", .{ .string = "cd /repo && g++ main.cpp && rm -rf /tmp/x" });
         try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = bad_multi }, &multi_ctx) == .ask);
+    }
+}
+
+test "command substitution cannot smuggle past pattern rules (2026-12-20)" {
+    // deny `rm *` 必须命中藏在替换体里的载荷——bypass 会话里 deny 是唯一防线。
+    {
+        const deny_rules = [_]registry.PermissionRule{.{
+            .source = .user_settings,
+            .behavior = .deny,
+            .tool_name = "Bash",
+            .content_pattern = "rm *",
+        }};
+        const ctx = PermissionContext{
+            .mode = .bypass,
+            .allow_rules = &.{},
+            .deny_rules = &deny_rules,
+        };
+        const forms = [_][]const u8{
+            "echo $(rm -rf ~/x)",
+            "echo `rm -rf ~/x`",
+            "echo $(cat $(rm -rf ~/x))", // 嵌套：内层替换体也要剥到
+            "git log --diff-filter=<(echo hi) $(rm -rf /tmp/x)",
+        };
+        for (forms) |cmd| {
+            var obj: std.json.ObjectMap = .empty;
+            defer obj.deinit(std.testing.allocator);
+            try obj.put(std.testing.allocator, "command", .{ .string = cmd });
+            const decision = checkToolPermission(&registry.bash_tool, .{ .object = obj }, &ctx);
+            try std.testing.expectEqualStrings("deny", @tagName(decision));
+        }
+    }
+
+    // allow `git status*` 不得放行替换形态——回落 ask（fail-closed）。
+    {
+        const allow_rules = [_]registry.PermissionRule{.{
+            .source = .user_settings,
+            .behavior = .allow,
+            .tool_name = "Bash",
+            .content_pattern = "git status*",
+        }};
+        const ctx = PermissionContext{
+            .mode = .default,
+            .allow_rules = &allow_rules,
+            .deny_rules = &.{},
+        };
+        var bad: std.json.ObjectMap = .empty;
+        defer bad.deinit(std.testing.allocator);
+        try bad.put(std.testing.allocator, "command", .{ .string = "git status $(rm -rf /tmp/x)" });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = bad }, &ctx) == .ask);
+
+        // 干净命令照旧放行（回归守卫）。
+        var ok: std.json.ObjectMap = .empty;
+        defer ok.deinit(std.testing.allocator);
+        try ok.put(std.testing.allocator, "command", .{ .string = "git status" });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = ok }, &ctx) == .allow);
+    }
+
+    // `a` 不为替换形态合成持久规则。
+    {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(std.testing.allocator);
+        try obj.put(std.testing.allocator, "command", .{ .string = "git status $(cat /tmp/x)" });
+        const input = std.json.Value{ .object = obj };
+        try std.testing.expect(synthesizeAllowRule(std.testing.allocator, "Bash", input) == null);
     }
 }
 
@@ -994,9 +1119,11 @@ test "Bash read-only: find -exec / -delete and env <command> are not reads (2026
         }
     }.f;
     try std.testing.expect(check("find . -name '*.zig'"));
-    try std.testing.expect(check("env"));
+    // 裸 `env` 2026-12-20 起不再只读（免确认 dump 环境含密钥）。
+    try std.testing.expect(!check("env"));
     try std.testing.expect(!check("find . -name x -exec rm {} +"));
     try std.testing.expect(!check("find . -delete"));
+    try std.testing.expect(!check("find . -fls out.txt"));
     try std.testing.expect(!check("env rm -rf src"));
 }
 

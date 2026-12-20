@@ -174,8 +174,22 @@ pub const McpSession = struct {
         self.cfg_handshake_timeout_ms = cfg.handshake_timeout_ms;
         self.cfg_call_timeout_ms = cfg.call_timeout_ms;
         if (cfg.url == null and self.cfg_argv.len == 0 and cfg.argv.len > 0) {
+            // argv 深拷（2026-12-20）：字符串本体是 connectMcpServer 里
+            // entry.argv(alloc) 的新分配，函数返回即被 freeArgv——浅拷指针
+            // 数组 = 悬空，掉线自动重连（savedConfig → connect → spawn）拿
+            // 垃圾串起进程。与 2026-12-16 启动崩溃 RCA 同族（那次修的是
+            // defer 作用域，这条漏的是重连路径）。url/env/headers 借自
+            // mcp.json 条目、进程级存活，维持浅拷。
             const copy = self.allocator.alloc([]const u8, cfg.argv.len) catch return;
-            @memcpy(copy, cfg.argv);
+            var filled: usize = 0;
+            for (cfg.argv) |s| {
+                copy[filled] = self.allocator.dupe(u8, s) catch {
+                    for (copy[0..filled]) |d| self.allocator.free(d);
+                    self.allocator.free(copy);
+                    return;
+                };
+                filled += 1;
+            }
             self.cfg_argv = copy;
         }
         // env / headers 的数组拷一份（键值字符串借自 mcp.json 的条目，进程级存活）。
@@ -495,7 +509,11 @@ pub const McpSession = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        if (self.cfg_argv.len > 0) self.allocator.free(self.cfg_argv);
+        // cfg_argv 是深拷（2026-12-20）：字符串与指针数组都归本会话。
+        if (self.cfg_argv.len > 0) {
+            for (self.cfg_argv) |s| self.allocator.free(s);
+            self.allocator.free(self.cfg_argv);
+        }
         if (self.cfg_env.len > 0) self.allocator.free(self.cfg_env);
         if (self.cfg_headers.len > 0) self.allocator.free(self.cfg_headers);
         for (self.tool_names.items) |n| self.allocator.free(n);

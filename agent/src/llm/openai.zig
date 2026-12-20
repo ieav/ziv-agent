@@ -111,7 +111,7 @@ pub const OpenAIProvider = struct {
 
         // 200 但正文不是补全：错误标签（InvalidRequest）自己说不出原因，
         // 这里把正文的长度 / 开头字节记进错误详情与 [ERR] 行。
-        return self.parseResponse(response_body) catch |err| {
+        return self.parseResponse(response_body, opts.max_tokens) catch |err| {
             if (err == error.InvalidRequest) provider.noteUnparseableBody("OpenAI API", response_body);
             return err;
         };
@@ -281,7 +281,7 @@ pub const OpenAIProvider = struct {
                     if (std.mem.eql(u8, data, "[DONE]")) {
                         saw_stream_data = true;
                         try agg.finalize(ctx, cb);
-                        try cb(ctx, .{ .done = .{ .usage = agg.usage, .stop_reason = agg.stop_reason, .truncated_calls = agg.truncated } });
+                        try cb(ctx, .{ .done = .{ .usage = agg.usage, .stop_reason = agg.stop_reason, .truncated_calls = agg.truncated, .malformed_calls = agg.malformed } });
                         return;
                     }
                     saw_stream_data = true;
@@ -337,7 +337,7 @@ pub const OpenAIProvider = struct {
             try cb(ctx, .{ .error_occurred = mapStreamError(e) });
             return;
         }
-        try cb(ctx, .{ .done = .{ .usage = agg.usage, .stop_reason = agg.stop_reason, .truncated_calls = agg.truncated } });
+        try cb(ctx, .{ .done = .{ .usage = agg.usage, .stop_reason = agg.stop_reason, .truncated_calls = agg.truncated, .malformed_calls = agg.malformed } });
     }
 
     fn mapStreamError(err: anyerror) provider.ProviderError {
@@ -596,7 +596,7 @@ pub const OpenAIProvider = struct {
         };
     }
 
-    fn parseResponse(self: *Self, body: []const u8) !provider.CompleteResponse {
+    fn parseResponse(self: *Self, body: []const u8, cap: u32) !provider.CompleteResponse {
         // Parse into a response-owned arena so free() can release the DOM.
         const arena = try self.allocator.create(std.heap.ArenaAllocator);
         arena.* = std.heap.ArenaAllocator.init(self.allocator);
@@ -626,8 +626,28 @@ pub const OpenAIProvider = struct {
         }
 
         // 参数被截断的调用不进响应；有被截断的，这一份里的调用全部不发
-        // （流式路径的 finalize 同一规则）。
+        // （流式路径的 finalize 同一规则）。malformed（2026-12-20）：解析
+        // 失败但**没有截断证据**——不执行、整份同样作废，但不冒充截断。
         var truncated_calls: u32 = 0;
+        var malformed_calls: u32 = 0;
+        // 截断证据：finish_reason=length，或输出 token 顶到上限（cap>0 时；
+        // 有的网关在长度上限处报 end_turn）。二者皆无时的解析失败是模型
+        // 发了完整但非严格 JSON（尾逗号、未转义控制字符），重发救不了。
+        const truncation_evident = blk: {
+            if (finish_reason) |fr| {
+                if (fr == .string and std.mem.eql(u8, fr.string, "length")) break :blk true;
+            }
+            if (cap > 0) {
+                if (parsed.object.get("usage")) |u| {
+                    if (u == .object) {
+                        if (u.object.get("completion_tokens")) |ct| {
+                            if (ct == .integer and provider.clampTokens(ct.integer) >= cap) break :blk true;
+                        }
+                    }
+                }
+            }
+            break :blk false;
+        };
         if (message_obj.object.get("tool_calls")) |tool_calls| {
             if (tool_calls == .array) {
                 for (tool_calls.array.items, 0..) |tc, tc_i| {
@@ -649,10 +669,14 @@ pub const OpenAIProvider = struct {
                         const args = func.object.get("arguments") orelse
                             break :blk std.json.Value{ .object = .empty };
                         switch (args) {
-                            .string => |s| switch (provider.parseToolArguments(arena.allocator(), s)) {
+                            .string => |s| switch (provider.parseToolArgumentsEx(arena.allocator(), s, truncation_evident)) {
                                 .ok => |v| break :blk v,
                                 .truncated => {
                                     truncated_calls += 1;
+                                    continue;
+                                },
+                                .malformed => {
+                                    malformed_calls += 1;
                                     continue;
                                 },
                             },
@@ -683,7 +707,7 @@ pub const OpenAIProvider = struct {
             }
             break :blk .end_turn;
         };
-        if (truncated_calls > 0) {
+        if (truncated_calls > 0 or malformed_calls > 0) {
             // 一个都不执行：把这一份里完整的调用也摘掉。
             var k: usize = 0;
             while (k < content_blocks.items.len) {
@@ -705,8 +729,8 @@ pub const OpenAIProvider = struct {
             if (pt == null or pt.? != .integer or ct == null or ct.? != .integer)
                 break :blk .{ .input_tokens = 0, .output_tokens = 0 };
             break :blk .{
-                .input_tokens = @intCast(pt.?.integer),
-                .output_tokens = @intCast(ct.?.integer),
+                .input_tokens = provider.clampTokens(pt.?.integer),
+                .output_tokens = provider.clampTokens(ct.?.integer),
                 .cached_tokens = cachedOf(u),
                 .reasoning_tokens = reasoningTokensOf(u),
             };
@@ -718,6 +742,7 @@ pub const OpenAIProvider = struct {
             .stop_reason = stop_reason,
             .dom_arena = arena,
             .truncated_calls = truncated_calls,
+            .malformed_calls = malformed_calls,
         };
     }
 
@@ -760,6 +785,9 @@ pub const OpenAIProvider = struct {
         finalized: bool = false,
         /// 参数被截断、因此没发出的调用个数（见 finalize）。
         truncated: u32 = 0,
+        /// 解析失败但无截断证据的调用个数（2026-12-20，见
+        /// provider.parseToolArgumentsEx）。
+        malformed: u32 = 0,
 
         const ToolCallAcc = struct {
             id: std.ArrayList(u8) = .empty,
@@ -824,8 +852,8 @@ pub const OpenAIProvider = struct {
                     const ct = u.object.get("completion_tokens");
                     if (pt != null and pt.? == .integer and ct != null and ct.? == .integer) {
                         self.usage = .{
-                            .input_tokens = @intCast(pt.?.integer),
-                            .output_tokens = @intCast(ct.?.integer),
+                            .input_tokens = provider.clampTokens(pt.?.integer),
+                            .output_tokens = provider.clampTokens(ct.?.integer),
                             .cached_tokens = cachedOf(u),
                             .reasoning_tokens = reasoningTokensOf(u),
                         };
@@ -894,7 +922,17 @@ pub const OpenAIProvider = struct {
             if (tc.object.get("function")) |f| {
                 if (f == .object) {
                     if (f.object.get("name")) |nv| {
-                        if (nv == .string and nv.string.len > 0) try acc.name.appendSlice(self.allocator, nv.string);
+                        if (nv == .string and nv.string.len > 0) {
+                            // 规范只首个分片带 name（可切分，续片按追加）；
+                            // 但有兼容网关每个 delta 都重发**完整** name——
+                            // 追加会拼成 "FileReadFileRead" 查不到工具。累计
+                            // 内容是新值的前缀 = 新值是含它全量的重发 → 覆写
+                            //（2026-12-20；真续片不可能以已累计内容开头）。
+                            if (acc.name.items.len > 0 and std.mem.startsWith(u8, nv.string, acc.name.items)) {
+                                acc.name.clearRetainingCapacity();
+                            }
+                            try acc.name.appendSlice(self.allocator, nv.string);
+                        }
                     }
                     if (f.object.get("arguments")) |av| {
                         if (av == .string and av.string.len > 0) try acc.arguments.appendSlice(self.allocator, av.string);
@@ -917,10 +955,21 @@ pub const OpenAIProvider = struct {
             for (self.calls.items) |maybe| {
                 const acc = maybe orelse continue;
                 if (acc.name.items.len == 0) continue;
-                if (provider.parseToolArguments(a, acc.arguments.items) == .truncated) self.truncated += 1;
+                // 截断证据 = finish_reason 已映射成 max_tokens（usage 块在
+                // 更晚的终块才到，finalize 时拿不到，不用作证据）。
+                switch (provider.parseToolArgumentsEx(a, acc.arguments.items, self.stop_reason == .max_tokens)) {
+                    .ok => {},
+                    .truncated => self.truncated += 1,
+                    .malformed => self.malformed += 1,
+                }
             }
             if (self.truncated > 0) {
                 self.stop_reason = .max_tokens;
+                return;
+            }
+            if (self.malformed > 0) {
+                // 同样整份不发（与 truncated 一致），但不冒充预算耗尽：
+                // stop_reason 保持网关原判，REPL 不进恢复梯子、只提示。
                 return;
             }
             for (self.calls.items, 0..) |maybe, i| {
@@ -1160,7 +1209,7 @@ test "OpenAI parseResponse extracts content and usage" {
     const body =
         \\{"id":"chatcmpl-123","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Hi there!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}
     ;
-    const resp = try p.parseResponse(body);
+    const resp = try p.parseResponse(body, 0);
     defer resp.free(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 1), resp.content.len);
@@ -1247,7 +1296,7 @@ test "OpenAI usage carries reasoning_tokens on both the parse and the stream pat
     const body =
         \\{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":15193,"completion_tokens":456,"prompt_tokens_details":{"cached_tokens":14656},"completion_tokens_details":{"reasoning_tokens":318}}}
     ;
-    const resp = try p.parseResponse(body);
+    const resp = try p.parseResponse(body, 0);
     defer resp.free(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 318), resp.usage.reasoning_tokens);
     try std.testing.expectEqual(@as(u32, 14656), resp.usage.cached_tokens);
@@ -1255,7 +1304,7 @@ test "OpenAI usage carries reasoning_tokens on both the parse and the stream pat
     // 网关不报 reasoning_tokens（或畸形）→ 0，不影响其余字段。
     const bare = try p.parseResponse(
         \\{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":3,"completion_tokens_details":{"reasoning_tokens":"many"}}}
-    );
+    , 0);
     defer bare.free(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 0), bare.usage.reasoning_tokens);
     try std.testing.expectEqual(@as(u32, 3), bare.usage.output_tokens);
@@ -1303,7 +1352,7 @@ test "a tool call truncated by max_tokens is not emitted as an empty-args call (
     defer p.deinit();
     const resp = try p.parseResponse(
         \\{"choices":[{"message":{"role":"assistant","content":"partial text","tool_calls":[{"id":"a","function":{"name":"Grep","arguments":"{\"pattern\":\"x\"}"}},{"id":"b","function":{"name":"FileWrite","arguments":"{\"path\":\"a.txt\",\"con"}}]},"finish_reason":"length"}]}
-    );
+    , 0);
     defer resp.free(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 1), resp.truncated_calls);
     try std.testing.expectEqual(provider.CompleteResponse.StopReason.max_tokens, resp.stop_reason);
@@ -1321,6 +1370,76 @@ test "a tool call truncated by max_tokens is not emitted as an empty-args call (
     try std.testing.expectEqual(@as(usize, 1), sink2.calls.items.len);
     try std.testing.expectEqual(@as(u32, 0), state2.truncated);
     try std.testing.expectEqual(provider.CompleteResponse.StopReason.tool_use, state2.stop_reason.?);
+}
+
+test "a malformed-but-complete tool call is malformed, not truncated (2026-12-20)" {
+    // 尾逗号 = 完整但非严格 JSON（SyntaxError，不是 UnexpectedEndOfInput），
+    // finish_reason 也不是 length——升档加倍重发救不了它，只提示。
+    var sink: TestSink = .{ .alloc = std.testing.allocator };
+    defer sink.deinit();
+    var state = OpenAIProvider.OpenAIStreamState.init(std.testing.allocator);
+    defer state.deinit();
+    try state.feed(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_m","type":"function","function":{"name":"Grep","arguments":"{\"pattern\":\"x\",}"}}]},"finish_reason":"tool_calls"}]}
+    , @ptrCast(&sink), TestSink.cb);
+    try std.testing.expectEqual(@as(usize, 0), sink.calls.items.len);
+    try std.testing.expectEqual(@as(u32, 0), state.truncated);
+    try std.testing.expectEqual(@as(u32, 1), state.malformed);
+    try std.testing.expectEqual(provider.CompleteResponse.StopReason.tool_use, state.stop_reason.?); // 不冒充 max_tokens
+
+    // 非流式同判。
+    const config = OpenAIConfig{ .api_key = "test-key" };
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    var p = OpenAIProvider.init(std.testing.allocator, io_state.io(), config);
+    defer p.deinit();
+    const resp = try p.parseResponse(
+        \\{"choices":[{"message":{"role":"assistant","content":"partial","tool_calls":[{"id":"a","function":{"name":"Grep","arguments":"{\"pattern\":\"x\",}"}}]},"finish_reason":"stop"}]}
+    , 0);
+    defer resp.free(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 0), resp.truncated_calls);
+    try std.testing.expectEqual(@as(u32, 1), resp.malformed_calls);
+    try std.testing.expectEqual(provider.CompleteResponse.StopReason.end_turn, resp.stop_reason);
+
+    // 有截断证据（finish_reason=length）时 SyntaxError 也按截断兜底。
+    const resp2 = try p.parseResponse(
+        \\{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"a","function":{"name":"Grep","arguments":"{\"pattern\":\"x\",}"}}]},"finish_reason":"length"}]}
+    , 0);
+    defer resp2.free(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 1), resp2.truncated_calls);
+    try std.testing.expectEqual(@as(u32, 0), resp2.malformed_calls);
+}
+
+test "a gateway that resends the full tool name every delta does not double it (2026-12-20)" {
+    // 规范形态：name 只来一次、分片续拼。
+    var sink: TestSink = .{ .alloc = std.testing.allocator };
+    defer sink.deinit();
+    var state = OpenAIProvider.OpenAIStreamState.init(std.testing.allocator);
+    defer state.deinit();
+    try state.feed(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"File","arguments":""}}]},"finish_reason":null}]}
+    , @ptrCast(&sink), TestSink.cb);
+    try state.feed(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+    , @ptrCast(&sink), TestSink.cb);
+    try std.testing.expectEqual(@as(usize, 1), sink.calls.items.len);
+    try std.testing.expectEqualStrings("FileRead", sink.calls.items[0].name);
+
+    // 重发形态：每个 delta 都带完整 name——不得拼成 FileReadFileRead。
+    var sink2: TestSink = .{ .alloc = std.testing.allocator };
+    defer sink2.deinit();
+    var state2 = OpenAIProvider.OpenAIStreamState.init(std.testing.allocator);
+    defer state2.deinit();
+    try state2.feed(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"FileRead","arguments":"{\"pa"}}]},"finish_reason":null}]}
+    , @ptrCast(&sink2), TestSink.cb);
+    try state2.feed(
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"FileRead","arguments":"th\":\"a\"}"}}]},"finish_reason":"tool_calls"}]}
+    , @ptrCast(&sink2), TestSink.cb);
+    try std.testing.expectEqual(@as(usize, 1), sink2.calls.items.len);
+    try std.testing.expectEqualStrings("FileRead", sink2.calls.items[0].name);
+    try std.testing.expect(sink2.calls.items[0].input == .object);
+    try std.testing.expectEqualStrings("a", sink2.calls.items[0].input.object.get("path").?.string);
 }
 
 test "OpenAI wire: a user message with an image becomes a content array of text + image_url (2026-12-16)" {

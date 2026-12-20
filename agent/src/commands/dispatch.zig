@@ -450,6 +450,27 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 if (repl_mod.findMcpSession(ctx.mcp_sessions.items, want)) |sess| {
                     mcp_mod.session.unbridgeSessionTools(sess, ctx.reg);
                     sess.disconnect(ctx.io);
+                    // 会话对象一并销毁（2026-12-20）：remove 已释放配置条目，
+                    // 留在列表里的会话还持着它的借用指针（cfg_name/cfg_url/
+                    // env/headers）——悬空到下一次重构就是 UAF。工具已摘桥、
+                    // 连接已断，deinit 收自持资源后从列表摘除。**例外**：还有
+                    // 调用在飞（call_mutex 被工具线程持有）时不能销毁——飞行
+                    // 中的 trampoline 拿着指回会话的指针，此刻 deinit 就是
+                    // UAF。退回旧行为（留在列表、对象存活），配置条目已释放
+                    // 的悬空借用由「下一次同名 add + connect 走 reap 路径」收。
+                    if (sess.call_mutex.tryLock()) {
+                        sess.call_mutex.unlock(ctx.io);
+                        sess.deinit();
+                        allocator.destroy(sess);
+                        for (ctx.mcp_sessions.items, 0..) |s, i| {
+                            if (s == sess) {
+                                _ = ctx.mcp_sessions.orderedRemove(i);
+                                break;
+                            }
+                        }
+                    } else {
+                        std.Io.Writer.print(ctx.w, "  \x1b[2m[{s} 有调用在飞——会话对象留待下次连接时回收]\x1b[0m\n", .{want}) catch {};
+                    }
                 }
                 if (ctx.mcp_cfg.remove(want)) {
                     try std.Io.Writer.print(ctx.w, "  Removed {s}\n\n", .{want});

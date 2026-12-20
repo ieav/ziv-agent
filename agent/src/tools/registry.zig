@@ -670,9 +670,11 @@ fn bashIsReadOnly(input: std.json.Value) bool {
         const verb_end = std.mem.indexOfScalar(u8, seg, ' ') orelse seg.len;
         const verb = seg[0..verb_end];
         const ro_verbs = [_][]const u8{
-            "ls",     "cat",  "pwd", "echo",  "head", "tail", "wc",    "grep",
-            "rg",     "find", "fd",  "which", "file", "stat", "du",    "df",
-            "whoami", "date", "env", "print", "type", "id",   "uname",
+            "ls",     "cat",  "pwd",   "echo",  "head", "tail",  "wc", "grep",
+            "rg",     "find", "fd",    "which", "file", "stat",  "du", "df",
+            // `env` 不在只读白名单（2026-12-20 收紧）：裸形态免确认 dump 整个
+            // 环境（含 API key）进模型上下文，带参形态是运行另一条命令。
+            "whoami", "date", "print", "type",  "id",   "uname",
             "git", // only if subcommand is status/log/diff/show/branch — checked below
         };
         var ok = false;
@@ -683,15 +685,14 @@ fn bashIsReadOnly(input: std.json.Value) bool {
             }
         }
         if (!ok) return false;
-        // `find -exec / -ok / -delete / -fprint*` 会执行命令、删文件、写文件；
-        // `env` 带参数就是"运行另一条命令"（`env rm -rf src`）。只读的是不带
-        // 这些的形态（2026-12-14 审查：按首词判只读的漏洞）。
+        // `find -exec / -ok / -delete / -fprint* / -fls*` 会执行命令、删文件、
+        // 写文件（-fls 是独立拼写，不落在 -fprint 前缀里——2026-12-20 审查批
+        // 补上；GNU find 有它，Linux 版 ziv 上此前 default 免确认、plan 也能写）。
         if (std.mem.eql(u8, verb, "find")) {
-            for ([_][]const u8{ "-exec", "-ok", "-delete", "-fprint", "-fprintf" }) |flag| {
+            for ([_][]const u8{ "-exec", "-ok", "-delete", "-fprint", "-fprintf", "-fls" }) |flag| {
                 if (std.mem.indexOf(u8, seg, flag) != null) return false;
             }
         }
-        if (std.mem.eql(u8, verb, "env") and seg.len > verb_end) return false;
         if (std.mem.eql(u8, verb, "git") and !gitSegmentReadOnly(seg)) return false;
         if (std.mem.eql(u8, verb, "fd") and hasFlagPrefix(seg, &.{ "-x", "-X", "--exec" })) return false;
         if (std.mem.eql(u8, verb, "rg") and (hasFlag(seg, &.{"--pre"}) or hasFlagPrefix(seg, &.{ "--pre=", "--hostname-bin" }))) return false;
@@ -1423,6 +1424,10 @@ test "Bash read-only: git whitelist, command substitution, bare git (2026-12-15)
         "fd -x rm",                       "fd -X chmod 777",                "rg --pre ./hook.sh x",
         "rg --hostname-bin=./x foo",      "date -s 2020-01-01",             "sh -c git status",
         "git help -w",                    "git stash drop",
+        // 2026-12-20 收紧：裸 `env` dump 环境（含密钥）不再只读；
+        // `find -fls` 是 GNU find 的写文件原语，不落在 -fprint 前缀里。
+                        "env",
+        "find . -fls src/main.zig",
     };
     for (reads) |c| {
         if (!check(c)) std.debug.print("expected read-only: {s}\n", .{c});

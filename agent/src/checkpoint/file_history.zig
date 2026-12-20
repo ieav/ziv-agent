@@ -5,6 +5,7 @@ const wincompat = @import("../util/wincompat.zig");
 const hash_mod = @import("../util/hash.zig");
 const time_mod = @import("../util/time.zig");
 const logger = @import("../util/log.zig");
+const fs_ops = @import("../util/fs_ops.zig");
 
 pub const FileBackup = struct {
     backup_path: ?[]const u8,
@@ -238,7 +239,12 @@ pub const FileHistoryState = struct {
                     continue;
                 });
                 defer self.allocator.free(data);
-                cwd.writeFile(io, .{ .sub_path = fp, .data = data }) catch {
+                // 原子写 + 保权限位（2026-12-20）：安全网不该比被它兜底的
+                // 正向写路径更弱——原地 truncate 写恢复到一半崩掉/满盘会把
+                // 文件截成半份（备份还在但当前内容已丢），0755 脚本回滚后
+                // 变 0644 直接跑不起来。与 FileWrite 同一个
+                // writeFileAtomicPreserving（tmp+rename、stat 保 mode、穿软链）。
+                fs_ops.writeFileAtomicPreserving(io, fp, data, self.allocator) catch {
                     logger.warning("Restore write failed: {s}", .{fp});
                     try failed.append(self.allocator, try self.allocator.dupe(u8, fp));
                     continue;

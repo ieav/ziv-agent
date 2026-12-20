@@ -376,8 +376,9 @@ pub fn applyForgetRequests(ms: *memory_mod.MemorySystem, w: *std.Io.Writer) void
         if (matches == 1 and hit != null and !hit.?.pinned) {
             const e = hit.?;
             if (ms.forget(e.tier, e.id)) {
+                appendForgetAudit(ms, e);
                 logger.info("memory: forgotten on the model's request — {s}", .{e.content});
-                std.Io.Writer.print(w, "  \x1b[2m[记忆删除（模型请求）· {s} · {s}]\x1b[0m\n", .{ tierLabel(e.tier), singleLine(e.content, 100) }) catch {};
+                std.Io.Writer.print(w, "  \x1b[2m[记忆删除（模型请求）· {s} · {s} · 原文见 .ziv/memory.db-forget.log]\x1b[0m\n", .{ tierLabel(e.tier), singleLine(e.content, 100) }) catch {};
                 continue;
             }
             // 删失败（库只读 / 被占用）：不是"置顶不删"，如实说。
@@ -394,6 +395,32 @@ pub fn applyForgetRequests(ms: *memory_mod.MemorySystem, w: *std.Io.Writer) void
         logger.warning("memory: forget request not applied ({s}) — {s}", .{ why, prefix });
         std.Io.Writer.print(w, "  \x1b[2m[记忆删除未执行：{s} — {s}]\x1b[0m\n", .{ why, singleLine(prefix, 60) }) catch {};
     }
+}
+
+/// 模型请求的硬删留审计（2026-12-20）：forget 是记忆库里唯一不可逆的删除
+/// （supersede 是软删、pin 可恢复），模型误解意图时会误删。删掉的整行以
+/// JSONL 追加到项目库旁边的 `memory.db-forget.log`——需要时按 id 手工
+/// 恢复。读-拼-整写：forget 只在主线程且低频，不值得为追加语义折腾句柄；
+/// 用户层的删除也记在这里（单一审计线索）。写失败不拦删除，只记日志。
+fn appendForgetAudit(ms: *memory_mod.MemorySystem, e: memory_mod.MemoryEntry) void {
+    const alloc = ms.allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var pb: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.mem.print(&pb, "{s}-forget.log", .{ms.db.path}) catch return;
+    const old: []const u8 = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch "";
+    defer if (old.len > 0) alloc.free(@constCast(old));
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    std.Io.Writer.print(&aw.writer, "{{\"t\":{d},\"tier\":\"{s}\",\"id\":{x},\"content\":", .{ util_time.nowMillis(), tierLabel(e.tier), e.id }) catch return;
+    std.json.Stringify.value(std.json.Value{ .string = e.content }, .{}, &aw.writer) catch return;
+    std.Io.Writer.writeAll(&aw.writer, "}\n") catch return;
+    const whole = std.mem.concat(alloc, u8, &.{ old, aw.written() }) catch return;
+    defer alloc.free(whole);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = whole }) catch {
+        logger.warning("memory: forget audit line could not be written next to the store", .{});
+    };
 }
 
 /// 测试用：清掉进程级的清单状态。
@@ -2477,11 +2504,18 @@ pub fn deferSessionExtraction(alloc: std.mem.Allocator, io: std.Io, history: []c
         return .failed;
     };
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.mem.print(&name_buf, "{s}/{d}.txt", .{ pendingDir(&pd_buf), nextArchiveStem(io, pendingDir(&pd_buf), util_time.nowMillis()) }) catch return .failed;
+    // stem 先占后写（2026-12-20，claimArchiveStem）：查存在→算→写的 TOCTOU
+    // 让同毫秒退出的两个窗口互相覆盖存档。占位失败与写失败同路（如实说）。
+    const claimed = claimArchiveStem(io, pendingDir(&pd_buf), util_time.nowMillis()) orelse {
+        if (w) |ww| std.Io.Writer.print(ww, "  [会话转录存档失败（目录不可写）——本会话的 LLM 记忆提取不会发生]\n", .{}) catch {};
+        return .failed;
+    };
+    const path = std.mem.print(&name_buf, "{s}/{d}.txt", .{ pendingDir(&pd_buf), claimed }) catch return .failed;
     const body = alloc.print("{s}{s}", .{ tr, signals }) catch return .failed;
     defer alloc.free(body);
     // 原子落盘(2026-11-22 RCA 场景 6 收尾):退出瞬间崩溃在 truncate+写
-    // 中间会留下半截转录,补提解析失败白占 fails 重试配额。
+    // 中间会留下半截转录,补提解析失败白占 fails 重试配额。（占位与正文
+    // 之间的崩溃留下的是空 .txt，见 claimArchiveStem 注释。）
     @import("../util/fs_ops.zig").writeFileAtomic(io, path, body, alloc) catch {
         if (w) |ww| std.Io.Writer.print(ww, "  [会话转录存档失败（磁盘/路径问题）——本会话的 LLM 记忆提取不会发生]\n", .{}) catch {};
         return .failed;
@@ -2537,6 +2571,35 @@ fn nextArchiveStem(io: std.Io, dir_path: []const u8, now: i64) i64 {
         stem += 1;
     }
     return stem;
+}
+
+/// 占下 nextArchiveStem 算出的 stem（2026-12-20）：那边的「查存在→算→
+/// 写」之间是 TOCTOU——两个窗口同一毫秒退出会算出同一个 stem，后写者把
+/// 先写者的存档**静默覆盖**（一份会话的记忆提取整份丢失；pid-tmp 只防了
+/// 写坏，防不了丢）。这里用 O_EXCL 零字节占位**原子占下** `<stem>.txt`
+/// 本身，占了之后调用方再 writeFileAtomic 正文（rename 覆掉自己的占位）；
+/// 撞上（另一窗口刚占走同一名字）就 stem+1 重试，有界。崩溃落在占位与
+/// 正文之间会留下一个空 .txt——提取侧按「没有可用内容」有界处理，不再
+/// 波及别人的存档。返回 null = 占不下来（目录打不开 / 名字写不出）。
+fn claimArchiveStem(io: std.Io, dir_path: []const u8, now: i64) ?i64 {
+    var stem = nextArchiveStem(io, dir_path, now);
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, PENDING_OPEN) catch return null;
+    defer dir.close(io);
+    var nb: [PENDING_NAME_MAX + 16]u8 = undefined;
+    var tries: usize = 0;
+    while (tries < 1000) : (tries += 1) {
+        const name = std.mem.print(&nb, "{d}.txt", .{stem}) catch return null;
+        const f = dir.createFile(io, name, .{ .truncate = false, .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                stem += 1;
+                continue;
+            },
+            else => return null,
+        };
+        f.close(io);
+        return stem;
+    }
+    return null;
 }
 
 /// 存档目录里的 .txt 存档名，按"最新在前"（文件名 = 落盘时的毫秒时间戳）
@@ -2661,11 +2724,13 @@ fn sidecarName(buf: []u8, stem: []const u8, ext: []const u8) ?[]const u8 {
     };
 }
 
-/// 原子写：先写 `.<name>.tmp` 再 rename。主线程与 worker 之间、两个 ziv
-/// 之间要么读到旧的全部、要么读到新的全部（第三轮复审 N4）。返回是否写成。
+/// 原子写：先写 tmp 再 rename。主线程与 worker 之间、两个 ziv 之间要么
+/// 读到旧的全部、要么读到新的全部（第三轮复审 N4）。tmp 名带 pid
+/// （2026-12-20）：两个进程同时写同一 sidecar 时不再互相 rename 走对方
+/// 写到一半的文件（fs_ops.writeFileAtomic 同修）。返回是否写成。
 fn writePendingFile(dir: std.Io.Dir, io: std.Io, name: []const u8, data: []const u8) bool {
-    var tb: [PENDING_NAME_MAX + 16]u8 = undefined;
-    const tmp = std.mem.print(&tb, ".{s}.tmp", .{name}) catch return false;
+    var tb: [PENDING_NAME_MAX + 48]u8 = undefined;
+    const tmp = std.mem.print(&tb, ".{s}.ziv-{d}.tmp", .{ name, @import("../util/wincompat.zig").pid() }) catch return false;
     dir.writeFile(io, .{ .sub_path = tmp, .data = data }) catch return false;
     dir.rename(tmp, dir, name, io) catch {
         dir.deleteFile(io, tmp) catch {};
@@ -2680,17 +2745,21 @@ fn writePendingFile(dir: std.Io.Dir, io: std.Io, name: []const u8, data: []const
 /// .txt，标记文件删不掉）。
 fn deletePendingSidecars(dir: std.Io.Dir, io: std.Io, stem: []const u8, exts: []const []const u8) void {
     var b: [PENDING_NAME_MAX + 16]u8 = undefined;
-    var tb: [PENDING_NAME_MAX + 16]u8 = undefined;
+    var tb: [PENDING_NAME_MAX + 48]u8 = undefined;
     for (exts) |ext| {
         const n = sidecarName(&b, stem, ext) orelse continue;
         dir.deleteFile(io, n) catch {};
-        // 临时文件名另用一个缓冲：n 是 b 的切片，往 b 里写会让它变味。两种命名
-        // 都清：状态文件是 `.<name>.tmp`（writePendingFile），存档 / 回复是
-        // `<name>.tmp`（fs_ops.writeFileAtomic）——崩溃留下的残片一并带走。
+        // 临时文件名另用一个缓冲：n 是 b 的切片，往 b 里写会让它变味。四种
+        // 命名都清：两处原子写的 2026-12-20 前后形态（带不带 pid）——崩溃
+        // 留下的残片一并带走。
         const tmp = std.mem.print(&tb, ".{s}.tmp", .{n}) catch continue;
         dir.deleteFile(io, tmp) catch {};
-        const tmp2 = std.mem.print(&tb, "{s}.tmp", .{n}) catch continue;
+        const tmp2 = std.mem.print(&tb, ".{s}.ziv-{d}.tmp", .{ n, @import("../util/wincompat.zig").pid() }) catch continue;
         dir.deleteFile(io, tmp2) catch {};
+        const tmp3 = std.mem.print(&tb, "{s}.tmp", .{n}) catch continue;
+        dir.deleteFile(io, tmp3) catch {};
+        const tmp4 = std.mem.print(&tb, "{s}.ziv-{d}.tmp", .{ n, @import("../util/wincompat.zig").pid() }) catch continue;
+        dir.deleteFile(io, tmp4) catch {};
     }
 }
 
@@ -2986,6 +3055,34 @@ pub fn spawnPendingExtraction(cfg: BackgroundLlmConfig, alloc: std.mem.Allocator
     th.detach();
 }
 
+/// pendingWorker 的 `.attempt` 续租线程（2026-12-20）：提取期间每 60s
+/// 重写一次开始时间，让 attemptIsFresh 对长时间提取也成立。写失败（目录
+/// 没了）就安静退出——标记续不上与提取失败是同一归宿。**自带 Io**：不与
+/// 提取线程共享它的 io2 做并发文件写。
+const AttemptRenewal = struct {
+    dir: std.Io.Dir,
+    name: []const u8,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn run(self: *@This()) void {
+        var io_state = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+        defer io_state.deinit();
+        var buf: [24]u8 = undefined;
+        var elapsed: u64 = 0;
+        while (!self.stop.load(.acquire)) {
+            // 100ms 粒度睡：收尾的 join 不必等满一个续租周期（整睡 60s 会
+            // 把 worker 的收尾闸门挂住——测试与退出路径都有界等待）。
+            util_time.sleepMs(100);
+            if (self.stop.load(.acquire)) return;
+            elapsed += 100;
+            if (elapsed < 60_000) continue;
+            elapsed = 0;
+            const content = std.mem.print(&buf, "{d}", .{util_time.nowMillis()}) catch return;
+            if (!writePendingFile(self.dir, io_state.io(), self.name, content)) return;
+        }
+    }
+};
+
 fn pendingWorker(ctx: *PendingWorkerCtx) void {
     const alloc = ctx.alloc;
     defer {
@@ -3039,6 +3136,16 @@ fn pendingWorker(ctx: *PendingWorkerCtx) void {
     var start_buf: [24]u8 = undefined;
     const attempt_written = attempt_name.len > 0 and writePendingFile(dir, io2, attempt_name, std.mem.print(&start_buf, "{d}", .{util_time.nowMillis()}) catch "");
     defer if (attempt_written) deletePendingSidecars(dir, io2, ctx.stem, &.{".attempt"});
+    // 续租（2026-12-20）：一次提取可以超过 ATTEMPT_STALE_MS（8 窗 × 慢网关
+    // / 思考模型，每窗 40s+ 就超 5 分钟），另一窗口的 pendingWorker 会把过期
+    // 标记当「上个进程中途退出」删掉并重复提取、两边互踩 .reply。提取期间
+    // 每 60s 重写一次开始时间。defer 顺序（LIFO）：先停续租、再删标记。
+    var renew_state: AttemptRenewal = .{ .dir = dir, .name = attempt_name };
+    const renew_t: ?std.Thread = if (attempt_written) (std.Thread.spawn(.{}, AttemptRenewal.run, .{&renew_state}) catch null) else null;
+    defer if (renew_t) |t| {
+        renew_state.stop.store(true, .release);
+        t.join();
+    };
 
     // 逐窗提取（续批 #19）：后台线程，不等界面，所以不设死线。
     _ = pending_llm_calls.fetchAdd(1, .monotonic);
@@ -3567,12 +3674,18 @@ fn exitExtractWorker(slot: *ExitExtractSlot) void {
 /// 跑的不碰，收尾了的（成功 / 失败）释放干净。满了（16 个都在跑）就只好
 /// 随进程走。
 var abandoned_extractions: [16]?*ExitExtractSlot = @splat(null);
+/// 登记表满后置位（2026-12-20）：第 17 个被弃线程对登记表不可见，但仍在读
+/// 全局 existing_prompt_buf——清单一刷新就是 UAF（同族缺陷 P62 10c 修过
+/// 登记机制本身，没修溢出）。置位后 abandonedExtractionRunning 恒真 =
+/// 本会话内清单冻结（supersedes 清单变陈旧，可接受；崩溃不可接受）。
+var abandoned_overflow = false;
 /// 已经回收掉的被弃提取个数（端到端测试据此断言"线程收尾后确实回收了"）。
 pub var abandoned_reaped: usize = 0;
 
 /// 登记表里是否还有**仍在跑**的被弃提取（state == 0）。主线程刷新「已有事实
 /// 清单」前要问：那些线程正在读旧清单。
 pub fn abandonedExtractionRunning() bool {
+    if (abandoned_overflow) return true;
     for (&abandoned_extractions) |*slot| {
         const s = slot.* orelse continue;
         if (s.state.load(.acquire) == 0) return true;
@@ -3722,7 +3835,10 @@ pub fn extractSessionMemoriesBounded(
     }
     if (!registered) {
         // 16 个都还在跑（几乎不可能）：这一个只能随进程走——记下来，别静默。
-        logger.warning("sync extraction abandoned: 16 slots still in flight, this one leaks until exit", .{});
+        // 它对登记表不可见但仍在读 existing_prompt_buf：冻结本会话的清单
+        // 刷新（abandonedExtractionRunning 恒真），不能等刷新把它脚下抽走。
+        abandoned_overflow = true;
+        logger.warning("sync extraction abandoned: 16 slots still in flight, this one leaks until exit (supersedes-list refresh frozen for this session)", .{});
     }
     std.Io.Writer.print(w, "  [提取超时 — 已降级为关键词启发式，慢网关的部分放弃]\n", .{}) catch {};
     if (file_writer) |fw| std.Io.File.Writer.flush(fw) catch {};
@@ -7241,6 +7357,50 @@ test "a new archive's stem stays monotonic after a clock rollback and never coll
         try pendingPut(io, try std.mem.print(&b, "{d}.txt", .{now}), PENDING_TRANSCRIPT);
     }
     try std.testing.expectEqual(now + 1, nextArchiveStem(io, pendingDir(&dir_buf), now));
+}
+
+test "claiming an archive stem is atomic under a same-millisecond race (2026-12-20)" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var io_state = std.Io.Threaded.init(arena.allocator(), .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var fx: PendingFixture = undefined;
+    try fx.open(alloc, io, "claim");
+    defer fx.close();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const now = util_time.nowMillis();
+
+    // 顺序两次：第二个看得到第一个的零字节占位 → stem 严格递增。
+    const s1 = claimArchiveStem(io, pendingDir(&dir_buf), now) orelse return error.TestUnexpectedResult;
+    const s2 = claimArchiveStem(io, pendingDir(&dir_buf), now) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(s2 > s1);
+
+    // 并发两线程、同一 now（跨窗口同毫秒退出的形状）：O_EXCL 保证同一个
+    // 名字恰有一方占下、另一方重试换位——两个 stem 都占住且互不相同。
+    // 跑 20 轮给竞态制造者机会；哪怕全部串行化，互异性断言仍然成立。
+    const RaceCtx = struct {
+        dir_path: []const u8,
+        now: i64,
+        got: ?i64 = null,
+        fn run(self: *@This()) void {
+            var io2 = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+            defer io2.deinit();
+            self.got = claimArchiveStem(io2.io(), self.dir_path, self.now);
+        }
+    };
+    var rounds: usize = 0;
+    while (rounds < 20) : (rounds += 1) {
+        var a: RaceCtx = .{ .dir_path = pendingDir(&dir_buf), .now = util_time.nowMillis() };
+        var b: RaceCtx = .{ .dir_path = a.dir_path, .now = a.now };
+        const ta = try std.Thread.spawn(.{}, RaceCtx.run, .{&a});
+        const tb = try std.Thread.spawn(.{}, RaceCtx.run, .{&b});
+        ta.join();
+        tb.join();
+        try std.testing.expect(a.got != null and b.got != null);
+        try std.testing.expect(a.got.? != b.got.?);
+    }
 }
 
 test "without a model the exit notice never promises an LLM extraction next launch (第五轮复审 N10)" {

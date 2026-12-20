@@ -179,7 +179,10 @@ fn resolveSymlink(io: std.Io, path: []const u8, alloc: std.mem.Allocator) ![]con
 }
 
 pub fn writeFileAtomic(io: std.Io, path: []const u8, data: []const u8, alloc: std.mem.Allocator) !void {
-    const tmp = try alloc.print("{s}.tmp", .{path});
+    // tmp 名带 pid（2026-12-20）：同目录并发的原子写（多窗口的 .reply /
+    // pending 落盘）不再互相 rename 走对方写到一半的文件——带 pid 的
+    // writeFileAtomicPreserving 早已如此，这条主路径补齐。
+    const tmp = try alloc.print("{s}.ziv-{d}.tmp", .{ path, @import("wincompat.zig").pid() });
     defer alloc.free(tmp);
     std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{
         .sub_path = tmp,

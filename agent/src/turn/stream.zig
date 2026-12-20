@@ -71,6 +71,9 @@ const StreamAgg = struct {
     /// 参数被输出上限截断、因此没发出的工具调用个数（各后端在 `.done`
     /// 里上报，见 provider.parseToolArguments）。
     truncated_calls: u32 = 0,
+    /// 参数是完整但非严格 JSON、因此没发出的工具调用个数（2026-12-20，
+    /// 见 provider.parseToolArgumentsEx）——不进预算恢复梯子，只提示。
+    malformed_calls: u32 = 0,
 
     fn deinit(self: *StreamAgg) void {
         self.line_buf.deinit(self.alloc);
@@ -100,6 +103,7 @@ const StreamAgg = struct {
         self.saw_error = null;
         self.first_event_ms = 0;
         self.truncated_calls = 0;
+        self.malformed_calls = 0;
     }
 
     /// Flush one buffered output line above the live region. The buffer is
@@ -341,16 +345,19 @@ fn streamCb(ctx_opaque: ?*anyopaque, event: llm.provider.StreamEvent) anyerror!v
             }
             // 有工具调用的参数被上限截断：这一份里**已经发出**的完整调用
             // 也一并作废（执行一半再让模型重来，不如整体按预算耗尽重发）。
-            // 它们的预览行留在转写里；下面的重发会重新生成。
-            if (u.truncated_calls > 0) {
+            // 它们的预览行留在转写里；下面的重发会重新生成。malformed
+            //（2026-12-20，完整但非严格 JSON）同样整份作废，但不冒充截断：
+            // stop_reason 保持网关原判，REPL 不进恢复梯子、只打一行提示。
+            if (u.truncated_calls > 0 or u.malformed_calls > 0) {
                 self.truncated_calls = u.truncated_calls;
+                self.malformed_calls = u.malformed_calls;
                 for (self.tools.items) |*tu| {
                     self.alloc.free(tu.id);
                     self.alloc.free(tu.name);
                     freeJsonValue(self.alloc, tu.input);
                 }
                 self.tools.clearRetainingCapacity();
-                self.stop_reason = .max_tokens;
+                if (u.truncated_calls > 0) self.stop_reason = .max_tokens;
             }
         },
         .error_occurred => |e| self.saw_error = e,
@@ -459,11 +466,18 @@ const StreamJob = struct {
         return self.done.load(.acquire) and self.queue.isEmpty();
     }
 
-    /// 调用线程侧：把泵线程带来的失败原因认领进本线程的详情槽（仅当泵线程
-    /// 记了一份）。同步降级（没有线程可用）时请求本就在本线程，槽里已经有。
+    /// 调用线程侧：把泵线程带来的失败原因认领进本线程的详情槽。泵线程没记
+    /// 原因（ConnectionRefused / 首字节超时这类在任何 setErrorDetail 之前
+    /// 就 return 的传输失败）时**清掉**本线程的槽——provider 入口的
+    /// clearErrorDetail 跑在泵线程上、够不到 UI 线程的槽，此前上一次请求
+    /// 的网关原因（如 429 正文）会被钉在这次失败上（2026-12-20）。同步
+    /// 降级（没有线程可用）不走这里，请求本就在本线程，槽里是自己的。
     fn adoptErrDetail(self: *StreamJob) void {
         const n = self.err_detail_len.load(.acquire);
-        if (n == 0) return;
+        if (n == 0) {
+            llm.provider.clearErrorDetail();
+            return;
+        }
         llm.provider.setErrorDetail("{s}", .{self.err_detail[0..n]});
     }
 
@@ -724,6 +738,7 @@ pub fn streamComplete(
         .usage = agg.usage,
         .stop_reason = agg.stop_reason,
         .truncated_calls = agg.truncated_calls,
+        .malformed_calls = agg.malformed_calls,
         // Time to first token: first non-tick stream event minus request
         // start; -1 when the gateway never sent one (error/empty).
         .ttft_ms = if (agg.first_event_ms != 0) agg.first_event_ms - agg.req_t0 else -1,

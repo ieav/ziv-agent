@@ -8,6 +8,7 @@
 | 超纲能力 | 实证锚点 |
 |---|---|
 | Bash 后台任务 + /bg 面板（退出零孤儿） | pty S13 三不变量 |
+| 四路审查修复批（2026-12-20，TODO P64）：权限规则匹配识别命令替换（allow fail-closed / deny 剥替换体）、工具参数「完整但非法 JSON」按错误类型与截断分流（malformed 不进预算梯子）、MCP 重连 argv 深拷、多窗口 pending 协议加固（tmp 带 pid / attempt 续租 / stem O_EXCL 占位）、hooks stdin 线程化、/rewind 原子恢复保权限、MemoryForget 审计日志、两层库迁移失败重试 | 单测 728 pass / 735（新增 6 条：替换 smuggling 表驱动、malformed 三形状、Claude settle 四形状、name 防重、stem 并发占位 20 轮）；pty 98/98 ALL GREEN；链路闭环复审 7 条链读写点成对核对 |
 | WebFetch 工具（HTML→MD / gzip 透明解压 / UTF-8 净化） | 真网 example.com + 404 报错行 |
 | 压缩强度对齐 CC：双侧折叠（tool_use 参数 + tool_result）+ 保留窗 12K 硬上界 + 压后 45% 目标 | 用户真实会话回放 81,845→2,937 tokens（28:1） |
 | 前缀缓存观测：cached_tokens 解析进 /stats | 真会话 82% 命中（mock 注入 5/轮→5% 锁定解析链） |

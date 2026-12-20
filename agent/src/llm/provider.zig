@@ -199,6 +199,11 @@ pub const CompleteResponse = struct {
     /// （2026-12-15，见 parseToolArguments）。> 0 时按「预算吃光」处理
     /// （reasoningAteBudget），不拿残缺的调用去执行。
     truncated_calls: u32 = 0,
+    /// 这份响应里**参数不是严格 JSON 且无截断证据**、因此没有发出的工具
+    /// 调用个数（2026-12-20，见 parseToolArgumentsEx）。与 truncated_calls
+    /// 一样不执行、整份作废，但**不进**预算恢复梯子——重发只会复现同样的
+    /// 坏 JSON；回复方打一行提示即可。
+    malformed_calls: u32 = 0,
 
     /// Free the content slice and the backing DOM arena.
     /// Note: any slices copied out of `content` dangle after this call.
@@ -295,6 +300,17 @@ pub const Usage = struct {
     reasoning_tokens: u32 = 0,
 };
 
+/// usage 整数统一钳制（2026-12-20 审查批）：字段来自远端 JSON，负数或
+/// 溢出值在 `@intCast` 到 u32 下是 panic（Debug/ReleaseSafe）或 UB
+/// （ReleaseFast）——代理/网关中间件算错的负值实测存在，主链路每次响应
+/// 都过这里。cachedOf / reasoningTokensOf / Ollama 侧早已各自钳制，这把
+/// 最常用的 prompt/completion 两个字段补齐并统一成一个口。
+pub fn clampTokens(v: i64) u32 {
+    if (v <= 0) return 0;
+    if (v > std.math.maxInt(u32)) return std.math.maxInt(u32);
+    return @intCast(v);
+}
+
 /// A streaming event delivered through StreamCallback.
 ///
 /// Ownership contract (binding for ALL backends): every payload slice —
@@ -316,6 +332,8 @@ pub const DoneInfo = struct {
     stop_reason: ?CompleteResponse.StopReason = null,
     /// 见 CompleteResponse.truncated_calls。
     truncated_calls: u32 = 0,
+    /// 见 CompleteResponse.malformed_calls。
+    malformed_calls: u32 = 0,
 };
 
 /// 工具调用参数串的解析结果（三个后端共用，2026-12-15）。
@@ -323,6 +341,11 @@ pub const ParsedArgs = union(enum) {
     ok: std.json.Value,
     /// 非空但解析不出 JSON：输出到上限时参数被拦腰截断的形状。
     truncated,
+    /// 解析不出、且**没有**截断证据（finish_reason 不是 length、输出也没
+    /// 顶到上限）——是模型/代理发了完整但非严格 JSON 的参数（尾逗号、未
+    /// 转义控制字符，本地小模型经兼容代理常见）。同样不执行，但不进预算
+    /// 恢复梯子：升档加倍重发只会一遍遍复现同样的坏 JSON（2026-12-20）。
+    malformed,
 };
 
 /// 模型给的参数串 → 参数对象。空串 = 无参工具的合法形态，按 `{}`；非空却
@@ -335,6 +358,22 @@ pub fn parseToolArguments(a: std.mem.Allocator, args: []const u8) ParsedArgs {
     return .{ .ok = std.json.parseFromSliceLeaky(std.json.Value, a, args, .{}) catch return .{ .truncated = {} } };
 }
 
+/// parseToolArguments 的判别版（2026-12-20）：解析失败时区分真截断与坏
+/// JSON。判别依据（std.json 实测）：**被拦腰截断的串必然在输入尽头失败**
+/// （`UnexpectedEndOfInput`——对象/数组/字符串切在半路都是它）；**完整但
+/// 非法的串在中间就报 `SyntaxError`**（尾逗号、裸控制字符、坏转义）。
+/// 截断证据（finish_reason=length / 输出顶到上限）作兜底：上限处的硬切
+/// 可能切出别的错误形态，有证据时一律按截断（走预算恢复梯子）；没证据
+/// 的 SyntaxError 是模型/代理发了完整但非严格 JSON——重发救不了，标
+/// `.malformed` 让回复方只提示。Ollama 的参数原生是对象、不经这里。
+pub fn parseToolArgumentsEx(a: std.mem.Allocator, args: []const u8, truncation_evident: bool) ParsedArgs {
+    if (args.len == 0) return .{ .ok = .{ .object = .empty } };
+    return .{ .ok = std.json.parseFromSliceLeaky(std.json.Value, a, args, .{}) catch |e| {
+        if (e == error.UnexpectedEndOfInput or truncation_evident) return .{ .truncated = {} };
+        return .{ .malformed = {} };
+    } };
+}
+
 test "parseToolArguments: empty is {}, unparsable non-empty is truncated, good JSON passes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -343,6 +382,15 @@ test "parseToolArguments: empty is {}, unparsable non-empty is truncated, good J
     try std.testing.expect(parseToolArguments(a, "{\"path\":\"a\"}") == .ok);
     try std.testing.expect(parseToolArguments(a, "{\"path\":\"a\"") == .truncated);
     try std.testing.expect(parseToolArguments(a, "{\"path\":") == .truncated);
+    // 判别版（2026-12-20）：切在半路 = UnexpectedEndOfInput → truncated；
+    // 完整但非严格（尾逗号/裸控制字符/坏转义）= SyntaxError → malformed；
+    // 有截断证据时 SyntaxError 也按 truncated 兜底。
+    try std.testing.expect(parseToolArgumentsEx(a, "{\"path\":\"a\"", false) == .truncated);
+    try std.testing.expect(parseToolArgumentsEx(a, "[1,2", false) == .truncated);
+    try std.testing.expect(parseToolArgumentsEx(a, "{\"path\":\"a\",}", false) == .malformed);
+    try std.testing.expect(parseToolArgumentsEx(a, "{\"path\" \"a\"}", false) == .malformed);
+    try std.testing.expect(parseToolArgumentsEx(a, "{\"path\":\"a\",}", true) == .truncated);
+    try std.testing.expect(parseToolArgumentsEx(a, "{\"path\":\"a\"}", false) == .ok);
 }
 
 pub const StreamEvent = union(enum) {

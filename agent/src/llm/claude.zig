@@ -176,6 +176,10 @@ pub const ClaudeProvider = struct {
         var read_err: ?anyerror = null;
         var agg = streaming_mod.ClaudeStreamState.init(self.allocator);
         defer agg.deinit();
+        // HTTP 200 + 零 SSE 载荷 = 网关丢弃（2026-12-20；openai 侧 2026-12-06
+        // 起就有）：干净 EOF 不再当成功收尾报空 .done，改报 NetworkTimeout
+        // 进调用方的自动重试梯子。本方 idle watchdog 杀的不算（ziv 归因）。
+        var saw_stream_data = false;
 
         while (true) {
             // P2: the pump thread BLOCKS in peekGreedy — correct reader
@@ -217,12 +221,15 @@ pub const ClaudeProvider = struct {
 
             for (events) |evt| {
                 if (evt.data) |data| {
+                    saw_stream_data = true;
                     const finished = try agg.feed(data, ctx, cb);
                     if (finished) {
+                        agg.settleParseFailures();
                         try cb(ctx, .{ .done = .{
                             .usage = agg.usageValue(),
                             .stop_reason = agg.stopReasonValue(),
                             .truncated_calls = agg.truncated,
+                            .malformed_calls = agg.malformed,
                         } });
                         return;
                     }
@@ -251,10 +258,19 @@ pub const ClaudeProvider = struct {
             } });
             return;
         }
+        if (!saw_stream_data and !wd.idleKilled()) {
+            const elapsed = @as(f64, @floatFromInt(time_mod.nowMillis() - stream_t0)) / 1000.0;
+            provider.setErrorDetailIfEmpty("claude stream: HTTP 200 with no stream data — gateway dropped the request ({d:.1}s, received {d} bytes, model {s})", .{ elapsed, received_bytes, self.config.model });
+            logger.err("{s}", .{provider.lastErrorDetail()});
+            try cb(ctx, .{ .error_occurred = provider.ProviderError.NetworkTimeout });
+            return;
+        }
+        agg.settleParseFailures();
         try cb(ctx, .{ .done = .{
             .usage = agg.usageValue(),
             .stop_reason = agg.stopReasonValue(),
             .truncated_calls = agg.truncated,
+            .malformed_calls = agg.malformed,
         } });
     }
 
@@ -570,8 +586,8 @@ pub const ClaudeProvider = struct {
             if (it == null or it.? != .integer or ot == null or ot.? != .integer)
                 break :blk .{ .input_tokens = 0, .output_tokens = 0 };
             break :blk .{
-                .input_tokens = @intCast(it.?.integer),
-                .output_tokens = @intCast(ot.?.integer),
+                .input_tokens = provider.clampTokens(it.?.integer),
+                .output_tokens = provider.clampTokens(ot.?.integer),
             };
         } else .{ .input_tokens = 0, .output_tokens = 0 };
 

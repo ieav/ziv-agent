@@ -165,6 +165,23 @@ fn stripImagesFromHistory(alloc: std.mem.Allocator, history: *std.ArrayList(llm.
             kept[k] = b;
             k += 1;
         }
+        // 只剩图的消息不能留成空 content（2026-12-20）：函数头注释承诺的
+        // 「换成一行说明」此前没有代码——空 content 的 user 消息正是本文件
+        // 3243 行注释里点名会被严格网关拒掉的形态，重试再 400 一次、图也
+        // 已释放，这条提问就白费了。OOM 时退回空切片（仍不悬空）。
+        if (k == 0) {
+            const blocks = alloc.alloc(llm.ContentBlock, 1) catch {
+                alloc.free(kept);
+                alloc.free(@constCast(msg.content));
+                msg.content = &.{};
+                continue;
+            };
+            alloc.free(kept);
+            alloc.free(@constCast(msg.content));
+            blocks[0] = .{ .text = "[image removed: the gateway rejected image content]" };
+            msg.content = blocks;
+            continue;
+        }
         alloc.free(@constCast(msg.content));
         msg.content = kept;
     }
@@ -1261,9 +1278,16 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         var memdb_buf: [std.fs.max_path_bytes]u8 = undefined;
         var db = database_mod.Database.init(allocator, zivroot.sub(&memdb_buf, "memory.db")) catch break :blk null;
         db.runMigrations() catch {
-            logger.warning("memory: migrations failed, memory disabled", .{});
-            db.deinit();
-            break :blk null;
+            // 并发启动的另一窗口可能正持写锁跑同一段迁移（图去重是
+            // BEGIN IMMEDIATE 的全表事务，大图上能超过 2s 的 busy_timeout）：
+            // 稍候重试一次再放弃——迁移失败 = 本会话记忆整体静默禁用，
+            // 代价不成比例（2026-12-20）。迁移本身幂等，重跑无害。
+            util_time.sleepMs(1500);
+            db.runMigrations() catch {
+                logger.warning("memory: migrations failed (still busy after retry), memory disabled", .{});
+                db.deinit();
+                break :blk null;
+            };
         };
         break :blk db;
     };
@@ -1280,9 +1304,13 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         defer allocator.free(path);
         var db = database_mod.Database.init(allocator, path) catch break :blk null;
         db.runMigrations() catch {
-            logger.warning("memory: user-tier migrations failed, user tier disabled", .{});
-            db.deinit();
-            break :blk null;
+            // 同上（2026-12-20）：先重试一次再弃用这一层。
+            util_time.sleepMs(1500);
+            db.runMigrations() catch {
+                logger.warning("memory: user-tier migrations failed (still busy after retry), user tier disabled", .{});
+                db.deinit();
+                break :blk null;
+            };
         };
         break :blk db;
     };
@@ -2973,6 +3001,13 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             if (round_effort != null and !effort_notice_shown and openai_mod.effortRejected()) {
                 effort_notice_shown = true;
                 std.Io.Writer.print(ow, "\x1b[2m  [当前网关不支持 reasoning_effort —— 已自动去掉该参数重发，本会话按模型默认强度]\x1b[0m\n", .{}) catch {};
+                try std.Io.File.Writer.flush(&file_writer);
+            }
+            // 工具调用参数是完整但非严格 JSON（2026-12-20）：与截断不同，
+            // 这不是预算问题——升档/加倍重发只会复现同样的坏 JSON。已
+            // 整份作废不执行；如实提示，重发由用户决定。
+            if (first_resp.malformed_calls > 0) {
+                std.Io.Writer.print(ow, "\x1b[33m  [{d} 个工具调用的参数不是合法 JSON（非截断——输出未到上限），未执行；重发通常复现同样结果]\x1b[0m\n", .{first_resp.malformed_calls}) catch {};
                 try std.Io.File.Writer.flush(&file_writer);
             }
 

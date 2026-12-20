@@ -2798,9 +2798,17 @@ fn liveQueueSubmit(ed: *Editor, w: ?*std.Io.Writer) bool {
     const alloc = ed.grow orelse return false;
     const line = ed.takeLine(alloc) catch return false;
     defer alloc.free(line);
-    const n = @min(line.len, QUEUED_CAP);
+    // 截到帽上时对齐 UTF-8 边界（2026-12-20）：此前在任意字节处硬切——
+    // 截点落在 CJK/emoji 中间会把非法 UTF-8 注入历史，随后发给网关可能
+    // 整回合 400。同函数的回显路径（380 字符处）一直有这个回退，排队路径
+    // 漏了。截断还要**说出来**：只打「已排队」时用户以为全文都在。
+    var n = @min(line.len, QUEUED_CAP);
+    if (n < line.len) {
+        while (n > 0 and (line[n] & 0xC0) == 0x80) n -= 1;
+    }
     @memcpy(queued_msgs[queued_count][0..n], line[0..n]);
     queued_lens[queued_count] = n;
+    const was_cut = n < line.len;
     queued_echoed[queued_count] = w != null;
     queued_done[queued_count] = false;
     // A leading '/' makes it a command: never injected into the model's
@@ -2808,7 +2816,7 @@ fn liveQueueSubmit(ed: *Editor, w: ?*std.Io.Writer) bool {
     queued_cmd[queued_count] = line.len > 0 and line[0] == '/';
     queued_wait[queued_count] = false;
     queued_instant[queued_count] = false;
-    var queue_note: []const u8 = "↳ 已排队";
+    var queue_note: []const u8 = if (was_cut) "↳ 已排队（超过排队上限，已截断）" else "↳ 已排队";
     if (queued_cmd[queued_count]) {
         const cls = lineinput_cmds.midturnClass(line);
         queued_wait[queued_count] = cls == .wait;
@@ -4066,6 +4074,14 @@ pub fn readLine(
                         ed.pos = 0;
                         ed.nav = null;
                         ed.browsing = false;
+                    }
+                    // Rewind-on-recall（2026-12-20）：回合死于 API 错误时
+                    // repl 置了 rewind_pending 并注释宣传「Esc 撤回」——但
+                    // 这里只召回文本、那条未获回答的消息留在历史里，重发 =
+                    // 同一问题两份。与 ↑ 历史路径同一条纪律：召回最新一条的
+                    // 同时把它从对话里摘掉。
+                    if (rewind_pending) {
+                        takebackLastMessage();
                     }
                     ed.insertBytes(recall_text.?) catch {};
                     recall_text = null;

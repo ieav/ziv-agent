@@ -159,6 +159,9 @@ pub const OllamaProvider = struct {
         var total_stop: ?provider.CompleteResponse.StopReason = null;
         var total_truncated: u32 = 0;
         var read_err: ?anyerror = null;
+        // HTTP 200 + 零 NDJSON 行 = 网关丢弃（2026-12-20；openai/claude 同判）：
+        // 干净 EOF 不当成功收尾，报 NetworkTimeout 进自动重试梯子。
+        var saw_stream_data = false;
 
         while (true) {
             // Bumped per chunk: pushes the watchdog's idle deadline forward
@@ -185,6 +188,7 @@ pub const OllamaProvider = struct {
             for (chunk_buf[0..n]) |byte| {
                 if (byte == '\n') {
                     if (line_buf.items.len > 0) {
+                        saw_stream_data = true;
                         const res = try self.handleStreamLine(line_buf.items, ctx, cb);
                         if (res.usage) |u| total_usage = u;
                         if (res.stop_reason) |sr| total_stop = sr;
@@ -210,6 +214,7 @@ pub const OllamaProvider = struct {
         if (provider.cancelRequested(opts.cancel_flag)) return error.EscCancelled;
         // Handle remaining partial line
         if (line_buf.items.len > 0) {
+            saw_stream_data = true;
             const res = try self.handleStreamLine(line_buf.items, ctx, cb);
             if (res.usage) |u| total_usage = u;
             if (res.stop_reason) |sr| total_stop = sr;
@@ -234,6 +239,13 @@ pub const OllamaProvider = struct {
                 error.ConnectionResetByPeer, error.BrokenPipe => provider.ProviderError.NetworkTimeout,
                 else => provider.ProviderError.ServerError,
             } });
+            return;
+        }
+        if (!saw_stream_data and !wd.idleKilled()) {
+            const elapsed = @as(f64, @floatFromInt(time_mod.nowMillis() - stream_t0)) / 1000.0;
+            provider.setErrorDetailIfEmpty("ollama stream: HTTP 200 with no stream data — gateway dropped the request ({d:.1}s, received {d} bytes, model {s})", .{ elapsed, received_bytes, self.config.model });
+            logger.err("{s}", .{provider.lastErrorDetail()});
+            try cb(ctx, .{ .error_occurred = provider.ProviderError.NetworkTimeout });
             return;
         }
         try cb(ctx, .{ .done = .{ .usage = total_usage, .stop_reason = total_stop, .truncated_calls = total_truncated } });
@@ -686,6 +698,11 @@ pub const OllamaProvider = struct {
                 .string => |s| switch (provider.parseToolArguments(a, s)) {
                     .ok => |v| break :blk v,
                     .truncated => {
+                        truncated.* += 1;
+                        return null;
+                    },
+                    // parseToolArguments（非证据版）不产 malformed；防御分支。
+                    .malformed => {
                         truncated.* += 1;
                         return null;
                     },

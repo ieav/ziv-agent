@@ -296,14 +296,17 @@ fn runHook(alloc: std.mem.Allocator, io: std.Io, command: []const u8, payload: [
         break :blk if (builtin.os.tag == .windows) @intCast(@intFromPtr(raw)) else raw;
     };
 
-    // stdin：载荷 ≤PAYLOAD_CAP < 管道缓冲，写完即关；钩子不读也不阻塞
-    // 我们（EPIPE 吞掉——`exit 2` 不读 stdin 的钩子是合法形态）。
+    // stdin：载荷可能超过管道缓冲（input 与 output 各 ≤32 KiB，output 还要
+    // 过 JSON 转义、控制字符可膨胀 ×6；macOS 管道默认 16 KiB）——原先的
+    // 阻塞写发生在超时循环**之前**，钩子不读 stdin 时工具线程挂死、10s
+    // 强杀永远轮不到（2026-12-20）。改：写放独立线程与轮询并行；超时杀
+    // 进程令读端关闭、写线程以 EPIPE 解除。无线程可用退化同步写（旧行为）。
+    var stdin_write: StdinWrite = undefined;
+    var stdin_t: ?std.Thread = null;
     if (child.stdin) |f| {
-        var wb: [8192]u8 = undefined;
-        var fw = f.writer(io, &wb);
-        std.Io.Writer.writeAll(&fw.interface, payload) catch {};
-        std.Io.File.Writer.flush(&fw) catch {};
-        f.close(io);
+        stdin_write = .{ .file = f, .payload = payload, .io = io };
+        stdin_t = std.Thread.spawn(.{}, StdinWrite.run, .{&stdin_write}) catch null;
+        if (stdin_t == null) stdin_write.run();
     }
 
     var out_drain = PipeDrain{ .alloc = alloc, .io = io, .file = child.stdout.?, .cap = STDOUT_CAP };
@@ -341,7 +344,9 @@ fn runHook(alloc: std.mem.Allocator, io: std.Io, command: []const u8, payload: [
         sleepMs(25);
     }
     // 收割后管道正常 EOF；残留持写端的孤儿子进程 → 有界宽限再强停
-    // 排水线程（bash 工具同款收尾）。
+    // 排水线程（bash 工具同款收尾）。stdin 写线程同理解除（超时路径上
+    // 进程已杀、读端已关，EPIPE/EOF 让它退出）。
+    if (stdin_t) |t| t.join();
     const t0 = util_time.nowMillis();
     while (!(out_drain.done.load(.acquire) and err_drain.done.load(.acquire)) and util_time.nowMillis() - t0 < 500) sleepMs(25);
     out_drain.stop.store(true, .release);
@@ -361,6 +366,23 @@ fn runHook(alloc: std.mem.Allocator, io: std.Io, command: []const u8, payload: [
 }
 
 /// bash.zig PipeDrain 的精简版：poll 就绪 + peek/toss，容量封顶即停。
+/// 钩子的 stdin 载荷写（2026-12-20）：独立线程跑，避免大载荷 × 不读
+/// stdin 的钩子把工具线程卡在超时循环之前。EPIPE 吞掉——`exit 2` 不读
+/// stdin 的钩子是合法形态，写完即关。
+const StdinWrite = struct {
+    file: std.Io.File,
+    payload: []const u8,
+    io: std.Io,
+
+    fn run(self: *@This()) void {
+        var wb: [8192]u8 = undefined;
+        var fw = self.file.writer(self.io, &wb);
+        std.Io.Writer.writeAll(&fw.interface, self.payload) catch {};
+        std.Io.File.Writer.flush(&fw) catch {};
+        self.file.close(self.io);
+    }
+};
+
 const PipeDrain = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
