@@ -115,3 +115,73 @@ test "isAccountConcurrencyLimit reads the gateway's own wording" {
     try std.testing.expect(!isAccountConcurrencyLimit("OpenAI stream: status=429 {\"error\":{\"code\":\"1113\",\"message\":\"too many requests\"}}"));
     try std.testing.expect(!isAccountConcurrencyLimit(""));
 }
+
+/// 回合循环里一次 LLM 失败的处置决定（2026-12-30 P65 Phase B5：分流逻辑从 repl.zig
+/// 搬出，判定顺序与 repl 原有代码逐项一致；UI——等待、撤回、红标签——留在 repl）。
+pub const FailureAction = union(enum) {
+    /// Esc：用户打断——撤回输入、结束回合。
+    esc_takeback,
+    /// 首字节超时且还有重试：退避 backoff_s 秒（1 / 2）后原样重发。
+    retry_ttft: u8,
+    /// 上下文溢出第一次：φ 截断 + 工具结果瘦身后重发（每次回合一次）。
+    compact_overflow,
+    /// 429 / 网络类 / 网关 5xx：按对应梯子退避后重发。
+    retry_backoff: struct { plan: Backoff, max_retries: usize, account_limited: bool },
+    /// 带图请求被网关 400：去掉图按纯文字重发一次（每会话一次）。
+    strip_images,
+    /// 其余：一行红标签结束回合，下一步交给用户（Esc 撤回 / 换模型 / 压缩）。
+    fatal,
+};
+
+pub const FailureState = struct {
+    ttft_retries: u8,
+    auto_fix_retries: u8,
+    auto_fix: bool,
+    overflow_compacted: bool,
+    images_rejected: bool,
+    has_images: bool,
+};
+
+/// 纯函数：错误 + 当前重试状态 → 处置。`detail` 是 provider 的错误详情
+/// （账户并发 1302 的判定要看它）。
+pub fn classifyFailure(err: anyerror, detail: []const u8, st: FailureState) FailureAction {
+    if (err == error.EscCancelled) return .esc_takeback;
+    if (err == error.FirstByteTimeout and st.ttft_retries < 2) return .{ .retry_ttft = @intCast(st.ttft_retries + 1) };
+    if (err == error.ContextOverflow and !st.overflow_compacted) return .compact_overflow;
+    const account_limited = err == error.RateLimit and isAccountConcurrencyLimit(detail);
+    if (backoffPlanFor(err, st.auto_fix, st.auto_fix_retries, account_limited)) |plan| {
+        const max_retries: usize = if (account_limited)
+            ACCOUNT_LIMIT_WAITS_MS.len
+        else if (err == error.GatewayOverloaded)
+            GATEWAY_WAITS_MS.len
+        else
+            MAX_AUTO_RETRIES;
+        return .{ .retry_backoff = .{ .plan = plan, .max_retries = max_retries, .account_limited = account_limited } };
+    }
+    if (err == error.InvalidRequest and !st.images_rejected and st.has_images) return .strip_images;
+    return .fatal;
+}
+
+test "classifyFailure: order of the ladder — esc, ttft, overflow, backoff, images, fatal" {
+    const mk = struct {
+        fn f(ttft: u8, overflow: bool, img_rej: bool, has_img: bool, fix: bool) FailureState {
+            return .{ .ttft_retries = ttft, .auto_fix_retries = 0, .auto_fix = fix, .overflow_compacted = overflow, .images_rejected = img_rej, .has_images = has_img };
+        }
+    }.f;
+    const st = mk(0, false, false, false, true);
+    try std.testing.expect(classifyFailure(error.EscCancelled, "", st) == .esc_takeback);
+    try std.testing.expectEqual(FailureAction{ .retry_ttft = 1 }, classifyFailure(error.FirstByteTimeout, "", st));
+    try std.testing.expect(classifyFailure(error.FirstByteTimeout, "", mk(2, false, false, false, true)) == .fatal);
+    try std.testing.expect(classifyFailure(error.ContextOverflow, "", st) == .compact_overflow);
+    try std.testing.expect(classifyFailure(error.ContextOverflow, "", mk(0, true, false, false, true)) == .fatal);
+    try std.testing.expect(classifyFailure(error.RateLimit, "", st) == .retry_backoff);
+    // 账户并发 1302 → 长梯子
+    const acc = classifyFailure(error.RateLimit, "code 1302", st);
+    try std.testing.expect(acc == .retry_backoff and acc.retry_backoff.account_limited and acc.retry_backoff.max_retries == ACCOUNT_LIMIT_WAITS_MS.len);
+    try std.testing.expect(classifyFailure(error.GatewayOverloaded, "", st).retry_backoff.max_retries == GATEWAY_WAITS_MS.len);
+    // auto_fix 关 → 不重试
+    try std.testing.expect(classifyFailure(error.RateLimit, "", mk(0, false, false, false, false)) == .fatal);
+    try std.testing.expect(classifyFailure(error.InvalidRequest, "", mk(0, false, false, true, true)) == .strip_images);
+    try std.testing.expect(classifyFailure(error.InvalidRequest, "", mk(0, false, true, true, true)) == .fatal);
+    try std.testing.expect(classifyFailure(error.ServerError, "", st) == .fatal);
+}

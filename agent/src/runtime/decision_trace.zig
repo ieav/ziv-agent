@@ -340,3 +340,30 @@ test "trace header summary: query, steps, total seconds" {
     const s2 = try traceHeaderSummary(long_header, &buf);
     try std.testing.expect(s2.len <= buf.len);
 }
+
+/// 往 live 决策链追加一步（所有字符串 dupe，trace 在 deinit 时释放）。2026-12-30
+/// P65 Phase B4 从 repl.zig 搬来：压力梯子（turn/pressure.zig）也要记
+/// context_assembly 步，而梯子不该反向依赖 repl。
+pub fn addTraceStep(
+    t: *DecisionTrace,
+    phase: DecisionPhase,
+    confidence: f64,
+    input: []const u8,
+    output: []const u8,
+    reasoning: []const u8,
+    duration_ms: i64,
+    alloc: std.mem.Allocator,
+) !void {
+    try t.addStep(.{
+        .step_id = @intCast(t.getSteps().len + 1),
+        .phase = phase,
+        .timestamp = time_mod.nowMillis(),
+        .input = try alloc.dupe(u8, input),
+        .output = try alloc.dupe(u8, output),
+        .reasoning = try alloc.dupe(u8, reasoning),
+        .confidence = confidence,
+        .duration_ms = duration_ms,
+        .alternatives = &.{},
+        .dependencies = &.{},
+    });
+}

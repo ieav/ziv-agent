@@ -20,6 +20,7 @@ const stream_mod = @import("turn/stream.zig");
 const turn_ask = @import("turn/ask.zig");
 const turn_tools = @import("turn/tools.zig");
 const turn_history = @import("turn/history.zig");
+const turn_pressure = @import("turn/pressure.zig"); // Phase B4：上下文压力梯子
 pub const rules_mod = @import("rules/ziv_md.zig");
 const memory_ops = @import("session/memory_ops.zig");
 const config_menu = @import("commands/config_menu.zig");
@@ -581,6 +582,45 @@ fn takebackRewindTurn(h: *std.ArrayList(llm.Message), prompt_idx: usize) void {
 
 /// 撤回之后给编辑器预填的文本：原提问 + 收回来的补充消息。返回值借用自
 /// last_sent 或 takeback_merged（后者由下一次提交 / 撤回释放）。
+/// 把一条单块文本作为 user 消息入史（2026-12-30，P65 Phase B3：此前五处手写同一段
+/// alloc + append）。文本所有权随之移交 history（clearHistory / freeMessage 释放）。
+fn appendUserText(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocator, text: []const u8, ts: i64) !void {
+    const blocks = try alloc.alloc(llm.ContentBlock, 1);
+    blocks[0] = .{ .text = text };
+    try history.append(alloc, .{ .role = .user, .content = blocks, .timestamp = ts });
+}
+
+/// Esc / Ctrl-C 打断后的统一撤回（2026-12-30，P65 Phase B1）。此前是四份复制
+/// （生成期 / 首字节退避等待 / 退避重试等待 / 预算重发），其中等待的两份漏发了
+/// `user_concern_raised`——用户打断是教训提取的会话信号，四处一律发（用户裁定）。
+/// 取下 region → 回卷本回合的提问与追加 → 提示 → 把原文预填进输入框；调用方随后
+/// `break` 结束回合。`waiting`：打断的是退避等待（提示词写"已中断等待"）。
+fn takebackOnInterrupt(
+    ow: *std.Io.Writer,
+    w: *std.Io.Writer,
+    file_writer: *std.Io.File.Writer,
+    evbus: *task_mod.EventBus,
+    last_sent: ?[]const u8,
+    waiting: bool,
+) !void {
+    lineinput.regionEnd(w);
+    if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
+    lineinput.rewind_pending = false;
+    evbus.emit(.user_concern_raised); // 用户打断 = 会话信号（2026-12-11）
+    const msg: []const u8 = if (waiting)
+        "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n"
+    else
+        "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n";
+    try std.Io.Writer.writeAll(ow, msg);
+    takebackNote(ow, takeback_extras.items.len > 0);
+    try std.Io.Writer.print(ow, "\n", .{});
+    const back = takebackPrefillText(last_sent);
+    lineinput.recall_text = back;
+    lineinput.prefill_text = back;
+    lineinput.prefill_pending = true;
+    try std.Io.File.Writer.flush(file_writer);
+}
+
 fn takebackPrefillText(last_sent: ?[]const u8) ?[]const u8 {
     const base = last_sent orelse return null;
     if (takeback_extras.items.len == 0) {
@@ -2154,22 +2194,17 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // 必须在下面注入之前清，否则刚记的时间戳就被抹掉了。
             takeback_regen_n = 0;
             if (current_mode == .plan) {
-                const pb = try allocator.alloc(llm.ContentBlock, 1);
-                pb[0] = .{ .text = try allocator.dupe(u8,
+                const plan_text = try allocator.dupe(u8,
                     \\<system-reminder>
                     \\You are in PLAN MODE. Contract:
                     \\1. Research and read only — NEVER attempt writes/edits/exec that modify anything; blocked writes will not succeed no matter the tool or phrasing.
                     \\2. When your plan is complete, call the plan_approve tool to present it. That is the ONLY exit: once the user approves, the session leaves plan mode and you execute immediately.
                     \\3. The user's chat messages (e.g. "可以/执行/go ahead") are NOT approval — do not start writes based on them; present the plan via plan_approve instead.
                     \\</system-reminder>
-                ) };
+                );
                 const plan_frame_at = util_time.nowMillis();
                 noteRegenerableFrame(plan_frame_at);
-                try history.append(allocator, .{
-                    .role = .user,
-                    .content = pb,
-                    .timestamp = plan_frame_at,
-                });
+                try appendUserText(&history, allocator, plan_text, plan_frame_at);
             }
             // T7 @引用：用户行里的 @path[:行域] 展开为随行文件内容帧
             // （只读喂料不设询问；读不动的文件标注跳过）。先于异步通知。
@@ -2180,15 +2215,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 var rendered = rendered_in;
                 defer rendered.deinit(allocator);
                 if (rendered.text) |frame| {
-                    const fb = try allocator.alloc(llm.ContentBlock, 1);
-                    fb[0] = .{ .text = frame };
                     const ref_frame_at = util_time.nowMillis();
                     noteRegenerableFrame(ref_frame_at);
-                    try history.append(allocator, .{
-                        .role = .user,
-                        .content = fb,
-                        .timestamp = ref_frame_at,
-                    });
+                    try appendUserText(&history, allocator, frame, ref_frame_at);
                     rendered.text = null; // 所有权已移交 history，下面的 deinit 不许再释放
                 }
                 for (rendered.notes) |n| {
@@ -2202,13 +2231,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // 发话时随行送达（bg 任务完成等事实；CC getAttachments 同款
             // 语义）。reminder 所有权随 blocks 移交 history。
             if (attachment.drainAndRender(allocator, ow)) |reminder| {
-                const rb = try allocator.alloc(llm.ContentBlock, 1);
-                rb[0] = .{ .text = reminder };
-                try history.append(allocator, .{
-                    .role = .user,
-                    .content = rb,
-                    .timestamp = util_time.nowMillis(),
-                });
+                try appendUserText(&history, allocator, reminder, util_time.nowMillis());
             }
             // Ctrl+V 粘进来的图：随这条提问入史——但只附占位 `[Image #N]` 还在文本里的
             // 那些张（2026-12-16 审查：此前不管占位在不在全附上，用户删掉占位想丢图
@@ -2514,142 +2537,27 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         const max_agent_iters: usize = @max(1, switcher.settings.agent_loop_limit);
 
         while (agent_iterations < max_agent_iters) : (agent_iterations += 1) {
-            // Compaction check + context estimate in one pass. (v0.7.6:
-            // the old per-turn WRITE cap (15) is gone — the Claude-Code/
-            // Codex model gates on CONTEXT PRESSURE, not write counts:
-            // compaction runs first, and only when the estimate stays
-            // above the guard AFTER compacting does the turn end. Long
-            // multi-file tasks now run to completion inside one turn.)
-            // P2.5 提炼优先压力梯子（2026-11-07 定纲：信息先提炼存续，
-            // 截断只兜底，回合尽量不断——"任务能一直往下执行，信息能一直
-            // 压缩"）。收敛性由 turn/history.zig 的滚动压缩不变量测试锁定。
-            //   ≤75%     不动（COMPACT_ONSET；提示符 ≥80% 标红）
-            //   >75%     LLM 深压（摘要+近5轮原文+瘦身）——信息以摘要滚动存续
-            //   不可用    φ 截断 + 瘦身（maybeCompact 旧路径，有损兜底）
-            //   仍 >92%  收窄保留窗（keep=2）再深压；再不行 φ 硬砍
-            //   仍 >92%  病态（单条消息/系统提示自身超窗）——唯一断点
+            // 上下文压力梯子（turn/pressure.zig，2026-12-30 Phase B4 搬出；每轮迭代重估）：
+            // ≤75% 不动 → LLM 深压 → 收窄再压 → φ 截断兜底 → 仍 >92% 断点。
             {
-                // fix #3（2026-11-15 长链路效率）：每轮迭代重估。est_ctx 原先
-                // 只在回合开始算一次、压缩分支内更新——回合内工具轮追加的
-                // 消息对梯子全盲，长链路一路"ok"到撞网关 400，再走有损
-                // phi 应急。现在增长可见，梯子按设计走 hybrid 提炼。O(n)
-                // 扫描在历史有界的前提下可忽略（≤50 轮 × 有界消息数）。
-                est_ctx = turn_history.estimateHistoryTokens(history.items);
-                const ceiling = switcher.effectiveContextCeiling();
-                // F2：梯子读校准刻度——字符估算 × 会话系数（首响应后归真）。
-                var est_eff = turn_history.applyCalibration(est_ctx, token_calib);
-                const level = turn_history.pressureLadder(est_eff, ceiling);
-
-                // 提炼可用性：开关开 + provider 可达 + full 档（flash/本地
-                // 档不付摘要往返）+ 预算未尽 + 历史够长（hybrid 无从下刀
-                // 的短史走 φ）。
-                const prov_ok = switcher.getProvider() catch null;
-                const deep_ok = switcher.settings.auto_deep_compact and prov_ok != null and
-                    llm.provider.capabilityTier(switcher.modelName(), switcher.backend) == .full and
-                    deep_compacts < 2 and history.items.len > 8 and
-                    !turn_history.summaryBreakerOpen();
-
-                if (level != .ok) {
-                    if (deep_ok and level == .extract) {
-                        deep_compacts += 1;
-                        const before_pct = est_eff * 100 / ceiling;
-                        std.Io.Writer.print(ow, "\x1b[2m  [上下文 {d}% — 自动提炼压缩（LLM 摘要 + 近5轮原文）…]\x1b[0m\n", .{before_pct}) catch {};
-                        // 压缩是主线程上的同步 LLM 调用（长历史可达数十秒）
-                        // ——状态行先声明在做什么，否则这块是"死屏"窗口
-                        // （2026-12-09；动画做不了，先把"在等"说清楚）。
-                        lineinput.regionStatus(w, "⏳ 提炼压缩中 · LLM 摘要（长历史可能数十秒）· Esc 稍后可中断生成");
-                        std.Io.File.Writer.flush(&file_writer) catch {};
-                        try std.Io.File.Writer.flush(&file_writer);
-                        turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, &facts_block, "", turn_history.HYBRID_KEEP) catch {};
-                        est_ctx = turn_history.estimateHistoryTokens(history.items);
-                        est_eff = turn_history.applyCalibration(est_ctx, token_calib);
-                        if (live_trace) |*t| {
-                            var tb: [96]u8 = undefined;
-                            const desc = std.mem.print(&tb, "deep ~{d}% -> ~{d}%", .{ before_pct, est_eff * 100 / ceiling }) catch "deep compact";
-                            traceAddStep(t, .context_assembly, 0.85, "context pressure", desc, "llm extraction", 0, allocator) catch {};
-                        }
-                    } else if (deep_ok and level == .emergency) {
-                        // 收窄保留窗再提炼：keep=2 是信息保全的最后一级。
-                        deep_compacts += 1;
-                        const before_pct = est_eff * 100 / ceiling;
-                        std.Io.Writer.print(ow, "\x1b[2m  [上下文 {d}% — 紧急提炼（摘要 + 近2轮原文）…]\x1b[0m\n", .{before_pct}) catch {};
-                        lineinput.regionStatus(w, "⏳ 紧急提炼中 · LLM 摘要（长历史可能数十秒）");
-                        std.Io.File.Writer.flush(&file_writer) catch {};
-                        try std.Io.File.Writer.flush(&file_writer);
-                        turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, &facts_block, "", 2) catch {};
-                        est_ctx = turn_history.estimateHistoryTokens(history.items);
-                        est_eff = turn_history.applyCalibration(est_ctx, token_calib);
-                        if (live_trace) |*t| {
-                            var tb: [96]u8 = undefined;
-                            const desc = std.mem.print(&tb, "emergency keep=2 ~{d}% -> ~{d}%", .{ before_pct, est_eff * 100 / ceiling }) catch "emergency compact";
-                            traceAddStep(t, .context_assembly, 0.9, "context pressure", desc, "llm extraction (narrow)", 0, allocator) catch {};
-                        }
-                    }
-
-                    // 压后目标（2026-11-08）：压完要真的小——首轮深压后仍
-                    // >45% 且预算未尽，收窄保留窗再压一轮（回合内工具结果
-                    // 折叠由 applyHybridLayout 统一处理）。原先 <75% 即停。
-                    if (deep_compacts == 1 and level == .extract) {
-                        const pct_now = @as(f64, @floatFromInt(est_eff)) / @as(f64, @floatFromInt(ceiling));
-                        const prov2 = switcher.getProvider() catch null;
-                        // 熔断器开着就不发（第三轮复审 I-4）：首轮深压刚把熔断器打满时，
-                        // 这第二发温度 0、同一份转录，多半再失败一次——白付。
-                        if (pct_now > turn_history.POST_COMPACT_TARGET and prov2 != null and
-                            !turn_history.summaryBreakerOpen() and
-                            switcher.settings.auto_deep_compact and
-                            llm.provider.capabilityTier(switcher.modelName(), switcher.backend) == .full and
-                            history.items.len > 8)
-                        {
-                            deep_compacts += 1;
-                            const before_pct = est_eff * 100 / ceiling;
-                            std.Io.Writer.print(ow, "\x1b[2m  [压后仍 {d}%（目标 ≤45%）— 收窄再提炼（摘要 + 近2轮原文）…]\x1b[0m\n", .{before_pct}) catch {};
-                            lineinput.regionStatus(w, "⏳ 收窄再提炼中 · LLM 摘要（长历史可能数十秒）");
-                            std.Io.File.Writer.flush(&file_writer) catch {};
-                            try std.Io.File.Writer.flush(&file_writer);
-                            turn_history.compactHistoryKeep(&history, &switcher, &log, allocator, ow, &file_writer, &total_input_tokens, &total_output_tokens, &facts_block, "", 2) catch {};
-                            est_ctx = turn_history.estimateHistoryTokens(history.items);
-                            est_eff = turn_history.applyCalibration(est_ctx, token_calib);
-                        }
-                    }
-
-                    // 提炼不可用/没压够 → φ 截断 + 瘦身（有损兜底）。ceiling
-                    // 透传：用户配置的窗口（effectiveContextCeiling）优先于
-                    // 静态表，否则 override 下 phi 的内部门槛永远不满足。
-                    // 闭环修复 ②（2026-11-15 审计）：maybeCompact 内部用【裸
-                    // 估算】对 61.8%×ceiling 的门槛，而梯子用【校准值】——
-                    // calib>1.22 时会「梯子说必须压、phi 按兵不动」，随后被
-                    // 误诊为『提炼与截断均已用尽』。把 ceiling÷calib 传入：
-                    // 裸估算对 ceiling/calib ⟺ 校准估算对 ceiling，两把尺
-                    // 子归一（token_calib 夹逼 [0.5,3.0]，除法无溢出）。
-                    if (turn_history.pressureLadder(est_eff, ceiling) != .ok) {
-                        const phi_ceiling: u32 = @max(1, @as(u32, @intFromFloat(@as(f64, @floatFromInt(ceiling)) / token_calib)));
-                        const cmp_ev = turn_history.maybeCompact(&history, allocator, ow, &file_writer, &log, &facts_block, switcher.modelName(), switcher.backend, phi_ceiling);
-                        est_ctx = cmp_ev.tokens;
-                        est_eff = turn_history.applyCalibration(est_ctx, token_calib);
-                        if (cmp_ev.compacted) {
-                            if (live_trace) |*t| {
-                                var tb: [96]u8 = undefined;
-                                const desc = std.mem.print(&tb, "phi+slim ~{d} -> ~{d} tok", .{ cmp_ev.before_tokens, cmp_ev.tokens }) catch "phi+slim";
-                                traceAddStep(t, .context_assembly, 0.8, "context pressure", desc, "auto-compaction", 0, allocator) catch {};
-                            }
-                        }
-                    }
-
-                    // 唯一断点：一切手段后仍 >92% —— 病态情形（单条消息或
-                    // 系统提示自身超窗，压缩无从下手）。
-                    const pct_final = @as(f64, @floatFromInt(est_eff)) / @as(f64, @floatFromInt(ceiling));
-                    if (pct_final > 0.92) {
-                        const pct100: u32 = @intFromFloat(pct_final * 100.0);
-                        std.Io.Writer.print(ow, "\x1b[2m  [上下文 {d}% — 提炼与截断均已用尽仍超窗（单条消息/系统提示过大？）。本回合到此为止，发送新消息继续；/clear 可立即释放]\x1b[0m\n", .{pct100}) catch {};
-                        try std.Io.File.Writer.flush(&file_writer);
-                        break;
-                    }
-                    if (!ctx_warned) {
-                        ctx_warned = true;
-                        std.Io.Writer.print(ow, "\x1b[2m  [上下文已压缩至 {d}% — 继续本回合]\x1b[0m\n", .{est_eff * 100 / ceiling}) catch {};
-                        try std.Io.File.Writer.flush(&file_writer);
-                    }
-                }
+                const out = try turn_pressure.runPressureLadder(.{
+                    .history = &history,
+                    .switcher = &switcher,
+                    .log = &log,
+                    .alloc = allocator,
+                    .ow = ow,
+                    .w = w,
+                    .file_writer = &file_writer,
+                    .total_input_tokens = &total_input_tokens,
+                    .total_output_tokens = &total_output_tokens,
+                    .facts_block = &facts_block,
+                    .token_calib = token_calib,
+                    .deep_compacts = &deep_compacts,
+                    .ctx_warned = &ctx_warned,
+                    .live_trace = if (live_trace) |*t| t else null,
+                });
+                est_ctx = out.est_ctx;
+                if (out.abort_turn) break;
             }
 
             // Get provider
@@ -2739,185 +2647,157 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // The region stays up through streamComplete's error
                 // returns — turn-ENDING paths drop it before printing,
                 // turn-CONTINUING paths print above it.
-                if (err == error.EscCancelled) {
-                    // Esc: abort this exchange and pull the input back into
-                    // the editor — restore AND rewind in one step (CC
-                    // v2.1.73 parity): the unanswered user message also
-                    // leaves the conversation, so resubmitting never
-                    // duplicates it.
-                    lineinput.regionEnd(w);
-                    if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
-                    lineinput.rewind_pending = false;
-                    evbus.emit(.user_concern_raised); // 用户打断 = 会话信号（2026-12-11）
-                    try std.Io.Writer.print(ow, "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n", .{});
-                    takebackNote(ow, takeback_extras.items.len > 0);
-                    try std.Io.Writer.print(ow, "\n", .{});
-                    const back = takebackPrefillText(last_sent);
-                    lineinput.recall_text = back;
-                    lineinput.prefill_text = back;
-                    lineinput.prefill_pending = true;
-                    try std.Io.File.Writer.flush(&file_writer);
-                    break;
-                }
                 if (err == error.FirstByteTimeout) {
-                    // 监控的网络规则（2026-12-11 审查补）：无首字节响应就是一次
-                    // 超时——它走自己的重试梯子、到不了下面那处计数，三次都在
-                    // 这一支里发生，规则一次也看不到。
+                    // 监控的网络规则（2026-12-11 审查补）：无首字节响应就是一次超时——
+                    // 每次都计（含将重试的那两次），它走自己的梯子、到不了下面 fatal 的计数。
                     _ = live_llm_neterrs.fetchAdd(1, .monotonic);
-                    // Gateway accepted the request but produced nothing
-                    // within the (body-scaled) TTFT budget. Nothing was
-                    // shown or stored yet, so a retry is invisible-safe:
-                    // re-run this generation from the same history.
-                    if (ttft_retries < 2) {
-                        ttft_retries += 1;
+                }
+                // 处置分流在 turn/error_recovery.classifyFailure（2026-12-30 Phase B5 搬出，
+                // 判定顺序与此前内联代码逐项一致）；这里只剩 UI：等待 / 撤回 / 红标签。
+                switch (error_recovery.classifyFailure(err, llm.provider.lastErrorDetail(), .{
+                    .ttft_retries = ttft_retries,
+                    .auto_fix_retries = auto_fix_retries,
+                    .auto_fix = switcher.settings.auto_fix,
+                    .overflow_compacted = overflow_compacted,
+                    .images_rejected = images_rejected,
+                    .has_images = historyHasImages(&history),
+                })) {
+                    .esc_takeback => {
+                        // Esc: abort this exchange and pull the input back into
+                        // the editor — restore AND rewind in one step (CC
+                        // v2.1.73 parity): the unanswered user message also
+                        // leaves the conversation, so resubmitting never
+                        // duplicates it.
+                        try takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, false);
+                        break;
+                    },
+                    .retry_ttft => |backoff_s| {
+                        // Gateway accepted the request but produced nothing
+                        // within the (body-scaled) TTFT budget. Nothing was
+                        // shown or stored yet, so a retry is invisible-safe:
+                        // re-run this generation from the same history.
                         // 2026-11-07: back off between TTFT retries (1s/2s)
                         // — an instant retry hammers a gateway that is
                         // already struggling, and each re-send re-bills the
                         // full input. 2026-12-09: 裸 sleepMs 换可中断等待
                         // ——Esc 也能撤回（与自动重试梯子同路径）。
-                        const backoff_s: u32 = @intCast(ttft_retries);
+                        ttft_retries += 1;
                         std.Io.Writer.print(ow, "\x1b[2m  [网关 {d}s 无响应 — 退避 {d}s 后自动重试 {d}/2…]\x1b[0m\n", .{ @divTrunc(llm_watchdog.currentTtftMs(), 1000), backoff_s, ttft_retries }) catch {};
                         try std.Io.File.Writer.flush(&file_writer);
                         var tb_: [64]u8 = undefined;
                         const ttft_label = std.mem.print(&tb_, "网关无响应，退避后重试 {d}/2", .{ttft_retries}) catch "网关无响应，退避重试";
-                        if (waitInterruptible(backoff_s * 1000, ttft_label, r, w, &file_writer)) {
-                            lineinput.regionEnd(w);
-                            if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
-                            lineinput.rewind_pending = false;
-                            try std.Io.Writer.print(ow, "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n", .{});
-                            takebackNote(ow, takeback_extras.items.len > 0);
-                            try std.Io.Writer.print(ow, "\n", .{});
-                            const back = takebackPrefillText(last_sent);
-                            lineinput.recall_text = back;
-                            lineinput.prefill_text = back;
-                            lineinput.prefill_pending = true;
-                            try std.Io.File.Writer.flush(&file_writer);
+                        if (waitInterruptible(@as(u32, backoff_s) * 1000, ttft_label, r, w, &file_writer)) {
+                            try takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, true);
                             break;
                         }
                         continue;
-                    }
-                    lineinput.regionEnd(w);
-                    // 2026-11-07: three dead first-bytes = sustained outage,
-                    // not a blip — fall into the shared error path below
-                    // (one red label; the next move — retry, /model, Esc
-                    // takeback — belongs to the user, CC-parity 2026-11-13).
-                    try std.Io.Writer.print(ow, "\x1b[2m  [网关连续 3 次无首字节响应]\x1b[0m\n", .{});
-                    try std.Io.File.Writer.flush(&file_writer);
-                }
-                logger.err("LLM call failed: {}", .{err});
-                // Context overflow: compact once and retry instead of
-                // stranding the session — every retry would otherwise send
-                // the same oversized history and fail identically.
-                if (err == error.ContextOverflow and !overflow_compacted) {
-                    overflow_compacted = true;
-                    // PreCompact 钩子（2026-12-12，P49 E19）：这是四条压缩路径里
-                    // 不经 compactHistoryKeep 的两条之一——此前只有摘要式压缩
-                    // 触发它，这里的 φ 截断 + 瘦身和 /compact phi 都不触发。
-                    hooks_mod.preCompactHook(allocator, io);
-                    turn_history.applyFactsUpdate(&history, &facts_block, allocator, turn_history.compactHistoryImpl(&history, allocator, facts_block));
-                    // P2: a history of FEW messages with FAT tool results
-                    // has nothing for φ to cut — the retry would send the
-                    // same oversized payload and fail identically. Tier-3
-                    // slimming is the only lever that bites there.
-                    const ov_slim = turn_history.slimToolResults(history.items, allocator);
-                    log.bumpEpoch();
-                    if (ov_slim.slimmed > 0) {
-                        std.Io.Writer.print(ow, "  [Context overflow — history auto-compacted, {d} tool outputs slimmed, retrying]\n", .{ov_slim.slimmed}) catch {};
-                    } else {
-                        std.Io.Writer.print(ow, "  [Context overflow — history auto-compacted, retrying]\n", .{}) catch {};
-                    }
-                    try std.Io.File.Writer.flush(&file_writer);
-                    continue;
-                }
-                // P4 auto-fix ladder (unified): transient errors back off
-                // and retry on their own before anything user-facing.
-                // 账户并发占满（网关 429 + 错误码 1302）等的是"别的请求跑完"，
-                // 不是每分钟配额窗口——走专用长梯子（见 error_recovery）。
-                const account_limited = err == error.RateLimit and error_recovery.isAccountConcurrencyLimit(llm.provider.lastErrorDetail());
-                if (error_recovery.backoffPlanFor(err, switcher.settings.auto_fix, auto_fix_retries, account_limited)) |plan| {
-                    auto_fix_retries += 1;
-                    if (err == error.RateLimit) {
-                        _ = live_llm_429s.fetchAdd(1, .monotonic);
-                    } else {
-                        _ = live_llm_neterrs.fetchAdd(1, .monotonic); // 监控的网络规则（超时 / 连接被拒 / 被重置）
-                    }
-                    const max_retries: usize = if (account_limited)
-                        error_recovery.ACCOUNT_LIMIT_WAITS_MS.len
-                    else if (err == error.GatewayOverloaded)
-                        error_recovery.GATEWAY_WAITS_MS.len
-                    else
-                        error_recovery.MAX_AUTO_RETRIES;
-                    std.Io.Writer.print(ow, "\x1b[2m  [{s} — 退避 {d}s 后自动重试 {d}/{d}…]\x1b[0m\n", .{ plan.reason, plan.ms / 1000, auto_fix_retries, max_retries }) catch {};
-                    try std.Io.File.Writer.flush(&file_writer);
-                    var wb: [96]u8 = undefined;
-                    const wait_label = std.mem.print(&wb, "{s} · 重试 {d}/{d}", .{ plan.reason, auto_fix_retries, max_retries }) catch plan.reason;
-                    if (waitInterruptible(plan.ms, wait_label, r, w, &file_writer)) {
-                        // Esc during the wait: same restore+rewind path as a
-                        // generation-phase cancel.
+                    },
+                    .compact_overflow => {
+                        // Context overflow: compact once and retry instead of
+                        // stranding the session — every retry would otherwise send
+                        // the same oversized history and fail identically.
+                        overflow_compacted = true;
+                        // PreCompact 钩子（2026-12-12，P49 E19）：这是四条压缩路径里
+                        // 不经 compactHistoryKeep 的两条之一——此前只有摘要式压缩
+                        // 触发它，这里的 φ 截断 + 瘦身和 /compact phi 都不触发。
+                        hooks_mod.preCompactHook(allocator, io);
+                        turn_history.applyFactsUpdate(&history, &facts_block, allocator, turn_history.compactHistoryImpl(&history, allocator, facts_block));
+                        // P2: a history of FEW messages with FAT tool results
+                        // has nothing for φ to cut — the retry would send the
+                        // same oversized payload and fail identically. Tier-3
+                        // slimming is the only lever that bites there.
+                        const ov_slim = turn_history.slimToolResults(history.items, allocator);
+                        log.bumpEpoch();
+                        if (ov_slim.slimmed > 0) {
+                            std.Io.Writer.print(ow, "  [Context overflow — history auto-compacted, {d} tool outputs slimmed, retrying]\n", .{ov_slim.slimmed}) catch {};
+                        } else {
+                            std.Io.Writer.print(ow, "  [Context overflow — history auto-compacted, retrying]\n", .{}) catch {};
+                        }
+                        try std.Io.File.Writer.flush(&file_writer);
+                        continue;
+                    },
+                    .retry_backoff => |rb| {
+                        // P4 auto-fix ladder (unified): transient errors back off
+                        // and retry on their own before anything user-facing.
+                        auto_fix_retries += 1;
+                        if (err == error.RateLimit) {
+                            _ = live_llm_429s.fetchAdd(1, .monotonic);
+                        } else {
+                            _ = live_llm_neterrs.fetchAdd(1, .monotonic); // 监控的网络规则（超时 / 连接被拒 / 被重置）
+                        }
+                        std.Io.Writer.print(ow, "\x1b[2m  [{s} — 退避 {d}s 后自动重试 {d}/{d}…]\x1b[0m\n", .{ rb.plan.reason, rb.plan.ms / 1000, auto_fix_retries, rb.max_retries }) catch {};
+                        try std.Io.File.Writer.flush(&file_writer);
+                        var wb: [96]u8 = undefined;
+                        const wait_label = std.mem.print(&wb, "{s} · 重试 {d}/{d}", .{ rb.plan.reason, auto_fix_retries, rb.max_retries }) catch rb.plan.reason;
+                        if (waitInterruptible(rb.plan.ms, wait_label, r, w, &file_writer)) {
+                            // Esc during the wait: same restore+rewind path as a
+                            // generation-phase cancel.
+                            try takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, true);
+                            break;
+                        }
+                        continue;
+                    },
+                    .strip_images => {
+                        // 带图的请求被网关 400（2026-12-16，TODO P63）：模型 / 网关不收图——去掉历史里
+                        // 的图（留一行说明），记住"这个会话不收图"，同一回合重发一次。
+                        images_rejected = true;
+                        const stripped = stripImagesFromHistory(allocator, &history);
+                        std.Io.Writer.print(ow, "  \x1b[2m[网关拒绝了带图的请求（400）——已去掉 {d} 张图按纯文字重发；本会话不再附图，换多模态模型后新会话生效]\x1b[0m\n", .{stripped}) catch {};
+                        try std.Io.File.Writer.flush(&file_writer);
+                        continue;
+                    },
+                    .fatal => {
                         lineinput.regionEnd(w);
-                        if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
-                        lineinput.rewind_pending = false;
-                        try std.Io.Writer.print(ow, "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n", .{});
-                        takebackNote(ow, takeback_extras.items.len > 0);
-                        try std.Io.Writer.print(ow, "\n", .{});
-                        const back = takebackPrefillText(last_sent);
-                        lineinput.recall_text = back;
-                        lineinput.prefill_text = back;
-                        lineinput.prefill_pending = true;
+                        if (err == error.FirstByteTimeout) {
+                            // 2026-11-07: three dead first-bytes = sustained outage,
+                            // not a blip — fall into the shared error path below
+                            // (one red label; the next move — retry, /model, Esc
+                            // takeback — belongs to the user, CC-parity 2026-11-13).
+                            try std.Io.Writer.print(ow, "\x1b[2m  [网关连续 3 次无首字节响应]\x1b[0m\n", .{});
+                            try std.Io.File.Writer.flush(&file_writer);
+                        }
+                        logger.err("LLM call failed: {}", .{err});
+                        if (err == error.RateLimit) {
+                            _ = live_llm_429s.fetchAdd(1, .monotonic); // monitor: real-429 evidence
+                        } else if (err == error.NetworkTimeout or err == error.ConnectionRefused or err == error.ConnectionResetByPeer) {
+                            _ = live_llm_neterrs.fetchAdd(1, .monotonic);
+                        }
+                        // CC-parity error surface (2026-11-13, user call): retries
+                        // ran (auto ladder above); what remains is ONE red label +
+                        // the gateway's reason + the log pointer. The interactive
+                        // recovery menu and the「继续」prefill are GONE — Claude
+                        // Code ends the turn with a plain error label, keeps the
+                        // message in the conversation, and leaves the next move to
+                        // the user (Esc retract / ↑ rewind-on-recall, both armed
+                        // via rewind_pending below).
+                        lineinput.rewind_pending = true;
+                        // 2026-11-20：带上当前模型名——/model 切到无效名（plan/
+                        // --help 类事故）后请求全 404，用户感知"模型不响应"却
+                        // 无从归因；名字就在错误行里，一眼挂钩。
+                        try std.Io.Writer.print(ow, "  \x1b[31m[API Error: {s} — 当前模型: {s} ({s})]\x1b[0m\n", .{ @errorName(err), switcher.modelName(), switcher.backendLabel() });
+                        if (err == error.ContextOverflow) {
+                            try std.Io.Writer.print(ow, "  [Still too long after compaction — try /compact phi or /clear]\n", .{});
+                        }
+                        // The gateway's own reason, surfaced through the provider's
+                        // structured error-detail channel (no more "see the [ERR]
+                        // log line above" — the reason belongs IN the interface).
+                        if (llm.provider.lastErrorDetail().len > 0) {
+                            var db: [520]u8 = undefined;
+                            const dline = std.mem.print(&db, "  \x1b[2m[网关返回: {s}]\x1b[0m\n", .{llm.provider.lastErrorDetail()}) catch "";
+                            try std.Io.Writer.writeAll(ow, dline);
+                        }
+                        // Point at the persistent trail — the TUI mutes stderr, so
+                        // without this hint a session's diagnostics are invisible.
+                        if (logger.logFilePath().len > 0) {
+                            var lb: [300]u8 = undefined;
+                            const lline = std.mem.print(&lb, "  \x1b[2m[详细日志: {s}，上一会话在同目录 ziv.log.prev]\x1b[0m\n", .{logger.logFilePath()}) catch "";
+                            try std.Io.Writer.writeAll(ow, lline);
+                        }
+                        try std.Io.Writer.writeAll(ow, "\n");
                         try std.Io.File.Writer.flush(&file_writer);
                         break;
-                    }
-                    continue;
+                    },
                 }
-                // 带图的请求被网关 400（2026-12-16，TODO P63）：模型 / 网关不收图——去掉历史里
-                // 的图（留一行说明），记住"这个会话不收图"，同一回合重发一次。
-                if (err == error.InvalidRequest and !images_rejected and historyHasImages(&history)) {
-                    images_rejected = true;
-                    const stripped = stripImagesFromHistory(allocator, &history);
-                    std.Io.Writer.print(ow, "  \x1b[2m[网关拒绝了带图的请求（400）——已去掉 {d} 张图按纯文字重发；本会话不再附图，换多模态模型后新会话生效]\x1b[0m\n", .{stripped}) catch {};
-                    try std.Io.File.Writer.flush(&file_writer);
-                    continue;
-                }
-                lineinput.regionEnd(w);
-                if (err == error.RateLimit) {
-                    _ = live_llm_429s.fetchAdd(1, .monotonic); // monitor: real-429 evidence
-                } else if (err == error.NetworkTimeout or err == error.ConnectionRefused or err == error.ConnectionResetByPeer) {
-                    _ = live_llm_neterrs.fetchAdd(1, .monotonic);
-                }
-                // CC-parity error surface (2026-11-13, user call): retries
-                // ran (auto ladder above); what remains is ONE red label +
-                // the gateway's reason + the log pointer. The interactive
-                // recovery menu and the「继续」prefill are GONE — Claude
-                // Code ends the turn with a plain error label, keeps the
-                // message in the conversation, and leaves the next move to
-                // the user (Esc retract / ↑ rewind-on-recall, both armed
-                // via rewind_pending below).
-                lineinput.rewind_pending = true;
-                // 2026-11-20：带上当前模型名——/model 切到无效名（plan/
-                // --help 类事故）后请求全 404，用户感知"模型不响应"却
-                // 无从归因；名字就在错误行里，一眼挂钩。
-                try std.Io.Writer.print(ow, "  \x1b[31m[API Error: {s} — 当前模型: {s} ({s})]\x1b[0m\n", .{ @errorName(err), switcher.modelName(), switcher.backendLabel() });
-                if (err == error.ContextOverflow) {
-                    try std.Io.Writer.print(ow, "  [Still too long after compaction — try /compact phi or /clear]\n", .{});
-                }
-                // The gateway's own reason, surfaced through the provider's
-                // structured error-detail channel (no more "see the [ERR]
-                // log line above" — the reason belongs IN the interface).
-                if (llm.provider.lastErrorDetail().len > 0) {
-                    var db: [520]u8 = undefined;
-                    const dline = std.mem.print(&db, "  \x1b[2m[网关返回: {s}]\x1b[0m\n", .{llm.provider.lastErrorDetail()}) catch "";
-                    try std.Io.Writer.writeAll(ow, dline);
-                }
-                // Point at the persistent trail — the TUI mutes stderr, so
-                // without this hint a session's diagnostics are invisible.
-                if (logger.logFilePath().len > 0) {
-                    var lb: [300]u8 = undefined;
-                    const lline = std.mem.print(&lb, "  \x1b[2m[详细日志: {s}，上一会话在同目录 ziv.log.prev]\x1b[0m\n", .{logger.logFilePath()}) catch "";
-                    try std.Io.Writer.writeAll(ow, lline);
-                }
-                try std.Io.Writer.writeAll(ow, "\n");
-                try std.Io.File.Writer.flush(&file_writer);
-                break;
             };
 
             if (guard_cut) {
@@ -3077,18 +2957,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 }
                 if (esc_after_retry) {
                     // Same restore+rewind path as the main Esc branch above.
-                    lineinput.regionEnd(w);
-                    if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
-                    lineinput.rewind_pending = false;
-                    evbus.emit(.user_concern_raised); // 用户打断 = 会话信号（2026-12-11）
-                    try std.Io.Writer.print(ow, "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n", .{});
-                    takebackNote(ow, takeback_extras.items.len > 0);
-                    try std.Io.Writer.print(ow, "\n", .{});
-                    const back = takebackPrefillText(last_sent);
-                    lineinput.recall_text = back;
-                    lineinput.prefill_text = back;
-                    lineinput.prefill_pending = true;
-                    try std.Io.File.Writer.flush(&file_writer);
+                    try takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, false);
                     break;
                 }
                 if (ate and !retry_failed) {
@@ -3690,24 +3559,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // T1.2 工具轮间续投：回合进行中完成的 bg 任务通知在同一位置
             // 并入（比等下一次用户发话更即时；同为 user 消息形态）。
             if (attachment.drainAndRender(allocator, ow)) |reminder| {
-                const rb = try allocator.alloc(llm.ContentBlock, 1);
-                rb[0] = .{ .text = reminder };
-                try history.append(allocator, .{
-                    .role = .user,
-                    .content = rb,
-                    .timestamp = util_time.nowMillis(),
-                });
+                try appendUserText(&history, allocator, reminder, util_time.nowMillis());
             }
             while (lineinput.queuedTake()) |qm| {
                 const q = try allocator.dupe(u8, qm); // slot shifts on next take
-                const qb = try allocator.alloc(llm.ContentBlock, 1);
-                qb[0] = .{ .text = q };
                 const q_at = util_time.nowMillis();
-                try history.append(allocator, .{
-                    .role = .user,
-                    .content = qb,
-                    .timestamp = q_at,
-                });
+                try appendUserText(&history, allocator, q, q_at);
                 // 回合中追进来的用户话也是用户说的话：立的规矩当场收（同一个
                 // 回合里之后派出的子代理就带得上）。时间戳与消息一致。
                 if (mem_sys) |*ms| _ = ms.captureSessionRule(q, q_at);
@@ -4053,29 +3910,7 @@ test "fillAutoSubmitFromQueue: command alone, then the message run behind it" {
 
 /// Append one step to the live decision trace (all strings duped; the
 /// trace frees them in deinit).
-fn traceAddStep(
-    t: *decision_trace.DecisionTrace,
-    phase: decision_trace.DecisionPhase,
-    confidence: f64,
-    input: []const u8,
-    output: []const u8,
-    reasoning: []const u8,
-    duration_ms: i64,
-    alloc: std.mem.Allocator,
-) !void {
-    try t.addStep(.{
-        .step_id = @intCast(t.getSteps().len + 1),
-        .phase = phase,
-        .timestamp = util_time.nowMillis(),
-        .input = try alloc.dupe(u8, input),
-        .output = try alloc.dupe(u8, output),
-        .reasoning = try alloc.dupe(u8, reasoning),
-        .confidence = confidence,
-        .duration_ms = duration_ms,
-        .alternatives = &.{},
-        .dependencies = &.{},
-    });
-}
+const traceAddStep = decision_trace.addTraceStep; // Phase B4：实现搬到 decision_trace.zig（梯子也要用）
 
 // Turn timing/round/trace-path state lives in util/turn_clock.zig (R2:
 // three loose globals → one atomic namespaced object, single writer).
