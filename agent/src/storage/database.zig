@@ -115,39 +115,9 @@ pub const Database = struct {
 
     /// Run all pending migrations.
     pub fn runMigrations(self: *Self) !void {
-        try self.exec(
-            \\CREATE TABLE IF NOT EXISTS conversations (
-            \\    id BLOB(16) PRIMARY KEY,
-            \\    started_at INTEGER NOT NULL,
-            \\    ended_at INTEGER,
-            \\    model TEXT NOT NULL,
-            \\    provider TEXT NOT NULL,
-            \\    summary TEXT
-            \\);
-        );
-        try self.exec(
-            \\CREATE TABLE IF NOT EXISTS messages (
-            \\    id INTEGER PRIMARY KEY AUTOINCREMENT,
-            \\    conversation_id BLOB(16) NOT NULL REFERENCES conversations(id),
-            \\    role TEXT NOT NULL CHECK(role IN ('system','user','assistant','tool')),
-            \\    content TEXT NOT NULL,
-            \\    tool_calls TEXT,
-            \\    timestamp INTEGER NOT NULL,
-            \\    token_count INTEGER
-            \\);
-        );
-        try self.exec("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, timestamp);");
-        try self.exec(
-            \\CREATE TABLE IF NOT EXISTS embeddings (
-            \\    id INTEGER PRIMARY KEY AUTOINCREMENT,
-            \\    entity_type TEXT NOT NULL,
-            \\    entity_id TEXT NOT NULL,
-            \\    embedding BLOB NOT NULL,
-            \\    model TEXT NOT NULL,
-            \\    dimensions INTEGER NOT NULL,
-            \\    created_at INTEGER NOT NULL
-            \\);
-        );
+        // 2026-12-29 P65 A5：初版设计的 conversations / messages / embeddings 三张表
+        // 从未有过生产写入方（会话在 sessions.db，向量在 vec_memories），从建表语句
+        // 里删除；已有库里的旧表不动（CREATE IF NOT EXISTS 不影响它们）。
         try self.exec(
             \\CREATE TABLE IF NOT EXISTS memories (
             \\    id BLOB(16) PRIMARY KEY,
@@ -157,7 +127,6 @@ pub const Database = struct {
             \\    description TEXT NOT NULL,
             \\    content TEXT NOT NULL,
             \\    access_count INTEGER DEFAULT 0,
-            \\    embedding_id INTEGER REFERENCES embeddings(id),
             \\    created_at INTEGER NOT NULL,
             \\    updated_at INTEGER NOT NULL
             \\);
@@ -169,7 +138,6 @@ pub const Database = struct {
             \\    entity_type TEXT NOT NULL,
             \\    properties TEXT,
             \\    source TEXT,
-            \\    embedding_id INTEGER REFERENCES embeddings(id),
             \\    created_at INTEGER NOT NULL,
             \\    updated_at INTEGER NOT NULL
             \\);

@@ -179,8 +179,6 @@ fn freshOnDisk(io: std.Io, path: []const u8, mtime_ns: i64, size: i64) bool {
 /// caller can then skip the swap and keep the prompt cache warm.
 /// Null when nothing fresh matched (caller drops the old block).
 pub fn buildContextBlock(alloc: std.mem.Allocator, io: std.Io, question: []const u8, max_snippets: usize) ?[]u8 {
-    const mu_lock = true;
-    _ = mu_lock;
     global_mu.lockUncancelable(io);
     defer global_mu.unlock(io);
     const db = conn(alloc) orelse return null;

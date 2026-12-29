@@ -40,7 +40,6 @@ pub const OperationRecord = struct {
 pub const OperationLog = struct {
     allocator: std.mem.Allocator,
     records: std.ArrayList(OperationRecord),
-    current_position: u32,
     /// Bumped whenever the conversation is rewritten (compact/clear/undo);
     /// see OperationRecord.epoch.
     epoch: u64 = 0,
@@ -77,7 +76,6 @@ pub const OperationLog = struct {
         return .{
             .allocator = alloc,
             .records = std.ArrayList(OperationRecord).empty,
-            .current_position = 0,
         };
     }
 
@@ -115,7 +113,6 @@ pub const OperationLog = struct {
             .epoch = self.epoch,
             .turn_label = if (turn_label.len > 0) try self.allocator.dupe(u8, turn_label) else "",
         });
-        self.current_position = @intCast(self.records.items.len);
         return id;
     }
 
@@ -204,39 +201,6 @@ pub const OperationLog = struct {
             found = rec;
         }
         return found;
-    }
-
-    /// Get operations since a given snapshot.
-    pub fn getOperationsSince(self: *Self, snapshot_id: [16]u8) []const OperationRecord {
-        for (self.records.items, 0..) |rec, i| {
-            if (rec.snapshot_id) |sid| {
-                if (std.mem.eql(u8, &sid, &snapshot_id)) {
-                    return self.records.items[i..];
-                }
-            }
-        }
-        return self.records.items;
-    }
-
-    /// Check if we can rollback to a given operation.
-    pub fn canRollbackTo(self: *Self, op_id: [16]u8) bool {
-        for (self.records.items) |rec| {
-            if (std.mem.eql(u8, &rec.op_id, &op_id)) {
-                return rec.rollback_safe;
-            }
-        }
-        return false;
-    }
-
-    /// Get all rollback-safe operation IDs.
-    pub fn rollbackPoints(self: *Self) std.ArrayList([16]u8) {
-        var points = std.ArrayList([16]u8).empty;
-        for (self.records.items) |rec| {
-            if (rec.rollback_safe and rec.snapshot_id != null) {
-                points.append(self.allocator, rec.op_id) catch {};
-            }
-        }
-        return points;
     }
 };
 

@@ -4,7 +4,6 @@
 /// Adapted for Zig 0.16 I/O API.
 const std = @import("std");
 const termio = @import("util/termio.zig");
-const wincompat = @import("util/wincompat.zig");
 const tools_mod = @import("tools/mod.zig");
 const orchestration_mod = @import("tools/orchestration.zig");
 const auth = @import("tools/auth_mode.zig");
@@ -1355,7 +1354,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     var live_llm_429s = std.atomic.Value(u32).init(0); // real 429s → monitor rule
     var live_llm_neterrs = std.atomic.Value(u32).init(0); // 网络类失败 → monitor 的网络规则（2026-12-11）
     var live_est_tokens = std.atomic.Value(u32).init(0);
-    monitor.setLiveStats(&live_llm_calls, &live_llm_429s, &live_est_tokens);
+    monitor.setLiveStats(&live_llm_429s, &live_est_tokens);
     // Test hook: ZIV_CRON_SCALE=60 compresses the timeline (81.5min → ~82s)
     // so scheduled maintenance is observable in a smoke run.
     var cron_scale: u64 = 1;
@@ -1374,7 +1373,6 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .ow = ow,
         .file_writer = &file_writer,
         .switcher = &switcher,
-        .llm_calls = &live_llm_calls,
         .llm_429s = &live_llm_429s,
         .est_tokens = &live_est_tokens,
         .llm_neterrs = &live_llm_neterrs,

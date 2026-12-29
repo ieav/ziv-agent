@@ -1,4 +1,5 @@
-/// Event bus — publishes events to subscribers. Uses π ring buffer for event history.
+/// Event bus — 事件环（π ring buffer 存最近 1024 条，读者只有 summarize：健康检查与
+/// 退出存档的"会话信号"）。2026-12-29 P65 A5：零订阅者的 pub/sub 半边已删。
 ///
 /// 2026-12-11：这套总线从落地起就**没有任何订阅方**——事件只进 π 环，环的唯一
 /// 读者是已并入提取的反思引擎。现在：
@@ -9,7 +10,7 @@
 ///   · 每种事件都有发送方了（见 EventType 各项注释）。
 ///
 /// 线程：emit 可以从任意线程调（agent_dispatch 在工具线程上报子代理的完成 /
-/// 失败）——环的下标不是原子的，所以 emit / getRecentEvents / clear / summarize
+/// 失败）——环的下标不是原子的，所以 emit / clear / summarize
 /// 由一把自旋锁护住（临界区是 memcpy 级）。订阅方至今为零；有的话处理器在
 /// **调用线程**上同步执行，所以需要主线程语义的订阅方只能由主线程上的 emit
 /// 触发。
@@ -64,11 +65,8 @@ pub const Event = struct {
     data: EventData,
 };
 
-pub const EventHandler = *const fn (Event) anyerror!void;
-
 pub const EventBus = struct {
     allocator: std.mem.Allocator,
-    handlers: std.HashMap(EventType, std.ArrayList(EventHandler), std.hash_map.AutoContext(EventType), std.hash_map.default_max_load_percentage),
     event_log: math.PiRingBuffer(Event, 1024),
 
     const Self = @This();
@@ -76,25 +74,12 @@ pub const EventBus = struct {
     pub fn init(allocator: std.mem.Allocator) Self {
         return .{
             .allocator = allocator,
-            .handlers = std.HashMap(EventType, std.ArrayList(EventHandler), std.hash_map.AutoContext(EventType), std.hash_map.default_max_load_percentage).init(allocator),
             .event_log = math.PiRingBuffer(Event, 1024).init(),
         };
     }
 
     pub fn deinit(self: *Self) void {
-        var iter = self.handlers.iterator();
-        while (iter.next()) |entry| {
-            entry.value_ptr.deinit(self.allocator);
-        }
-        self.handlers.deinit();
-    }
-
-    pub fn subscribe(self: *Self, event_type: EventType, handler: EventHandler) !void {
-        const result = try self.handlers.getOrPut(event_type);
-        if (!result.found_existing) {
-            result.value_ptr.* = std.ArrayList(EventHandler).empty;
-        }
-        try result.value_ptr.append(self.allocator, handler);
+        _ = self; // 2026-12-29 P65 A5：订阅表删除后没有需要释放的东西（环是定长数组）
     }
 
     /// 自旋锁（std.Thread.Mutex 在 0.17 已移除）：环的下标不是原子的，而
@@ -109,8 +94,7 @@ pub const EventBus = struct {
         bus_lock.store(false, .release);
     }
 
-    /// 任意线程可调（见文件头）。订阅方（至今为零）在调用线程上同步执行——
-    /// 需要主线程语义的处理器只能由主线程上的 emit 触发。
+    /// 任意线程可调（见文件头）。
     pub fn emit(self: *Self, data: EventData) void {
         const event = Event{
             .event_type = std.meta.activeTag(data),
@@ -124,14 +108,6 @@ pub const EventBus = struct {
             // Log to π ring buffer
             self.event_log.push(event);
         }
-
-        // Notify subscribers —— 锁外跑：处理器里再 emit 不会撞上不可重入的自旋锁
-        // （订阅在 init 之后不再增删，锁外读 handlers 是安全的；至今订阅方为零）。
-        if (self.handlers.get(event.event_type)) |handlers| {
-            for (handlers.items) |handler| {
-                handler(event) catch {};
-            }
-        }
     }
 
     /// 丢掉环里的全部事件（换一段对话：/clear、/resume——会话信号不跨对话）。
@@ -140,34 +116,6 @@ pub const EventBus = struct {
         defer unlock();
         self.event_log.count = 0;
         self.event_log.head = 0;
-    }
-
-    /// Get the `count` most recent events from the π ring buffer, newest first.
-    /// Caller owns the returned slice — free it with freeEvents().
-    ///
-    /// 2026-11-27 修复：`PiRingBuffer.get(i)` 是 FIFO 下标（0 = 最旧），原实现
-    /// 取 get(n-1-i) ——环里事件多于 n 时拿到的是**最早**的 n 条。（当时的调用方
-    /// 是反思提示里的事件行；现在没有生产调用方，保留给将来的读者。）
-    pub fn getRecentEvents(self: *Self, count: usize) []const Event {
-        lock();
-        defer unlock();
-        const n = @min(count, self.event_log.count);
-        if (n == 0) return &.{};
-        const newest = self.event_log.count - 1;
-        var result: std.ArrayList(Event) = .empty;
-        defer result.deinit(self.allocator);
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            if (self.event_log.get(newest - i)) |evt| {
-                result.append(self.allocator, evt) catch break;
-            }
-        }
-        return result.toOwnedSlice(self.allocator) catch &.{};
-    }
-
-    /// Free a slice returned by getRecentEvents.
-    pub fn freeEvents(self: *Self, events: []const Event) void {
-        if (events.len > 0) self.allocator.free(@constCast(events));
     }
 
     /// 环里的事件数（没有并发 emit 时读；测试用）。
@@ -216,31 +164,9 @@ pub const EventBus = struct {
             }
         }
     }
-
-    /// One-line human description (static labels + numbers).
-    pub fn describe(ev: Event, buf: []u8) []const u8 {
-        return switch (ev.data) {
-            .task_completed => |d| std.mem.print(buf, "subagent fan-out completed ({d} jobs)", .{d.jobs}) catch "task_completed",
-            .task_failed => |d| std.mem.print(buf, "subagent fan-out partial ({d} ok / {d} failed)", .{ d.ok, d.failed }) catch "task_failed",
-            .memory_updated => |d| std.mem.print(buf, "memories stored ({d})", .{d.stored}) catch "memory_updated",
-            .knowledge_updated => |d| std.mem.print(buf, "knowledge graph updated ({d} added)", .{d.added}) catch "knowledge updated",
-            .lessons_produced => |d| std.mem.print(buf, "lessons extracted ({d}, {s})", .{ d.count, if (d.background) "background llm" else "at exit" }) catch "lessons",
-            .budget_burned => "reasoning exhausted the output budget",
-            .error_detected => |d| std.mem.print(buf, "tool errors ({d})", .{d.errors}) catch "error_detected",
-            .resource_warning => |d| std.mem.print(buf, "runtime warnings ({d})", .{d.failed_checks}) catch "resource_warning",
-            .user_query_start => "user query started",
-            .user_query_end => |d| std.mem.print(buf, "user query ended ({d} tools, {d} errors)", .{ d.tools, d.errors }) catch "user_query_end",
-            .user_intervention_needed => "user intervention needed",
-            .user_concern_raised => "user concern raised",
-            .diagnosis_completed => "diagnosis completed",
-            .research_started => "research started",
-            .research_completed => "research completed",
-            .solution_selected => "solution selected",
-        };
-    }
 };
 
-test "EventBus emit and subscribe" {
+test "EventBus emit counts into the ring" {
     var bus = EventBus.init(std.testing.allocator);
     defer bus.deinit();
 
@@ -249,36 +175,6 @@ test "EventBus emit and subscribe" {
 
     bus.emit(.{ .task_failed = .{ .ok = 1, .failed = 1 } });
     try std.testing.expectEqual(@as(usize, 2), bus.eventCount());
-
-    var buf: [128]u8 = undefined;
-    const ev = Event{ .event_type = .task_completed, .timestamp = 0, .data = .{ .task_completed = .{ .jobs = 2 } } };
-    try std.testing.expect(std.mem.indexOf(u8, EventBus.describe(ev, &buf), "completed") != null);
-}
-
-test "getRecentEvents returns the NEWEST n events once the ring holds more than n (2026-11-27)" {
-    var bus = EventBus.init(std.testing.allocator);
-    defer bus.deinit();
-    // 12 个带序号的事件：task_failed.ok 当序号（1..12）。
-    var i: u8 = 1;
-    while (i <= 12) : (i += 1) {
-        bus.emit(.{ .task_failed = .{ .ok = i, .failed = 0 } });
-    }
-    const recent = bus.getRecentEvents(8);
-    defer bus.freeEvents(recent);
-    try std.testing.expectEqual(@as(usize, 8), recent.len);
-    // 最新在前：12, 11, …, 5（原实现返回的是最早的 8 条：8, 7, …, 1）。
-    try std.testing.expectEqual(@as(u8, 12), recent[0].data.task_failed.ok);
-    try std.testing.expectEqual(@as(u8, 5), recent[7].data.task_failed.ok);
-
-    // 环里事件不足 n 条时全返回，同样最新在前。
-    var small = EventBus.init(std.testing.allocator);
-    defer small.deinit();
-    small.emit(.{ .task_completed = .{ .jobs = 1 } });
-    small.emit(.{ .task_completed = .{ .jobs = 2 } });
-    const all = small.getRecentEvents(8);
-    defer small.freeEvents(all);
-    try std.testing.expectEqual(@as(usize, 2), all.len);
-    try std.testing.expectEqual(@as(u8, 2), all[0].data.task_completed.jobs);
 }
 
 test "summarize counts only what went wrong; clear empties the ring (2026-12-11)" {

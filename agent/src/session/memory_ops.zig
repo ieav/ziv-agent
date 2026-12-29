@@ -2081,7 +2081,6 @@ pub const HealthCtx = struct {
     /// settings.max_tokens — the RESPONSE cap (4096!) — so every active
     /// session read "context window near limit" as a false positive.
     switcher: *ModelSwitcher,
-    llm_calls: *std.atomic.Value(u32),
     llm_429s: *std.atomic.Value(u32),
     est_tokens: *std.atomic.Value(u32),
     /// Dedup: print only when the failing-rule signature CHANGES — the
@@ -2126,7 +2125,6 @@ pub fn warnSetChanged(prev: []const []const u8, failures: []const runtime_rules.
 /// resource_warning event; suggested fixes stay in the report below it.
 pub fn healthCheckTask(opaque_ctx: ?*anyopaque) anyerror!void {
     const hc: *HealthCtx = @ptrCast(@alignCast(opaque_ctx orelse return));
-    const calls = hc.llm_calls.swap(0, .monotonic);
     // 真数据（2026-12-11，监控此前在这几项上喂的是常量、规则永远"通过"）：
     //   · 子代理扇出的成败——事件环里的累计，取**自上一次检查以来**的增量
     //     （agent_dispatch 每次扇出发 task_completed / task_failed；用户取消
@@ -2141,10 +2139,7 @@ pub fn healthCheckTask(opaque_ctx: ?*anyopaque) anyerror!void {
     const sub_total = (sub_ok_total + sub_failed_total) -| (hc.last_sub_ok + hc.last_sub_failed);
     hc.last_sub_ok = sub_ok_total;
     hc.last_sub_failed = sub_failed_total;
-    var entry_count: usize = 0;
     if (hc.mem) |ms| {
-        entry_count = ms.episodic_mem.count();
-        if (ms.user_mem) |*um| entry_count += um.count();
         const now = util_time.nowMillis();
         if (now - hc.last_integrity_at >= INTEGRITY_INTERVAL_MS) {
             hc.last_integrity_at = now;
@@ -2175,9 +2170,6 @@ pub fn healthCheckTask(opaque_ctx: ?*anyopaque) anyerror!void {
         // 远够不到。读不到（Windows）= 0 → 规则照旧 pass、/context 标未启用。
         .memory_used_bytes = rss_mod.residentBytes() orelse 0,
         .memory_limit_bytes = 256 * 1024 * 1024,
-        .memory_entry_count = entry_count,
-        .api_calls_last_minute = calls,
-        .api_rate_limit = 60,
         .api_rate_limited_count = hc.llm_429s.swap(0, .monotonic),
         .db_integrity_ok = hc.last_integrity_ok,
         .current_tokens = hc.est_tokens.load(.monotonic),
@@ -4603,18 +4595,6 @@ pub fn runDiagnose(
     // 「Phase X (step N) confidence 0.000 below φ」——步骤置信度是埋点写死的
     // 常量、质疑内容不参与判断，这行对后续会话没有指导意义，却每次注入。
     // 这里不再写记忆；库里已有的旧行可用 /memory forget 删除。
-}
-
-/// Map an extracted fact type to a knowledge-graph entity type.
-fn entityTypeForFact(f: extraction_mod.FactType) knowledge_graph.EntityType {
-    return switch (f) {
-        .user_preference => .concept,
-        .technical_fact => .technology,
-        .pattern_observed => .code_pattern,
-        .lesson_learned => .concept,
-        .error_solution => .custom,
-        .project_context => .organization,
-    };
 }
 
 test "writeMarginLines keeps the margin across chunk splits" {

@@ -31,19 +31,6 @@ pub fn isAutoSafe(tool_name: []const u8) bool {
     return false;
 }
 
-/// Rule-based classification (fast path, no LLM needed).
-pub fn classify(
-    tool: *const registry.ToolDefinition,
-    input: std.json.Value,
-) ClassifierResult {
-    if (isAutoSafe(tool.name)) return .allow;
-    if (tool.isReadOnly(input)) return .allow;
-    if (tool.isDestructive(input)) {
-        return .{ .block = .{ .reason = "destructive operation" } };
-    }
-    return .allow;
-}
-
 /// LLM-augmented classifier for auto mode.
 /// Uses rule-based check for clear cases, asks LLM for ambiguous non-destructive writes.
 pub const LLMClassifier = struct {
@@ -248,17 +235,6 @@ test "classifier safe tools" {
     try std.testing.expect(isAutoSafe("FileRead"));
     try std.testing.expect(isAutoSafe("Grep"));
     try std.testing.expect(!isAutoSafe("Bash"));
-}
-
-test "classifier blocks destructive" {
-    var cmd_obj: std.json.ObjectMap = .empty;
-    defer cmd_obj.deinit(std.testing.allocator);
-    try cmd_obj.put(std.testing.allocator, "command", .{ .string = "rm -rf /" });
-    const result = classify(&registry.bash_tool, .{ .object = cmd_obj });
-    switch (result) {
-        .block => {},
-        else => return error.ExpectedBlock,
-    }
 }
 
 test "verdict text: ALLOW / BLOCK: reason / off-topic replies are not verdicts (2026-12-14)" {

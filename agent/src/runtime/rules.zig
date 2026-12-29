@@ -43,9 +43,6 @@ pub const RuntimeRule = struct {
 pub const RuntimeContext = struct {
     memory_used_bytes: usize,
     memory_limit_bytes: usize,
-    memory_entry_count: usize,
-    api_calls_last_minute: u32,
-    api_rate_limit: u32,
     /// Real 429 responses seen since the previous check (evidence-based
     /// rate-limit signal — see checkApiRate). Defaulted so existing
     /// initializers keep compiling.

@@ -12,13 +12,9 @@ pub const LogicGap = struct {
 };
 
 pub const GapType = enum {
-    missing_information,
     wrong_decision,
-    skipped_step,
     insufficient_depth,
     context_lost,
-    tool_misuse,
-    memory_miss,
 };
 
 pub const ImprovementSuggestion = struct {
@@ -164,7 +160,6 @@ pub const SelfDiagnostic = struct {
                             .impact_score = 0.6,
                         });
                     },
-                    else => {},
                 }
             }
         }

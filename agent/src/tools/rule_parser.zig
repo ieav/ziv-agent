@@ -30,16 +30,6 @@ pub fn parse(rule_str: []const u8) ?ParsedRule {
     };
 }
 
-/// Match a parsed rule against a tool name and input.
-pub fn matches(rule: ParsedRule, tool_name: []const u8, input_json: []const u8) bool {
-    if (!std.mem.eql(u8, rule.tool_name, tool_name)) return false;
-    if (rule.pattern) |pattern| {
-        if (std.mem.eql(u8, pattern, "*")) return true; // wildcard
-        return std.mem.indexOf(u8, input_json, pattern) != null;
-    }
-    return true; // no pattern = match entire tool
-}
-
 /// Known dangerous command patterns that should be flagged.
 pub const dangerous_patterns = [_][]const u8{
     "rm -rf /",
@@ -72,11 +62,4 @@ test "parse rule" {
 
     const r3 = parse("Bash(*)").?;
     try std.testing.expectEqualStrings("*", r3.pattern.?);
-}
-
-test "matches rule" {
-    const r = parse("Bash(git status)").?;
-    try std.testing.expect(matches(r, "Bash", "git status"));
-    try std.testing.expect(!matches(r, "Bash", "git log"));
-    try std.testing.expect(!matches(r, "FileRead", "git status"));
 }

@@ -57,24 +57,9 @@ pub fn condensationTarget(original_count: usize) usize {
     return @max(1, @as(usize, @intFromFloat(target)));
 }
 
-/// Compute condensation target after N iterations:
-/// count × φ^n — models repeated compression.
-pub fn condensationTargetN(original_count: usize, iterations: usize) usize {
-    if (original_count == 0) return 0;
-    const factor = std.math.pow(f64, constants.PHI, @as(f64, @floatFromInt(iterations)));
-    const target = @round(@as(f64, @floatFromInt(original_count)) * factor);
-    return @max(1, @as(usize, @intFromFloat(target)));
-}
-
 /// Golden ratio pruning threshold: edges with weight < φ × max_weight are pruned.
 pub fn pruningThreshold(max_weight: f64) f64 {
     return max_weight * constants.PHI;
-}
-
-/// Optimal dimension after golden ratio compression.
-/// e.g., 1536 → 949 (preserving ~61.8% of dimensions; round, not ceil).
-pub fn compressedDimension(original_dim: usize) usize {
-    return condensationTarget(original_dim);
 }
 
 test "fibonacciHash distribution" {
@@ -122,17 +107,7 @@ test "condensationTarget" {
     try std.testing.expectEqual(@as(usize, 0), condensationTarget(0));
 }
 
-test "condensationTargetN repeated application" {
-    // 1000 × 0.618^3 ≈ 236
-    const result = condensationTargetN(1000, 3);
-    try std.testing.expect(result >= 235 and result <= 240);
-}
-
 test "pruningThreshold" {
     const t = pruningThreshold(1.0);
     try std.testing.expectApproxEqAbs(constants.PHI, t, 1e-10);
-}
-
-test "compressedDimension" {
-    try std.testing.expectEqual(@as(usize, 949), compressedDimension(1536));
 }

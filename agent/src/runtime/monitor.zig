@@ -33,7 +33,6 @@ pub const RuntimeMonitor = struct {
     /// 退出存档里就是"x120"。/context 的现场检查不计。
     rule_fail_counts: [MAX_RULES]u32 = @splat(0),
     /// 2026-11-10 #2：/context 现场检查前同步实测原子量。
-    live_llm_calls: ?*std.atomic.Value(u32) = null,
     live_llm_429s: ?*std.atomic.Value(u32) = null,
     live_est_tokens: ?*std.atomic.Value(u32) = null,
 
@@ -46,9 +45,6 @@ pub const RuntimeMonitor = struct {
             .context = .{
                 .memory_used_bytes = 0,
                 .memory_limit_bytes = 100 * 1024 * 1024,
-                .memory_entry_count = 0,
-                .api_calls_last_minute = 0,
-                .api_rate_limit = 60,
                 .db_integrity_ok = true,
                 .current_tokens = 0,
                 .max_tokens = 128000,
@@ -66,11 +62,9 @@ pub const RuntimeMonitor = struct {
     /// 2026-11-10 #2：实测原子量同步——规则吃真实 429/上下文水位。
     pub fn setLiveStats(
         self: *Self,
-        calls: *std.atomic.Value(u32),
         errs: *std.atomic.Value(u32),
         tokens: *std.atomic.Value(u32),
     ) void {
-        self.live_llm_calls = calls;
         self.live_llm_429s = errs;
         self.live_est_tokens = tokens;
     }
@@ -78,7 +72,6 @@ pub const RuntimeMonitor = struct {
     pub fn syncLiveStats(self: *Self) void {
         if (self.live_llm_429s) |c| self.context.api_rate_limited_count = c.load(.monotonic);
         if (self.live_est_tokens) |t| self.context.current_tokens = t.load(.monotonic);
-        if (self.live_llm_calls) |l| self.context.api_calls_last_minute = l.load(.monotonic);
     }
 
     pub fn updateContext(self: *Self, ctx: rules.RuntimeContext) void {

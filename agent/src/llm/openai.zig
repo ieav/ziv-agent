@@ -220,7 +220,6 @@ pub const OpenAIProvider = struct {
         // receiveHead → FirstByteTimeout); body silence is bounded by the
         // 180s idle watchdog — bumped per chunk below, so a stream that
         // keeps sending never hits it, however long the turn runs.
-        var first_byte_seen = false;
         var received_bytes: u64 = 0;
         // 按协商到的编码解压（TODO P51 续）：客户端默认声明接受 gzip，会给
         // 流式响应加压缩的网关此前交出的是压缩字节——SSE 一条都解析不出来。
@@ -246,7 +245,6 @@ pub const OpenAIProvider = struct {
             // surfaces as EscCancelled — the same cancel/recall path an
             // in-stream Esc takes — instead of a dead terminal until the
             // 180s watchdog. Interactive streams only (opts.esc_interrupt).
-            first_byte_seen = true; // buffered or just-read data exists
             wd.firstByte(); // data exists: lift TTFT, push the idle deadline
             // Incremental read: take whatever is buffered right now (at least
             // one byte) instead of waiting for the 4 KiB buffer to fill —

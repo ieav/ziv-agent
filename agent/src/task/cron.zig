@@ -43,12 +43,11 @@ pub const CronScheduler = struct {
 
     const Self = @This();
 
-    // π/φ/e-based intervals (in ms)
-    pub const REFLECTION_INTERVAL: u64 = @intFromFloat(math.constants.PI * 24.0 * 60.0 * 60.0 * 1000.0); // π×24h ≈ 3.14 d
-    pub const KNOWLEDGE_UPDATE_INTERVAL: u64 = @intFromFloat(math.constants.PHI * 60.0 * 60.0 * 1000.0); // ~37.1 min
+    // π/φ/e-based intervals (in ms)。2026-12-29 P65 A5：REFLECTION / KNOWLEDGE_UPDATE /
+    // RESOURCE_MONITOR 三个常量随对应功能删除（反思并入提取、知识更新器从未实现、
+    // 监控线程并入 health_check）。
     pub const MEMORY_DECAY_INTERVAL: u64 = @intFromFloat(math.constants.E * 30.0 * 60.0 * 1000.0); // ~81.5 min
     pub const HEALTH_CHECK_INTERVAL: u64 = 60 * 1000; // 60s
-    pub const RESOURCE_MONITOR_INTERVAL: u64 = 30 * 1000; // 30s
 
     pub fn init(allocator: std.mem.Allocator) Self {
         return .{
@@ -211,10 +210,8 @@ pub const CronScheduler = struct {
 };
 
 test "CronScheduler intervals" {
-    // Verify π/φ/e-based intervals are reasonable
-    try std.testing.expect(CronScheduler.REFLECTION_INTERVAL > 3 * 24 * 60 * 60 * 1000); // > 3 days
-    try std.testing.expect(CronScheduler.REFLECTION_INTERVAL < 4 * 24 * 60 * 60 * 1000); // < 4 days
-    try std.testing.expect(CronScheduler.KNOWLEDGE_UPDATE_INTERVAL > 35 * 60 * 1000);
+    // Verify the e-based interval is reasonable（REFLECTION / KNOWLEDGE_UPDATE 随对应
+    // 功能删除，2026-12-29 P65 A5）
     try std.testing.expect(CronScheduler.MEMORY_DECAY_INTERVAL > 80 * 60 * 1000);
 }
 

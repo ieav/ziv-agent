@@ -17,22 +17,6 @@ pub fn expDecay(initial: f64, lambda: f64, t: f64) f64 {
     return initial * @exp(-lambda * t);
 }
 
-/// Logistic capacity: computes effective capacity under pressure.
-/// As `current` approaches `max`, growth naturally saturates.
-/// growth_rate controls how sharply saturation kicks in.
-pub fn logisticCap(current: f64, max: f64, growth_rate: f64) f64 {
-    const ratio = if (max > 0) current / max else 0;
-    const pressure = growth_rate * (ratio - 0.5) * 6.0;
-    return max * sigmoid(pressure);
-}
-
-/// Exploration epsilon with exponential decay:
-/// ε(t) = ε_min + (ε_0 - ε_min) × e^(-rate × t)
-/// Starts at ε_0, decays toward ε_min.
-pub fn explorationEpsilon(eps_min: f64, eps_0: f64, rate: f64, step: u64) f64 {
-    return eps_min + (eps_0 - eps_min) * @exp(-rate * @as(f64, @floatFromInt(step)));
-}
-
 /// Retry delay with exponential backoff using e base:
 /// delay = min(base × e^(attempt × ln(2)), max_delay)
 /// Equivalent to base × 2^attempt but smoother derivation.
@@ -72,23 +56,6 @@ test "expDecay" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.5), half_life, 1e-10);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), expDecay(1.0, 0, 100), 1e-10);
     try std.testing.expect(expDecay(1.0, 1.0, 10) < 0.001);
-}
-
-test "logisticCap saturates" {
-    const cap = logisticCap(0, 100, 2.0);
-    try std.testing.expect(cap > 0);
-    // Near max: growth should plateau
-    const near_max = logisticCap(99, 100, 2.0);
-    const at_max = logisticCap(100, 100, 2.0);
-    try std.testing.expect(near_max < 100);
-    try std.testing.expect(at_max < 100);
-}
-
-test "explorationEpsilon decays" {
-    const eps = explorationEpsilon(0.01, 1.0, 0.1, 0);
-    try std.testing.expectApproxEqAbs(@as(f64, 1.0), eps, 1e-10);
-    const eps_late = explorationEpsilon(0.01, 1.0, 0.1, 100);
-    try std.testing.expectApproxEqAbs(@as(f64, 0.01), eps_late, 0.01);
 }
 
 test "retryDelay" {

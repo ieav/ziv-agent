@@ -195,11 +195,6 @@ pub const FileHistoryState = struct {
         }
     }
 
-    /// Get diff stats for a snapshot.
-    pub fn getDiffStats(_: *Self, _: [16]u8) DiffStats {
-        return .{ .additions = 0, .deletions = 0, .files_changed = 0 };
-    }
-
     /// Restore all files from a snapshot by index.
     /// Returns lists of restored (from backup) and deleted (were new) file paths.
     /// Caller owns the returned slices.
@@ -295,12 +290,6 @@ pub const FileHistoryState = struct {
         }
         return null;
     }
-};
-
-pub const DiffStats = struct {
-    additions: usize,
-    deletions: usize,
-    files_changed: usize,
 };
 
 // ── tests ──────────────────────────────────────────────────────────────

@@ -53,7 +53,6 @@ pub fn checkApiRate(ctx: *rules.RuntimeContext) rules.CheckResult {
             },
         },
     };
-    // Ratio path removed; api_calls_last_minute/api_rate_limit stay in
     // RuntimeContext for potential future use but no rule consumes them.
 }
 
@@ -183,9 +182,6 @@ test "checkContextOverflow triggers at φ threshold" {
     var ctx: rules.RuntimeContext = .{
         .memory_used_bytes = 0,
         .memory_limit_bytes = 0,
-        .memory_entry_count = 0,
-        .api_calls_last_minute = 0,
-        .api_rate_limit = 0,
         .db_integrity_ok = true,
         .current_tokens = 7000,
         .max_tokens = 10000,
@@ -207,9 +203,6 @@ test "checkContextOverflow passes below φ threshold" {
     var ctx: rules.RuntimeContext = .{
         .memory_used_bytes = 0,
         .memory_limit_bytes = 0,
-        .memory_entry_count = 0,
-        .api_calls_last_minute = 0,
-        .api_rate_limit = 0,
         .db_integrity_ok = true,
         .current_tokens = 5000,
         .max_tokens = 10000,
@@ -230,9 +223,6 @@ test "checkApiRate is evidence-based: no 429s, no warning — call volume alone 
     var ctx = rules.RuntimeContext{
         .memory_used_bytes = 0,
         .memory_limit_bytes = 1,
-        .memory_entry_count = 0,
-        .api_calls_last_minute = 50,
-        .api_rate_limit = 60,
         .api_rate_limited_count = 0,
         .db_integrity_ok = true,
         .current_tokens = 0,
@@ -250,9 +240,6 @@ test "checkApiRate warns on real 429s" {
     var ctx = rules.RuntimeContext{
         .memory_used_bytes = 0,
         .memory_limit_bytes = 1,
-        .memory_entry_count = 0,
-        .api_calls_last_minute = 1,
-        .api_rate_limit = 60,
         .api_rate_limited_count = 2,
         .db_integrity_ok = true,
         .current_tokens = 0,

@@ -11,13 +11,6 @@ const menu = @import("../util/menu.zig");
 
 pub const MAX_AUTO_RETRIES: u8 = 2;
 
-pub const RecoveryChoice = enum {
-    retry,
-    compact_retry,
-    switch_model,
-    ignore,
-};
-
 pub const Backoff = struct {
     ms: u32,
     /// Human label for the retry notice (e.g. "429 限流").
@@ -73,47 +66,6 @@ pub fn backoffPlanFor(err: anyerror, auto_fix_on: bool, retries_used: u8, accoun
     return backoffPlan(err, auto_fix_on, retries_used);
 }
 
-/// Errors where the selector makes no sense: the user cancelled on
-/// purpose, or nothing can be retried (nothing sent).
-///
-/// DEAD CODE NOTICE (2026-11-13): selectorEligible/offerMenu lost their
-/// last production caller in 238b204 (the error surface became one red
-/// label + Esc takeback). Kept for the day a recovery UI returns — with
-/// ONE contract change to respect: if re-wired MID-TURN, menu.select's
-/// modalExit no longer re-arms the turn's live region, so regionStatus
-/// no-ops for the rest of the turn (status row vanishes). Re-arm
-/// explicitly (regionBegin) after a mid-turn menu, the way
-/// turn/ask.zig's gates do.
-pub fn selectorEligible(err: anyerror) bool {
-    return switch (err) {
-        // EscCancelled: the user stopped this on purpose; MissingApiKey:
-        // a config problem no retry/model choice fixes mid-turn. TTFT
-        // give-ups DO offer the selector (2026-11-07): a sustained
-        // no-first-byte outage is exactly when 换模型 matters.
-        error.EscCancelled, error.MissingApiKey => false,
-        else => true,
-    };
-}
-
-/// Arrow-key selector over the four recovery moves. Esc/q → null (treated
-/// as ignore by the caller). Single-key reads — safe under the session-raw
-/// terminal (same contract as /resume's picker).
-pub fn offerMenu(w: *std.Io.Writer, r: *std.Io.Reader, file_writer: *std.Io.File.Writer) ?RecoveryChoice {
-    const items = [_][]const u8{
-        "重试本回合",
-        "压缩历史后重试（φ 截断 + 工具结果瘦身）",
-        "换模型（选择器）",
-        "忽略 — 结束本回合，输入区预填「继续」",
-    };
-    const picked = (menu.select(w, r, file_writer, "如何处理这个错误？", &items, 0) catch null) orelse return null;
-    return switch (picked) {
-        0 => .retry,
-        1 => .compact_retry,
-        2 => .switch_model,
-        else => .ignore,
-    };
-}
-
 // ── tests ────────────────────────────────────────────────────────────
 
 test "backoffPlan: transient errors back off exponentially, others don't" {
@@ -138,15 +90,6 @@ test "backoffPlan: transient errors back off exponentially, others don't" {
     try std.testing.expect(backoffPlan(error.GatewayOverloaded, false, 0) == null);
     // 500 不是瞬时错误：不重试。
     try std.testing.expect(backoffPlan(error.ServerError, true, 0) == null);
-}
-
-test "selectorEligible excludes deliberate cancels and config problems" {
-    try std.testing.expect(!selectorEligible(error.EscCancelled));
-    try std.testing.expect(!selectorEligible(error.MissingApiKey));
-    try std.testing.expect(selectorEligible(error.RateLimit));
-    try std.testing.expect(selectorEligible(error.NetworkTimeout));
-    // TTFT give-up now reaches the selector (sustained-outage 换模型 path).
-    try std.testing.expect(selectorEligible(error.FirstByteTimeout));
 }
 
 test "backoff ladder: quota 429 keeps 1s/2s, account concurrency waits it out" {

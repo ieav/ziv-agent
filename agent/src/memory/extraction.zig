@@ -515,41 +515,6 @@ pub const ExtractionEngine = struct {
         return &.{};
     }
 
-    /// Condense extracted facts using φ ratio.
-    /// Keeps only the top 61.8% most important facts.
-    pub fn condense(self: *Self) usize {
-        const target = math.condensationTarget(self.extracted_facts.items.len);
-        if (target >= self.extracted_facts.items.len) return 0;
-
-        // Sort by importance (descending) - simple bubble sort for small arrays
-        const items = self.extracted_facts.items;
-        for (0..items.len) |i| {
-            for (i + 1..items.len) |j| {
-                if (items[j].importance > items[i].importance) {
-                    const tmp = items[i];
-                    items[i] = items[j];
-                    items[j] = tmp;
-                }
-            }
-        }
-
-        // Remove low-importance facts
-        const to_remove = self.extracted_facts.items.len - target;
-        var i: usize = self.extracted_facts.items.len - 1;
-        var count: usize = 0;
-        while (count < to_remove and i > 0) : ({
-            i -= 1;
-            count += 1;
-        }) {
-            self.allocator.free(self.extracted_facts.items[i].content);
-            _ = self.extracted_facts.pop();
-        }
-        return to_remove;
-    }
-
-    pub fn factCount(self: *const Self) usize {
-        return self.extracted_facts.items.len;
-    }
 };
 
 test "ExtractionEngine detects preferences" {
@@ -731,26 +696,4 @@ test "session rules: directive sentences are picked, descriptions / deferrals / 
     try std.testing.expectEqual(@as(usize, 6), n); // 六句六条：调用方给的位置够就都收
     var four: [MAX_SESSION_RULES][]const u8 = undefined;
     try std.testing.expectEqual(MAX_SESSION_RULES, sessionRuleSentences("不要动 a。不要动 b。不要动 c。不要动 d。不要动 e。", &four));
-}
-
-test "ExtractionEngine condense with φ ratio" {
-    var engine = ExtractionEngine.init(std.testing.allocator);
-    defer engine.deinit();
-
-    // Add 10 facts
-    for (0..10) |i| {
-        const content = try std.testing.allocator.print("fact {d}", .{i});
-        defer std.testing.allocator.free(content);
-        try engine.extracted_facts.append(std.testing.allocator, .{
-            .content = try std.testing.allocator.dupe(u8, content),
-            .fact_type = .technical_fact,
-            .importance = @as(f64, @floatFromInt(i)) / 10.0,
-        });
-    }
-
-    try std.testing.expectEqual(@as(usize, 10), engine.factCount());
-    const removed = engine.condense();
-    // 10 × 0.618 ≈ 6.18, round = 6, so remove ~4
-    try std.testing.expect(removed > 0);
-    try std.testing.expect(engine.factCount() == math.condensationTarget(10));
 }

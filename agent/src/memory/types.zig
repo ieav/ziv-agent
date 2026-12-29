@@ -42,9 +42,3 @@ pub const MemoryEntry = struct {
         return std.mem.startsWith(u8, self.description, SUPERSEDED_PREFIX);
     }
 };
-
-pub const MemoryTier = enum {
-    working, // In-memory LRU, current session
-    episodic, // SQLite, past interaction history
-    semantic, // Knowledge graph, extracted facts
-};

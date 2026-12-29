@@ -108,45 +108,6 @@ fn strWidth(s: []const u8) usize {
 const ECHO_CAP_LINES: usize = MAX_VIEW_ROWS;
 const ECHO_CAP_BYTES: usize = 8192;
 
-/// Re-render the committed input in the history color so the user's sent
-/// message stays visible in the transcript (the typed block is erased on
-/// submit — this echo IS what remains of it). Multi-line and wrapped
-/// content echoes in full: it is one-shot output that is never cleared
-/// again, so terminal wrapping is harmless here. Only huge inputs are
-/// capped at ECHO_CAP_LINES / ECHO_CAP_BYTES with a "… 另有 N 行" marker.
-fn renderCommitted(w: *std.Io.Writer, prompt: []const u8, line: []const u8) !void {
-    if (line.len == 0) {
-        try w.writeAll("\n");
-        return;
-    }
-    const total_lines = std.mem.count(u8, line, "\n") + 1;
-    var body = line;
-    if (body.len > ECHO_CAP_BYTES) {
-        var cut = ECHO_CAP_BYTES;
-        while (cut > 0 and (body[cut] & 0xC0) == 0x80) cut -= 1; // char boundary
-        body = body[0..cut];
-    }
-    try w.writeAll("\r\x1b[2K");
-    try w.writeAll(prompt);
-    try w.writeAll("\x1b[1;35m");
-    var rest = body;
-    var shown: usize = 0;
-    while (rest.len > 0 and shown < ECHO_CAP_LINES) {
-        const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-        if (shown > 0) try w.writeAll("\n");
-        try w.writeAll(rest[0..nl]);
-        shown += 1;
-        rest = if (nl < rest.len) rest[nl + 1 ..] else rest[nl..];
-    }
-    try w.writeAll("\x1b[0m");
-    if (total_lines > shown or line.len > body.len) {
-        var hidden = total_lines -| shown;
-        if (line.len > body.len and hidden == 0) hidden = 1; // byte-cut mid-line
-        try w.print("\n\x1b[2m… 另有 {d} 行\x1b[0m", .{hidden});
-    }
-    try w.writeAll("\n");
-}
-
 /// Terminal width for callers outside the editor (the stream line
 /// buffer's soft-wrap flush points).
 pub fn currentTermWidth() usize {
@@ -198,59 +159,6 @@ test "strWidth skips CSI sequences; stripCsi removes them (prompt % in red, 2026
     // 目标太短：截断在字符边界，不越界。
     var tiny: [6]u8 = undefined;
     try std.testing.expectEqualStrings("ziv (g", stripCsi(&tiny, hot));
-}
-
-test "committed input echoes in full: magenta, multi-line, capped pastes" {
-    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw.deinit();
-    try renderCommitted(&aw.writer, "> ", "hello");
-    const out = aw.written();
-    try std.testing.expect(std.mem.indexOf(u8, out, "\x1b[2K") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "> \x1b[1;35mhello\x1b[0m\n") != null);
-
-    var aw_cjk: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw_cjk.deinit();
-    try renderCommitted(&aw_cjk.writer, "> ", "今天几号");
-    try std.testing.expect(std.mem.indexOf(u8, aw_cjk.written(), "\x1b[1;35m今天几号\x1b[0m\n") != null);
-
-    // Empty submit: nothing to show, bare newline as before.
-    var aw3: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw3.deinit();
-    try renderCommitted(&aw3.writer, "> ", "");
-    try std.testing.expectEqualStrings("\n", aw3.written());
-
-    // Multi-line echoes EVERY line (the typed block was erased on submit —
-    // this echo is the only trace of the sent message).
-    var aw4: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw4.deinit();
-    try renderCommitted(&aw4.writer, "> ", "a\nb");
-    try std.testing.expect(std.mem.indexOf(u8, aw4.written(), "> \x1b[1;35ma\nb\x1b[0m\n") != null);
-
-    // Past the line cap: first ECHO_CAP_LINES lines + a dim "more" marker.
-    var aw5: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw5.deinit();
-    var big: std.ArrayList(u8) = .empty;
-    defer big.deinit(std.testing.allocator);
-    for (0..20) |i| {
-        if (i > 0) try big.append(std.testing.allocator, '\n');
-        var lb: [10]u8 = undefined;
-        const ls = try std.mem.print(&lb, "line{d}", .{i + 1});
-        try big.appendSlice(std.testing.allocator, ls);
-    }
-    try renderCommitted(&aw5.writer, "> ", big.items);
-    const out5 = aw5.written();
-    try std.testing.expect(std.mem.indexOf(u8, out5, "line16") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out5, "line17") == null); // hidden
-    try std.testing.expect(std.mem.indexOf(u8, out5, "… 另有 4 行") != null);
-
-    // Past the byte cap: cut at a char boundary, marker shows hidden lines.
-    var aw6: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer aw6.deinit();
-    var huge_buf: [10000]u8 = undefined;
-    var hl: usize = 0;
-    while (hl + 3 <= huge_buf.len) : (hl += 3) @memcpy(huge_buf[hl..][0..3], "中");
-    try renderCommitted(&aw6.writer, "> ", huge_buf[0..hl]);
-    try std.testing.expect(std.mem.indexOf(u8, aw6.written(), "… 另有 ") != null);
 }
 
 /// Step back one UTF-8 character from pos.
@@ -377,25 +285,6 @@ fn lineOf(buf: []const u8, pos: usize) LineSpan {
     var e = s;
     while (e < buf.len and buf[e] != '\n') e += 1;
     return .{ .start = s, .end = e };
-}
-
-/// Move one display line up (-1) or down (+1), keeping the byte column and
-/// clamping to the target line's end. Null when already on the first/last
-/// line (the caller falls back to history navigation — Claude-Code style).
-fn moveVertically(buf: []const u8, pos: usize, dir: i8) ?usize {
-    const cur = lineOf(buf, pos);
-    const col = pos - cur.start;
-    if (dir < 0) {
-        if (cur.start == 0) return null;
-        const prev = lineOf(buf, cur.start - 1);
-        const np = prev.start + @min(col, prev.end - prev.start);
-        return snapBack(buf, np);
-    } else {
-        if (cur.end >= buf.len) return null;
-        const next = lineOf(buf, cur.end + 1);
-        const np = next.start + @min(col, next.end - next.start);
-        return snapBack(buf, np);
-    }
 }
 
 /// ── Paste-fold (Claude-Code-style pills) ─────────────────────────────
@@ -589,35 +478,6 @@ fn ctrlLetterByte(seq: []const u8) ?u8 {
     return @intCast(code - 96);
 }
 
-fn pillInRow(span: []const u8) ?u8 {
-    var i: usize = 0;
-    while (i + 2 < span.len) : (i += 1) {
-        if (span[i] == 0 and span[i + 1] >= '0' and span[i + 1] < '0' + PASTE_SLOTS and span[i + 2] == 0) {
-            return span[i + 1] - '0';
-        }
-    }
-    return null;
-}
-
-fn dumpPastePill(slot: u8, w: ?*std.Io.Writer) void {
-    const ww = w orelse return;
-    const ed = live_ed orelse return;
-    const p = ed.pastes[slot] orelse return;
-    var hb: [96]u8 = undefined;
-    const head = std.mem.print(&hb, "\x1b[2m—— 展开折叠粘贴 #{d}（{d} 行，提交时仍作为一条消息）——\x1b[0m", .{ slot + 1, p.lines }) catch "";
-    if (head.len > 0) regionPrintLine(ww, head);
-    var rest = p.data;
-    var shown: usize = 0;
-    while (rest.len > 0 and shown < 50) : (shown += 1) {
-        const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-        var lb: [4096]u8 = undefined;
-        const line = std.mem.print(&lb, "{s}", .{rest[0..nl]}) catch break;
-        regionPrintLine(ww, line);
-        rest = if (nl < rest.len) rest[nl + 1 ..] else "";
-    }
-    regionPrintLine(ww, "");
-}
-
 /// Classify a CSI sequence body (without ESC [ — e.g. "A", "3~", "13;2u",
 /// "200~"). Unknown sequences resolve to .ignore instead of leaking their
 /// parameter bytes into the buffer as text.
@@ -773,8 +633,6 @@ pub var pending_status_len: usize = 0;
 pub var pending_prompt_buf: [192]u8 = undefined;
 pub var pending_prompt_len: usize = 0;
 /// The drawn region occupies TWO screen rows (status on top, input below).
-pub var pending_status_shown: bool = false;
-
 pub fn regionPromptSet(s: []const u8) void {
     const n = @min(s.len, pending_prompt_buf.len);
     @memcpy(pending_prompt_buf[0..n], s[0..n]);
@@ -1501,7 +1359,6 @@ fn regionApply(w: *std.Io.Writer) void {
     }
     writeEditorBlock(w);
     pending_shown = true;
-    pending_status_shown = true;
 }
 
 /// Display-cell location of the caret: row index + column, computed by
@@ -1940,7 +1797,6 @@ fn regionEndLocked(w: *std.Io.Writer) void {
     }
     std.Io.Writer.writeAll(w, "\x1b[r\x1b8") catch {}; // reset bounds, back to flow
     pending_shown = false;
-    pending_status_shown = false;
     region_h = 0;
     last_block_rows = 0;
     pendingStatusSet("");
@@ -4525,17 +4381,11 @@ test "classifyCsi maps keys and keyboard protocols" {
     try std.testing.expect(classifyCsi("I") == .ignore);
 }
 
-test "lineOf and moveVertically navigate multi-line buffers" {
+test "lineOf spans multi-line buffers" {
     const buf = "ab\ncdef\nghi";
     // Cursor at end of "cdef" (pos 7): line span is 3..7.
     try std.testing.expectEqual(LineSpan{ .start = 3, .end = 7 }, lineOf(buf, 7));
-    // Up keeps the column, clamped to the shorter line above.
-    try std.testing.expectEqual(@as(usize, 2), moveVertically(buf, 7, -1).?); // col 4 -> clamp 2
-    // Down from "ab" col 2 -> same column on "cdef" (pos 5, after "cd").
-    try std.testing.expectEqual(@as(usize, 5), moveVertically(buf, 2, 1).?);
-    // First line up / last line down: null (history fallback).
-    try std.testing.expect(moveVertically(buf, 1, -1) == null);
-    try std.testing.expect(moveVertically(buf, buf.len, 1) == null);
+    try std.testing.expectEqual(LineSpan{ .start = 0, .end = 2 }, lineOf(buf, 1));
 }
 
 test "pasteNormalize converts CRLF and lone CR to LF" {
@@ -4880,7 +4730,6 @@ fn resetPendingState() void {
     live_spool_len = 0;
     paste_active = false;
     pending_shown = false;
-    pending_status_shown = false;
     rule_dir_len = 0;
     queued_count = 0;
     queued_read = 0;

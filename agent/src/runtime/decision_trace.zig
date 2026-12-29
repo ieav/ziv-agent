@@ -81,28 +81,6 @@ pub const DecisionTrace = struct {
         return self.steps.items;
     }
 
-    pub fn getStepByPhase(self: *const Self, phase: DecisionPhase) ?*const DecisionStep {
-        for (self.steps.items) |*step| {
-            if (step.phase == phase) return step;
-        }
-        return null;
-    }
-
-    /// Find all steps with confidence below the golden ratio threshold.
-    /// Returns indices into `getSteps()` — the old version returned copies
-    /// of steps (each owning duped strings) that no caller ever freed.
-    pub fn findWeakSteps(self: *const Self, threshold: f64) []const usize {
-        var result = std.ArrayList(usize).empty;
-        defer result.deinit(self.allocator);
-        for (self.steps.items, 0..) |step, i| {
-            if (step.confidence < threshold) {
-                result.append(self.allocator, i) catch break;
-            }
-        }
-        if (result.items.len == 0) return &.{};
-        return self.allocator.dupe(usize, result.items) catch &.{};
-    }
-
     /// Total duration of the decision chain.
     pub fn totalDurationMs(self: *const Self) i64 {
         if (self.completed_at) |end| {

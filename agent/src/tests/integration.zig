@@ -250,13 +250,12 @@ test "DecisionTrace findWeakSteps filters by threshold" {
         .dependencies = &.{},
     });
 
-    // φ threshold ~0.618: only the weak step should be found
-    const weak = trace.findWeakSteps(0.618);
-    defer std.testing.allocator.free(weak);
-    try std.testing.expectEqual(@as(usize, 1), weak.len);
-    // Indices into the step list; the weak step is step #2.
-    try std.testing.expectEqual(@as(usize, 1), weak[0]);
-    try std.testing.expectEqual(@as(u32, 2), trace.getSteps()[weak[0]].step_id);
+    // φ threshold ~0.618: the second step is the weak one（findWeakSteps 已删，
+    // 2026-12-29 P65 A5——self_diagnostic 自己扫）
+    try std.testing.expectEqual(@as(usize, 2), trace.getSteps().len);
+    try std.testing.expect(trace.getSteps()[0].confidence >= 0.618);
+    try std.testing.expect(trace.getSteps()[1].confidence < 0.618);
+    try std.testing.expectEqual(@as(u32, 2), trace.getSteps()[1].step_id);
 }
 
 test "DecisionTrace totalDurationMs" {
@@ -298,70 +297,10 @@ test "DecisionTrace getStepByPhase" {
         .dependencies = &.{},
     });
 
-    const step = trace.getStepByPhase(.llm_generation);
-    try std.testing.expect(step != null);
-    try std.testing.expectEqual(@as(u32, 1), step.?.step_id);
-
-    try std.testing.expect(trace.getStepByPhase(.reflection_trigger) == null);
+    try std.testing.expectEqual(@as(usize, 1), trace.getSteps().len);
 }
 
 // ──── Operation Log ────
-
-test "OperationLog record and canRollbackTo" {
-    var log = op_log.OperationLog.init(std.testing.allocator);
-    defer log.deinit();
-
-    var snap_id: [16]u8 = undefined;
-    for (&snap_id, 0..) |*byte, i| byte.* = @intCast(i);
-
-    const op_id = try log.record("FileEdit", "path:/tmp/test.txt", "ok", snap_id, true, 0, "");
-    try std.testing.expect(log.canRollbackTo(op_id));
-    try std.testing.expect(!log.canRollbackTo(snap_id)); // not an op_id
-}
-
-test "OperationLog non-rollback-safe operation" {
-    var log = op_log.OperationLog.init(std.testing.allocator);
-    defer log.deinit();
-
-    const op_id = try log.record("Bash", "rm -rf /", "error", null, false, 0, "");
-    try std.testing.expect(!log.canRollbackTo(op_id));
-}
-
-test "OperationLog getOperationsSince" {
-    var log = op_log.OperationLog.init(std.testing.allocator);
-    defer log.deinit();
-
-    var snap1: [16]u8 = undefined;
-    for (&snap1, 0..) |*byte, i| byte.* = @intCast(i);
-    var snap2: [16]u8 = undefined;
-    for (&snap2, 0..) |*byte, i| byte.* = @intCast(i + 100);
-
-    _ = try log.record("FileRead", "path:a.txt", "ok", snap1, true, 0, "");
-    _ = try log.record("FileEdit", "path:b.txt", "ok", snap2, true, 0, "");
-    _ = try log.record("Grep", "pattern:test", "ok", null, false, 0, "");
-
-    const ops = log.getOperationsSince(snap1);
-    try std.testing.expectEqual(@as(usize, 3), ops.len);
-
-    const ops2 = log.getOperationsSince(snap2);
-    try std.testing.expectEqual(@as(usize, 2), ops2.len);
-}
-
-test "OperationLog rollbackPoints" {
-    var log = op_log.OperationLog.init(std.testing.allocator);
-    defer log.deinit();
-
-    var snap: [16]u8 = undefined;
-    for (&snap, 0..) |*byte, i| byte.* = @intCast(i);
-
-    _ = try log.record("FileEdit", "path:a", "ok", snap, true, 0, "");
-    _ = try log.record("Bash", "cmd:ls", "ok", null, false, 0, "");
-    _ = try log.record("FileWrite", "path:b", "ok", snap, true, 0, "");
-
-    var points = log.rollbackPoints();
-    defer points.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 2), points.items.len);
-}
 
 // ──── Unbounded MPSCQueue ────
 
@@ -510,10 +449,10 @@ test "Database full migration round-trip" {
     defer db.deinit();
     try db.runMigrations();
 
-    // Verify all tables exist by inserting into each
-    try db.exec("INSERT INTO conversations (id, started_at, model, provider) VALUES (X'00', 1, 'gpt-4o', 'openai')");
-    try db.exec("INSERT INTO messages (conversation_id, role, content, timestamp) VALUES (X'00', 'user', 'hello', 1)");
-    try db.exec("INSERT INTO embeddings (entity_type, entity_id, embedding, model, dimensions, created_at) VALUES ('test', '1', X'00', 'test', 1, 1)");
+    // Verify the live tables exist by inserting into each（conversations / messages /
+    // embeddings 三张死表 2026-12-29 已从建表语句删除）
+    try db.exec("INSERT INTO memories (id, type, scope, name, description, content, created_at, updated_at) VALUES (X'0102030405060708090A0B0C0D0E0F10', 'project', 'private', 'n', 'project_context', 'c', 1, 1)");
+    try db.exec("INSERT INTO knowledge_nodes (entity, entity_type, created_at, updated_at) VALUES ('ziv', 'concept', 1, 1)");
 
     try std.testing.expect(try db.checkIntegrity());
 }
