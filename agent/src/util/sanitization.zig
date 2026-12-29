@@ -32,6 +32,17 @@ pub fn isProtectedPath(path: []const u8) bool {
     return false;
 }
 
+/// 受保护路径的**根本身**（`/etc`、`/usr`，不带尾斜杠）：`rm -rf /etc` 与
+/// `rm -rf /etc/x` 一样该问（2026-12-29，P65 #3）。isProtectedPath 是
+/// startsWith 带尾斜杠的前缀表，裸根名永远命不中。
+pub fn isProtectedRoot(path: []const u8) bool {
+    const roots = [_][]const u8{ "/etc", "/usr", "/bin", "/sbin", "/System" };
+    for (roots) |r| {
+        if (std.mem.eql(u8, path, r)) return true;
+    }
+    return false;
+}
+
 /// Check if a path is within a project's .git directory.
 pub fn isGitPath(path: []const u8) bool {
     // 2026-12-14：不带前导斜杠的相对路径（`.git/hooks/pre-commit`）也算——

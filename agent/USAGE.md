@@ -334,14 +334,14 @@ Ziv 内置 6 种授权执行模式，通过 `/mode` 命令切换：带参直切�
 | **Auto** | `ziv[auto]>` | 分类器自动决定：只读自动允许、**破坏性命令两步口径**（2026-12-15：第一次直接拒，不问分类器也不弹窗，回给模型的话说明「用户明确要的话原样重发一次」；模型把**同一条命令原样**再发 → 弹确认由你点头才执行；点头过的这一条本会话内不再问，`/clear` 归零；换个写法算新的第一次。无头场景没有第二步，恒拒）、**非破坏性写操作交 LLM 分类**，判定按 (工具+入参) 缓存。**分类器调用失败时转去问你**（网关出错、回复没有正文、答非所问——交互会话弹确认；`ziv -p` 这类无头场景没有分类器可用或分类器失败即拒绝；2026-12-14 起，此前是静默放行，`turn/ask.zig` 里那句「失败就问」挂在不可达分支上）。deny / ask 规则仍然优先（ask 规则的那一问必须由你来答，auto 模式也不交给分类器）。分类模型的答复必须以 `ALLOW` 或 `BLOCK: 理由` 开头，其余（包括 `NOT ALLOWED` 这种否定句、答非所问）一律按"分类器失败"处理 |
 
 权限管道 6 步检查：
-1. **Deny rules** — 全局拒绝规则
-2. **Ask rules** — 必须确认的规则（bypass-immune）
+1. **Deny rules** — 全局拒绝规则（2026-12-29 起对包装形态也生效：`Bash(rm *)` 拦得住 `sudo rm`、`env FOO=1 rm`、`xargs rm`、`env -S "rm …"`；`Bash(git push*)` 拦得住 `git -C … push`；替换体 `$(sudo rm …)` 同样；**allow 规则仍按字面匹配**，不剥包装器）
+2. **Ask rules** — 必须确认的规则（bypass-immune；包装形态的剥法与 deny 同）
 3. **Tool check** — 工具自身权限检查
-4. **Safety paths** — 保护路径检测（`.git/`、`.claude/`、ziv 自己的 `.ziv/settings*.json`、系统文件；相对路径 `.git/hooks/x` 也算——2026-12-14 补齐）
+4. **Safety paths** — 保护路径检测（`.git/`、`.claude/`、ziv 自己的 `.ziv/settings*.json`、系统文件；相对路径 `.git/hooks/x` 也算——2026-12-14 补齐）。**Bash 命令按词查**（2026-12-29）：`rm -rf /etc/x`、`cp a /usr/local/bin/b`、`--prefix=/usr`、`> /etc/passwd` 都算，allow 规则罩不住；只读命令（`ls /etc`、`echo /etc/hosts`）不进这一步。代价：`cd /usr/local/src && make`、`python3 /usr/local/bin/x.py` 这类只是**提到**保护路径的命令在 default / accept_edits 下也会问一次（与 `.git/` 的子串检查同一口径——分不清读写就偏安全）
 5. **Mode behavior** — 当前模式行为
 6. **Allow rules** — 全局允许规则
 
-**bypass 不是免死金牌**：第 2/3/4 步在 bypass 之前执行且不受其豁免——配置了 `ask_rules`、命令/路径涉及保护位置、或工具自身判定需确认时，bypass 模式下依然会问。
+**bypass 不是免死金牌，但也不是万能拦网**：在 bypass 之前执行、且不受其豁免的是——skill 工具门、`deny_rules`、`ask_rules`（必须由你答）、带写权限的子代理派发询问、只读派发的限制。**保护路径（`/etc/`、`/usr/`、`.git/`、ziv 自己的 `settings*.json` 等）在 bypass 下不检查**（2026-11-09 裁定：bypass 的语义是用户显式放弃审批，硬编码守卫不越权）——要在 bypass 会话里拦住这些位置，请配 deny 规则。（2026-12-29 对账更正：此前这里写的是「保护位置在 bypass 下依然会问」，与 `auth_mode.zig` 自 2026-11-09 起的实现不符。）
 
 ### 图片输入（2026-12-16，TODO P63）
 

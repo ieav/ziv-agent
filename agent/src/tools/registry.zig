@@ -404,7 +404,8 @@ fn bashIsDestructive(input: std.json.Value) bool {
 }
 
 /// 按引号之外的 `;` `&` `|` 换行切段（`&&`、`||`、`|&` 都算一处分隔）。
-fn splitSegments(cmd: []const u8, out: [][]const u8) usize {
+/// pub（2026-12-29，P65 #3）：auth_mode 的保护路径词级检查复用它。
+pub fn splitSegments(cmd: []const u8, out: [][]const u8) usize {
     var n: usize = 0;
     var start: usize = 0;
     var quote: u8 = 0;
@@ -475,6 +476,10 @@ fn flagTakesValue(verb: []const u8, flag: []const u8) bool {
     if (std.mem.eql(u8, verb, "nice")) return std.mem.eql(u8, flag, "-n");
     if (std.mem.eql(u8, verb, "env")) return std.mem.eql(u8, flag, "-u") or std.mem.eql(u8, flag, "-C") or std.mem.eql(u8, flag, "-S");
     if (std.mem.eql(u8, verb, "watch")) return std.mem.eql(u8, flag, "-n") or std.mem.eql(u8, flag, "-e") or std.mem.eql(u8, flag, "-t");
+    // 2026-12-29 闭环审查补：`caffeinate -t 5 rm x` / `arch -arch arm64 rm x`
+    // 此前把值（5 / arm64）当成了动词。
+    if (std.mem.eql(u8, verb, "caffeinate")) return std.mem.eql(u8, flag, "-t") or std.mem.eql(u8, flag, "-w");
+    if (std.mem.eql(u8, verb, "arch")) return std.mem.eql(u8, flag, "-arch");
     return false;
 }
 
@@ -507,6 +512,108 @@ fn effectiveVerb(seg: []const u8) []const u8 {
         break;
     }
     return verb;
+}
+
+/// 一段命令**从真正执行的动词开始**的后半段——给 deny / ask 规则匹配用
+/// （2026-12-29，P65 #2）。`sudo -u root rm -rf x` → `rm -rf x`，
+/// `env FOO=1 rm x` → `rm x`；`git -C /repo push --force` → `git push --force`
+/// （剥掉全局选项、把子命令接到 `git ` 后面——用户规则写的是 `git push*`）。
+/// 此前 deny `rm *` 拦不住 `sudo rm`、deny `git push*` 拦不住 `git -C … push`：
+/// 破坏性判定（bashIsDestructive）会剥包装器，规则匹配侧不会——bypass 会话里
+/// deny 是唯一防线，这个缺口等于没有。剥不动 / buf 放不下时原样返回能给出的
+/// 最深形态——匹配侧只多做一次 glob，不会因此放宽。
+///
+/// 比 effectiveVerb 多认三种形态（闭环审查 2026-12-29 补）：`env -S "rm x"`
+/// （-S 的值是一整条命令，去引号后递归剥一层）、`timeout -k 5 10 rm x`
+/// （取值型选项与时长分开数）、`caffeinate -t 5 rm x`。
+pub fn effectiveCommand(seg: []const u8, buf: []u8) []const u8 {
+    return effectiveCommandDepth(seg, buf, 0);
+}
+
+/// `timeout` 的取值型选项：只有这几个后面跟一个独立值；`--signal=KILL` 这种
+/// 带等号的整体算一个选项。flagTakesValue 对 timeout 的任何选项都返回 true，
+/// 用它会把时长当成选项值。
+fn timeoutFlagTakesValue(flag: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, flag, '=') != null) return false;
+    return std.mem.eql(u8, flag, "-k") or std.mem.eql(u8, flag, "--kill-after") or
+        std.mem.eql(u8, flag, "-s") or std.mem.eql(u8, flag, "--signal");
+}
+
+fn effectiveCommandDepth(seg: []const u8, buf: []u8, depth: u8) []const u8 {
+    const seg_base = @intFromPtr(seg.ptr);
+    var it = std.mem.tokenizeAny(u8, seg, " \t");
+    var verb: []const u8 = "";
+    var verb_off: usize = 0;
+    var skip_value = false;
+    var need_duration = false; // verb 是 timeout：下一个非选项 token 是时长
+    while (it.next()) |tok| {
+        if (skip_value) {
+            skip_value = false;
+            continue;
+        }
+        if (verb.len == 0 or isWrapper(verb)) {
+            if (std.mem.indexOfScalar(u8, tok, '=') != null and tok[0] != '-') continue;
+            if (tok.len > 0 and tok[0] == '-') {
+                if (verb.len > 0) {
+                    if (std.mem.eql(u8, verb, "env") and std.mem.eql(u8, tok, "-S") and depth < 2) {
+                        // -S 的值：下一个 token 起的原文，带引号取到闭引号，否则到空白
+                        const tok_end = @intFromPtr(tok.ptr) - seg_base + tok.len;
+                        const rest = std.mem.trimStart(u8, seg[tok_end..], " \t");
+                        if (rest.len > 0) {
+                            const inner = if (rest[0] == '"' or rest[0] == '\'') blk: {
+                                const close = std.mem.indexOfScalarPos(u8, rest, 1, rest[0]) orelse rest.len;
+                                break :blk rest[1..close];
+                            } else blk: {
+                                const sp = std.mem.indexOfAny(u8, rest, " \t") orelse rest.len;
+                                break :blk rest[0..sp];
+                            };
+                            if (inner.len > 0) return effectiveCommandDepth(inner, buf, depth + 1);
+                        }
+                    } else if (std.mem.eql(u8, verb, "timeout")) {
+                        if (timeoutFlagTakesValue(tok)) skip_value = true;
+                    } else if (flagTakesValue(verb, tok)) {
+                        skip_value = true;
+                    }
+                }
+                continue;
+            }
+            if (need_duration) {
+                need_duration = false;
+                continue;
+            }
+            verb = tok;
+            verb_off = @intFromPtr(tok.ptr) - seg_base;
+            if (std.mem.eql(u8, verb, "timeout")) need_duration = true;
+            continue;
+        }
+        break;
+    }
+    if (verb.len == 0) return seg;
+    const eff = seg[verb_off..];
+    if (!std.mem.eql(u8, verb, "git")) return eff;
+
+    // git：全局选项与 gitSegmentDestructive 同一张表（`--git-dir=/x` 这种带等号
+    // 的整体算一个选项，不触发跳值）。
+    var git_it = std.mem.tokenizeAny(u8, eff, " \t");
+    _ = git_it.next(); // "git"
+    var skip_next = false;
+    while (git_it.next()) |tok| {
+        if (skip_next) {
+            skip_next = false;
+            continue;
+        }
+        if (tok.len > 0 and tok[0] == '-') {
+            if (std.mem.eql(u8, tok, "-C") or std.mem.eql(u8, tok, "-c") or
+                std.mem.eql(u8, tok, "--git-dir") or std.mem.eql(u8, tok, "--work-tree")) skip_next = true;
+            continue;
+        }
+        const rest = eff[@intFromPtr(tok.ptr) - @intFromPtr(eff.ptr) ..];
+        if (rest.len + 4 > buf.len) return eff;
+        @memcpy(buf[0..4], "git ");
+        @memcpy(buf[4 .. 4 + rest.len], rest);
+        return buf[0 .. 4 + rest.len];
+    }
+    return eff;
 }
 
 /// `verb` 这一段里（去掉包装器之后）有没有出现 `names` 里的词。

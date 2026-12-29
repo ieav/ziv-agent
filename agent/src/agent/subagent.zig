@@ -737,17 +737,20 @@ test "foldStaleResults keeps a head of each folded output and stays idempotent (
 /// 的兄弟块入史（2026-12-16，TODO P63）。
 fn executeWhitelistedFull(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) !registry.ToolResult {
     const alloc = cfg.alloc;
+    // 以下几种"没执行"的结果一律 is_error=true（2026-12-29，P65 #9 顺带）：
+    // REPL 批次里的拒绝本来就是错误结果，子代理路径此前一律不标——模型（Claude
+    // 线格式的 is_error、effort 的"工具结果有报错→升档"）看到的是一次成功。
     if (!toolAllowed(tu.name)) {
-        return registry.ToolResult{ .output = try alloc.dupe(u8, "tool not available to subagents") };
+        return registry.ToolResult{ .output = try alloc.dupe(u8, "tool not available to subagents"), .is_error = true };
     }
     // 执行时复核派发的 `tools` 白名单（2026-12-15）：此前白名单只过滤了发给
     // 模型的工具声明——模型（或 fork 继承来的上下文）照样能报出一个名单外的
     // 工具名，这里不看名单就执行了。
     if (!toolVisible(tu.name, cfg.allowed_tools)) {
-        return registry.ToolResult{ .output = try alloc.dupe(u8, "tool is not in this subagent's allowed tools (dispatch `tools` whitelist)") };
+        return registry.ToolResult{ .output = try alloc.dupe(u8, "tool is not in this subagent's allowed tools (dispatch `tools` whitelist)"), .is_error = true };
     }
     const def = cfg.tools.findByName(tu.name) orelse {
-        return registry.ToolResult{ .output = try alloc.dupe(u8, "unknown tool") };
+        return registry.ToolResult{ .output = try alloc.dupe(u8, "unknown tool"), .is_error = true };
     };
 
     // The gate must be the CENTRAL pipeline (auth.checkToolPermission):
@@ -782,14 +785,17 @@ fn executeWhitelistedFull(cfg: SubagentConfig, tu: llm.provider.ToolUseBlock) !r
             // 只读派发（write:false，带权限上下文）与 `-p` 的区别要回给模型：
             // 前者是「子代理是只读的」，后者是「没有人可以答」。
             const why = if (perm_ctx.read_only or cfg.perm_ctx == null) "subagents are read-only" else "non-interactive";
-            return registry.ToolResult{ .output = try alloc.print("permission denied ({s}): {s}", .{ why, a.message }) };
+            return registry.ToolResult{ .output = try alloc.print("permission denied ({s}): {s}", .{ why, a.message }), .is_error = true };
         },
-        .deny => |d| return registry.ToolResult{ .output = try alloc.print("permission denied: {s}", .{d.message}) },
+        .deny => |d| return registry.ToolResult{ .output = try alloc.print("permission denied: {s}", .{d.message}), .is_error = true },
     }
     // M6 Hooks：与 REPL 同一条纪律（权限 → Pre → 执行 → Post）——钩子对
     // 子代理/oneshot 的工具调用同样生效（全局配置，回合边界换装）。
     if (hooks_mod.preToolUse(alloc, cfg.io, tu.name, input)) |block_msg| {
-        return registry.ToolResult{ .output = block_msg };
+        // 阻断是失败结果（2026-12-29，P65 #9）：此前没标 is_error，子代理模型把
+        // 钩子的拒绝理由当成一次成功的工具输出继续往下走。REPL 批次
+        //（orchestration.zig）一直是 is_error=true，这里对齐。
+        return registry.ToolResult{ .output = block_msg, .is_error = true };
     }
     const tr = try def.execute(alloc, input, cfg.io);
     hooks_mod.postToolUse(alloc, cfg.io, tu.name, input, tr.output);
@@ -920,4 +926,76 @@ test "subagent permission gate runs the CENTRAL pipeline (T6.2 wiring fix)" {
     // returns false on null input) → ask → denied for a subagent.
     const d_bash = auth.checkToolPermission(&registry.bash_tool, .null, &ctx);
     try std.testing.expect(d_bash != .allow);
+}
+
+test "subagent: hook-blocked and denied tool calls come back as error results (2026-12-29)" {
+    // P65 #9：此前钩子阻断 / 权限拒绝 / 名单外 / 未知工具都返回 is_error=false
+    // 的"成功"结果——Claude 线格式的 is_error 与 effort 的"结果有报错→升档"
+    // 都看不到。REPL 批次（orchestration.zig / repl.zig 的权限门）一直是
+    // is_error=true。
+    const alloc = std.heap.smp_allocator;
+    var io_state = std.Io.Threaded.init(alloc, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var reg = runtime_registry.RuntimeRegistry.init(alloc);
+    defer reg.deinit();
+    var storage: @import("../tools/agent_dispatch.zig").ProviderStorage = .{
+        .openai = @import("../llm/openai.zig").OpenAIProvider.init(alloc, io, .{
+            .api_key = "test-key",
+            .model = "mock-model",
+            .base_url = "http://127.0.0.1:9/v1", // 这条路径不发请求
+        }),
+    };
+    const cfg = SubagentConfig{
+        .task = "t",
+        .alloc = alloc,
+        .io = io,
+        .provider = storage.provider(),
+        .tools = &reg,
+        .allowed_tools = &.{ "Bash", "FileWrite" },
+    };
+    // ① PreToolUse exit 2 阻断一条本会放行的只读命令（echo）：结果必须是 error。
+    hooks_mod.setConfig(.{ .pre = &.{.{ .matcher = "Bash", .command = "exit 2" }} });
+    defer hooks_mod.setConfig(.{});
+    {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = "echo hi" });
+        const r = try executeWhitelistedFull(cfg, .{ .id = "1", .name = "Bash", .input = .{ .object = obj } });
+        defer alloc.free(r.output);
+        try std.testing.expect(r.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "blocked by PreToolUse") != null);
+    }
+    // ② 权限拒绝（写类，子代理无人可问）：error。
+    {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = "rm -rf ./build" });
+        const r = try executeWhitelistedFull(cfg, .{ .id = "2", .name = "Bash", .input = .{ .object = obj } });
+        defer alloc.free(r.output);
+        try std.testing.expect(r.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "permission denied") != null);
+    }
+    // ③ 名单外 / 未知工具：error。
+    {
+        const r = try executeWhitelistedFull(cfg, .{ .id = "3", .name = "WebSearch", .input = .null });
+        defer alloc.free(r.output);
+        try std.testing.expect(r.is_error);
+    }
+    {
+        const r = try executeWhitelistedFull(cfg, .{ .id = "4", .name = "NoSuchTool", .input = .null });
+        defer alloc.free(r.output);
+        try std.testing.expect(r.is_error);
+    }
+    // ④ 对照：钩子放行（exit 0）时只读命令照常成功，is_error=false。
+    hooks_mod.setConfig(.{ .pre = &.{.{ .matcher = "Bash", .command = "exit 0" }} });
+    {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = "echo hi" });
+        const r = try executeWhitelistedFull(cfg, .{ .id = "5", .name = "Bash", .input = .{ .object = obj } });
+        defer alloc.free(r.output);
+        try std.testing.expect(!r.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, r.output, "hi") != null);
+    }
 }

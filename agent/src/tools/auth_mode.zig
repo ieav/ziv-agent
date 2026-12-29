@@ -373,10 +373,33 @@ fn inputMatchesPatternAny(input: std.json.Value, pattern: []const u8) bool {
     if (registry.getStringField(input, "command")) |cmd| {
         if (glob_match.match(pattern, cmd)) return true;
         if (anySegmentMatches(pattern, cmd)) return true;
+        // 包装形态（2026-12-29，P65 #2）：deny `rm *` 要拦得住 `sudo rm`，
+        // deny `git push*` 要拦得住 `git -C … push`——每段按剥掉包装器 /
+        // 全局选项后的"有效命令"再匹配一次。只在 deny/ask 侧做：allow 侧
+        // 按字面匹配用户的规则，剥包装会放宽。
+        if (anyNormalizedSegmentMatches(pattern, cmd)) return true;
         if (hasShellSubstitution(cmd) and anySubstitutionBodyMatches(pattern, cmd)) return true;
         return false;
     }
     if (registry.getStringField(input, "path")) |p| return glob_match.match(pattern, p);
+    return false;
+}
+
+/// deny/ask 侧：每段按 registry.effectiveCommand 剥包装器后再 glob 一次。
+/// 分词器与 anySegmentMatches 同一个（不认引号，偏安全的过度拦截保持不变）。
+fn anyNormalizedSegmentMatches(pattern: []const u8, cmd: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    var rest = cmd;
+    while (rest.len > 0) {
+        const cut = std.mem.indexOfAny(u8, rest, ";&|\n") orelse rest.len;
+        const seg = std.mem.trim(u8, rest[0..cut], " \t");
+        if (seg.len > 0 and glob_match.match(pattern, registry.effectiveCommand(seg, &buf))) return true;
+        var i = cut;
+        while (i < rest.len) : (i += 1) {
+            if (rest[i] != '&' and rest[i] != ';' and rest[i] != '|' and rest[i] != '\n') break;
+        }
+        rest = rest[i..];
+    }
     return false;
 }
 
@@ -421,6 +444,7 @@ fn anySubstitutionBodyMatches(pattern: []const u8, cmd: []const u8) bool {
         if (body.len > 0) {
             if (glob_match.match(pattern, body)) return true;
             if (anySegmentMatches(pattern, body)) return true;
+            if (anyNormalizedSegmentMatches(pattern, body)) return true; // 替换体里也能藏 sudo rm
             if (hasShellSubstitution(body) and anySubstitutionBodyMatches(pattern, body)) return true;
         }
         i = @max(i, j); // 外层 while 的 +1 越过闭界
@@ -508,15 +532,46 @@ fn allSegmentsCoveredByRules(rules: []const PermissionRule, tool: anytype, cmd: 
 }
 
 /// Check if the input contains references to protected paths.
+///
+/// 2026-12-29（P65 #3）：命令按**词**查。此前把整条命令喂给 startsWith 的
+/// 前缀表——`rm -rf /etc/x` 不以 `/etc/` 开头，守卫永远不命中，default 下
+/// 照样 ask 只是因为所有非只读 Bash 都落到最后的默认 ask；一旦用户给
+/// `Bash(rm *)` 配了 allow 规则，`rm -rf /etc/x` 就直接放行。现在每个
+/// 链段按空白切词（去首尾引号、`--opt=/path` 取等号后半段）逐个查。
+/// 只读工具不进这里（调用侧 `!isReadOnly`），`ls /etc` / `echo /etc/hosts` 不受影响。
 fn hasProtectedPathInput(input: std.json.Value) bool {
-    const path_str = registry.getStringField(input, "path") orelse
-        registry.getStringField(input, "command") orelse
-        return false;
+    const cmd = registry.getStringField(input, "command");
+    const path_str = registry.getStringField(input, "path") orelse cmd orelse return false;
 
     if (sanitization.isGitPath(path_str)) return true;
     if (sanitization.isClaudePath(path_str)) return true;
     if (sanitization.isZivSettingsPath(path_str)) return true;
     if (sanitization.isProtectedPath(path_str)) return true;
+    if (cmd) |c| return commandTouchesProtectedRoot(c);
+    return false;
+}
+
+fn protectedToken(tok_in: []const u8) bool {
+    var tok = tok_in;
+    while (tok.len > 0 and (tok[0] == '"' or tok[0] == '\'')) tok = tok[1..];
+    while (tok.len > 0 and (tok[tok.len - 1] == '"' or tok[tok.len - 1] == '\'')) tok = tok[0 .. tok.len - 1];
+    if (tok.len == 0) return false;
+    if (sanitization.isProtectedPath(tok) or sanitization.isProtectedRoot(tok)) return true;
+    if (std.mem.indexOfScalar(u8, tok, '=')) |eq| {
+        return sanitization.isProtectedPath(tok[eq + 1 ..]) or sanitization.isProtectedRoot(tok[eq + 1 ..]);
+    }
+    return false;
+}
+
+fn commandTouchesProtectedRoot(cmd: []const u8) bool {
+    var segs: [64][]const u8 = undefined;
+    const n = registry.splitSegments(cmd, &segs);
+    for (segs[0..n]) |seg| {
+        var it = std.mem.tokenizeAny(u8, seg, " \t");
+        while (it.next()) |tok| {
+            if (protectedToken(tok)) return true;
+        }
+    }
     return false;
 }
 
@@ -744,6 +799,149 @@ test "command substitution cannot smuggle past pattern rules (2026-12-20)" {
         try obj.put(std.testing.allocator, "command", .{ .string = "git status $(cat /tmp/x)" });
         const input = std.json.Value{ .object = obj };
         try std.testing.expect(synthesizeAllowRule(std.testing.allocator, "Bash", input) == null);
+    }
+}
+
+test "deny/ask rules see through wrappers and git global options (2026-12-29)" {
+    const alloc = std.testing.allocator;
+    const deny_rm = [_]registry.PermissionRule{.{ .source = .user_settings, .behavior = .deny, .tool_name = "Bash", .content_pattern = "rm *" }};
+    const bypass = PermissionContext{ .mode = .bypass, .allow_rules = &.{}, .deny_rules = &deny_rm, .ask_rules = &.{} };
+
+    // deny `rm *`：包装形态一律拒——bypass 下 deny 是唯一防线，此前 `sudo rm`
+    // 整串不以 `rm ` 开头、glob 不中，直接放行。
+    const wrapped = [_][]const u8{
+        "sudo rm -rf x", "doas rm x",   "env rm x",   "env FOO=1 rm x",
+        "FOO=1 rm x",    "xargs rm -f", "nohup rm x", "timeout 5 rm x",
+        "sudo env FOO=1 rm -rf x", "cd /tmp && sudo rm -rf x", // 链里的那一段
+        "echo $(sudo rm -rf x)", // 替换体里
+        // 闭环审查补（2026-12-29）：-S 的值是整条命令；timeout 的取值型选项与时长分开数
+        "env -S \"rm -rf x\"",
+        "env -S 'sudo rm -rf x'",
+        "timeout -k 5 10 rm x",
+        "timeout --signal=KILL 5 rm x",
+        "caffeinate -t 5 rm x",
+    };
+    for (wrapped) |c| {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = c });
+        const d = checkToolPermission(&registry.bash_tool, .{ .object = obj }, &bypass);
+        if (d != .deny) {
+            std.debug.print("wrapper escaped deny `rm *`: {s} -> {s}\n", .{ c, @tagName(d) });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // deny `git push*`：全局选项（`-C` / `-c` / `--git-dir=`）形态。
+    const deny_push = [_]registry.PermissionRule{.{ .source = .user_settings, .behavior = .deny, .tool_name = "Bash", .content_pattern = "git push*" }};
+    const bypass_push = PermissionContext{ .mode = .bypass, .allow_rules = &.{}, .deny_rules = &deny_push, .ask_rules = &.{} };
+    for ([_][]const u8{ "git -C /repo push --force", "git -c core.x=1 push -f", "git --git-dir=/x/.git push", "sudo git -C /r push origin main" }) |c| {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = c });
+        const d = checkToolPermission(&registry.bash_tool, .{ .object = obj }, &bypass_push);
+        if (d != .deny) {
+            std.debug.print("git global-option form escaped deny `git push*`: {s} -> {s}\n", .{ c, @tagName(d) });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // 动词位之外不算：`echo rm` 不是 rm；不相关的 git 子命令不被 `git push*` 拦。
+    for ([_]struct { cmd: []const u8, ctx: PermissionContext }{
+        .{ .cmd = "echo rm", .ctx = bypass },
+        .{ .cmd = "git -C /x status", .ctx = bypass_push },
+    }) |case| {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = case.cmd });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = obj }, &case.ctx) == .allow);
+    }
+
+    // allow 侧**不**剥包装器：`Bash(git status*)` 按字面匹配，`sudo git status` 回落 ask。
+    {
+        const allow_status = [_]registry.PermissionRule{.{ .source = .user_settings, .behavior = .allow, .tool_name = "Bash", .content_pattern = "git status*" }};
+        const ctx = PermissionContext{ .mode = .default, .allow_rules = &allow_status, .deny_rules = &.{}, .ask_rules = &.{} };
+        var sudo: std.json.ObjectMap = .empty;
+        defer sudo.deinit(alloc);
+        try sudo.put(alloc, "command", .{ .string = "sudo git status" });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = sudo }, &ctx) == .ask);
+        var plain: std.json.ObjectMap = .empty;
+        defer plain.deinit(alloc);
+        try plain.put(alloc, "command", .{ .string = "git status" });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = plain }, &ctx) == .allow);
+    }
+
+    // ask 规则同样剥：`Bash(rm *)` 作 ask 规则，`sudo rm x` 必须由用户答。
+    {
+        const ask_rm = [_]registry.PermissionRule{.{ .source = .user_settings, .behavior = .ask, .tool_name = "Bash", .content_pattern = "rm *" }};
+        const ctx = PermissionContext{ .mode = .bypass, .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &ask_rm };
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = "sudo rm x" });
+        const d = checkToolPermission(&registry.bash_tool, .{ .object = obj }, &ctx);
+        try std.testing.expect(d == .ask);
+        try std.testing.expect(d.ask.must_ask_user);
+    }
+}
+
+test "protected-path guard is word-level for shell commands (2026-12-29)" {
+    const alloc = std.testing.allocator;
+    // allow `Bash(rm *)` + default：此前 `rm -rf /etc/x` 被直接放行——整串不以
+    // `/etc/` 开头，守卫命不中，allow 规则接手。现在按词查。
+    const allow_rm = [_]registry.PermissionRule{.{ .source = .user_settings, .behavior = .allow, .tool_name = "Bash", .content_pattern = "rm *" }};
+    const ctx = PermissionContext{ .mode = .default, .allow_rules = &allow_rm, .deny_rules = &.{}, .ask_rules = &.{} };
+    for ([_][]const u8{ "rm -rf /etc/x", "rm -rf /etc", "rm /bin/sh", "rm -rf /usr/local/ziv" }) |c| {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = c });
+        const d = checkToolPermission(&registry.bash_tool, .{ .object = obj }, &ctx);
+        if (d != .ask) {
+            std.debug.print("protected root not caught: {s} -> {s}\n", .{ c, @tagName(d) });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // 对照：同一条 allow 规则下，非保护路径照旧放行。
+    {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = "rm -rf /tmp/ziv-build" });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = obj }, &ctx) == .allow);
+    }
+    // 其它非只读命令触及保护根：`--opt=/path` 取等号后半段；重定向目标。
+    const allow_mkdir = [_]registry.PermissionRule{.{ .source = .user_settings, .behavior = .allow, .tool_name = "Bash", .content_pattern = "mkdir *" }};
+    const ctx2 = PermissionContext{ .mode = .default, .allow_rules = &allow_mkdir, .deny_rules = &.{}, .ask_rules = &.{} };
+    for ([_][]const u8{ "mkdir -p /etc/ziv", "mkdir --prefix=/usr/local/x", "mkdir -p '/System/Volumes/x'" }) |c| {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = c });
+        const d = checkToolPermission(&registry.bash_tool, .{ .object = obj }, &ctx2);
+        if (d != .ask) {
+            std.debug.print("protected root (mkdir) not caught: {s} -> {s}\n", .{ c, @tagName(d) });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // 只读动词不进守卫：`ls /etc`、`echo /etc/hosts` 照旧放行。
+    for ([_][]const u8{ "echo /etc/hosts", "ls /etc", "cat /etc/hosts" }) |c| {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = c });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = obj }, &ctx) == .allow);
+    }
+    // 文件工具的 path 字段照旧（整串）。
+    {
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "path", .{ .string = "/etc/motd" });
+        try obj.put(alloc, "content", .{ .string = "x" });
+        try std.testing.expect(checkToolPermission(&registry.file_write_tool, .{ .object = obj }, &ctx) == .ask);
+    }
+    // bypass 仍不检查保护路径（2026-11-09 裁定，USAGE §3 已对账）。
+    {
+        const by = PermissionContext{ .mode = .bypass, .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{} };
+        var obj: std.json.ObjectMap = .empty;
+        defer obj.deinit(alloc);
+        try obj.put(alloc, "command", .{ .string = "rm -rf /etc/x" });
+        try std.testing.expect(checkToolPermission(&registry.bash_tool, .{ .object = obj }, &by) == .allow);
     }
 }
 
