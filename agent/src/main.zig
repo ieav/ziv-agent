@@ -83,6 +83,7 @@ test {
     _ = @import("task/thread_pool.zig");
     _ = @import("tests/integration.zig");
     _ = @import("tests/agent_e2e.zig");
+    _ = @import("tests/guards.zig"); // 2026-12-29 P65：目录级 import 图护栏 + 命令目录一致性
     _ = @import("tools/auth_mode.zig");
     _ = @import("tools/classifier.zig");
     _ = @import("tools/denial_tracker.zig");
