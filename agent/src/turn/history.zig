@@ -18,7 +18,7 @@ const config_mod = @import("../config.zig");
 const embedding_mod = @import("../util/embedding.zig");
 const math_mod = @import("../math/mod.zig");
 const repl_mod = @import("../repl.zig");
-const ModelSwitcher = repl_mod.ModelSwitcher;
+const ModelSwitcher = @import("../session/model_switcher.zig").ModelSwitcher; // 直接取定义处（2026-12-29，P65 Phase A1：不再经 repl.zig 转手）
 
 /// Deep-copy content blocks so history owns every string and JSON tree.
 pub fn cloneContentBlocks(alloc: std.mem.Allocator, blocks: []const llm.ContentBlock) ![]llm.ContentBlock {

@@ -12,7 +12,7 @@ const lineinput = @import("../util/lineinput.zig");
 const menu = @import("../util/menu.zig");
 const llm = @import("../llm/mod.zig");
 const logger = @import("../util/log.zig");
-const ModelSwitcher = @import("../repl.zig").ModelSwitcher;
+const ModelSwitcher = @import("../session/model_switcher.zig").ModelSwitcher; // 直接取定义处（2026-12-29，P65 Phase A1：不再经 repl.zig 转手）
 
 /// AskUserQuestion execution context: the live REPL reader/writer.
 /// `w` is the REAL writer (region lifecycle); `ow` is the region-aware

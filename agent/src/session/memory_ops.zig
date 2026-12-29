@@ -38,7 +38,7 @@ const memory_search = @import("../tools/memory_search.zig");
 const fs_ops = @import("../util/fs_ops.zig");
 const repl_mod = @import("../repl.zig");
 
-const ModelSwitcher = repl_mod.ModelSwitcher;
+const ModelSwitcher = @import("../session/model_switcher.zig").ModelSwitcher; // 直接取定义处（2026-12-29，P65 Phase A1：不再经 repl.zig 转手）
 const allocator = std.heap.smp_allocator; // test-path only; same stateless global as repl.zig
 
 /// T2.3 noise gate: mostly punctuation/symbols carries no signal but

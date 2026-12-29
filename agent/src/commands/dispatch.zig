@@ -111,7 +111,7 @@ const knowledge_graph = @import("../knowledge/graph.zig");
 const denial_tracker_mod = @import("../tools/denial_tracker.zig");
 const repl_mod = @import("../repl.zig");
 const env_context = @import("../util/env_context.zig");
-const ModelSwitcher = repl_mod.ModelSwitcher;
+const ModelSwitcher = @import("../session/model_switcher.zig").ModelSwitcher; // 直接取定义处（2026-12-29，P65 Phase A1：不再经 repl.zig 转手）
 const rules_mod = @import("../rules/ziv_md.zig");
 const allocator = std.heap.smp_allocator; // same stateless global as repl.zig
 
