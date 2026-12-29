@@ -12,6 +12,10 @@
 //! 改 embedding、分词或 RELATED_MIN_COS 前后各跑一次，把数字记进
 //! docs/memory-fix-plan.md。这里量的是**词面**检索的极限：同义改写召不回
 //! 是方法本身的上限，不是调参能解决的。
+//! 2026-12-30（P65）：修一处双重计数——此前每条命中的相关记忆同时被计进噪声
+//! （两个独立 `if`：在 `relevant` 里 +1、在 `near`/`pool` 里再 +1，而每条 relevant
+//! 都也在 pool 里），噪声率因此虚高：0.20 阈值下"召回 7 条、噪声 11 条"实为 7 + 4。
+//! 现在每条命中只计一次（先相关、否则噪声）。
 const std = @import("std");
 const emb = @import("emb");
 
@@ -64,13 +68,19 @@ pub fn main(init: std.process.Init) !void {
     var noise_total: usize = 0;
     var gated: usize = 0;
 
+    // 每个提问先算好前 4（与 rankRelated 同一个插入排序）及其标签，阈值只是在这份
+    // 固定结果上画线——网格与 --tune 共用。
+    const Scored = struct { score: f32, relevant: bool };
+    var per_case: std.ArrayList([]Scored) = .empty;
     var qbuf: [emb.DIMS]f32 = undefined;
     const Hit = struct { idx: usize, score: f32 };
     var hits: [MAX_HITS]Hit = undefined;
     for (parsed.cases) |c| {
-        if (std.mem.trim(u8, c.query, " \t\r\n").len < MIN_QUERY_BYTES) gated += 1;
+        if (std.mem.trim(u8, c.query, " \t\r\n").len < MIN_QUERY_BYTES) {
+            gated += 1;
+            continue;
+        }
         emb.embedInto(&qbuf, c.query);
-        // 前 4（与 rankRelated 同一个插入排序）。
         var n: usize = 0;
         for (vecs.items, 0..) |*v, vi| {
             const score = emb.cosine(&qbuf, v);
@@ -82,16 +92,19 @@ pub fn main(init: std.process.Init) !void {
             hits[at] = .{ .idx = vi, .score = score };
             if (n < MAX_HITS) n += 1;
         }
-        for (thresholds, 0..) |t, ti| {
-            for (hits[0..n]) |h| {
-                if (h.score < t) continue;
-                const m = memos.items[h.idx];
-                if (has(c.relevant, m)) rel_hit[ti] += 1;
-                if (has(c.near, m) or has(parsed.pool, m)) noise_hit[ti] += 1;
-            }
-        }
+        const row = try alloc.alloc(Scored, n);
+        for (hits[0..n], 0..) |h, i| row[i] = .{ .score = h.score, .relevant = has(c.relevant, memos.items[h.idx]) };
+        try per_case.append(alloc, row);
         rel_total += c.relevant.len;
         noise_total += c.near.len + parsed.pool.len;
+    }
+    for (thresholds, 0..) |t, ti| {
+        for (per_case.items) |row| {
+            for (row) |h| {
+                if (h.score < t) continue;
+                if (h.relevant) rel_hit[ti] += 1 else noise_hit[ti] += 1;
+            }
+        }
     }
 
     std.debug.print("cases {d} · memories {d} · short queries gated {d}\n", .{ parsed.cases.len, memos.items.len, gated });
