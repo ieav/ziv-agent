@@ -43,13 +43,13 @@ fn inList(list: []const []const u8, s: []const u8) bool {
 
 // ── 基线（2026-12-29 实测；只减不增）──
 
-/// R1：反向 import repl.zig 的文件。项目 3 Phase A 把这 13 个符号搬走后归零。
+/// R1：反向 import repl.zig 的文件。项目 3 Phase A 把这 13 个符号搬走后归零
+///（A1/A2 后 6 → 5：ask.zig 已归零）。
 const baseline_r1 = [_]Edge{
     .{ .from = "commands/config_menu.zig", .to = "repl.zig" },
     .{ .from = "commands/dispatch.zig", .to = "repl.zig" },
     .{ .from = "commands/history_cmds.zig", .to = "repl.zig" },
     .{ .from = "session/memory_ops.zig", .to = "repl.zig" },
-    .{ .from = "turn/ask.zig", .to = "repl.zig" },
     .{ .from = "turn/history.zig", .to = "repl.zig" },
 };
 

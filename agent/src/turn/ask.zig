@@ -77,8 +77,7 @@ pub fn planApproveExecute(ctx_opaque: ?*anyopaque, alloc: std.mem.Allocator, inp
         pctx.current_mode.* = .default;
         pctx.switcher.settings.permission_mode = .default;
         config_mod.saveSettings(&pctx.switcher.settings, alloc, pctx.io) catch {};
-        const repl_mod = @import("../repl.zig");
-        repl_mod.settings_fp_baseline = config_mod.settingsFingerprint(alloc, pctx.io);
+        _ = config_mod.refreshBaseline(alloc, pctx.io);
         logger.info("plan approved: mode -> default (persisted)", .{});
         if (pctx.bus) |b| b.emit(.solution_selected);
         return registry.ToolResult{
@@ -278,8 +277,7 @@ fn learnAlwaysRule(switcher: *ModelSwitcher, tool_name: []const u8, pattern: ?[]
     };
     // 刷新指纹基线：运行时状态已含规则，省掉下一提示符的整配置重载
     // （重载无害但会打 [settings reloaded] 噪音）。
-    const repl_mod = @import("../repl.zig");
-    repl_mod.settings_fp_baseline = config_mod.settingsFingerprint(gpa, switcher.io);
+    _ = config_mod.refreshBaseline(gpa, switcher.io);
     if (pattern) |ptn| {
         std.Io.Writer.print(ow, "  [always allowed: {s}({s}) — merged into user settings.json]\n", .{ tool_name, ptn }) catch {};
     } else {

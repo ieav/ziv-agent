@@ -354,6 +354,19 @@ pub fn settingsFingerprint(allocator: std.mem.Allocator, io: std.Io) u64 {
     return h;
 }
 
+/// 热重载基线（2026-12-29，P65 Phase A2）：上次加载 / 自己保存后 settings 文件的
+/// 指纹。此前是 repl.zig 的 `pub var settings_fp_baseline`，5 个文件经 repl_mod
+/// 读写——下层为了一个全局变量反向依赖最上层的 repl.zig。现在归 config 模块。
+pub var hot_reload_baseline: u64 = 0;
+
+/// 重新取指纹并刷新基线，返回新值。自己的保存之后必须调用——否则下一个提示符
+/// 把自己的写入当成外部编辑，触发一次假重载（P59 曾实测 /style 落盘后把运行时
+/// 模型回卷）。
+pub fn refreshBaseline(allocator: std.mem.Allocator, io: std.Io) u64 {
+    hot_reload_baseline = settingsFingerprint(allocator, io);
+    return hot_reload_baseline;
+}
+
 fn hashSettingsFile(path: []const u8, allocator: std.mem.Allocator, io: std.Io) u64 {
     const contents = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), io, path, allocator, std.Io.Limit.limited(64 * 1024)) catch return 0;
     defer allocator.free(contents);

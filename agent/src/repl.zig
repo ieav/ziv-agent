@@ -640,10 +640,6 @@ pub const CONTEXT_WARN_PCT: u32 = 80;
 /// screen past any usefulness).
 const DIFF_READ_CAP: usize = 1024 * 1024; // diff-size consts moved to turn/tools.zig
 
-/// Baseline fingerprint of all settings files, refreshed by (a) startup,
-/// (b) every own-save (autoSaveSettings, /mode, model picker). When a prompt
-/// observes a different fingerprint, the file was edited externally → reload.
-pub var settings_fp_baseline: u64 = 0;
 
 /// Ctrl+T 输出风格 toggle 的接线上下文：on_style_toggle 是无参回调
 /// （与 on_verbose_toggle 同形），只能经模块级取 run() 的常驻局部。
@@ -1087,7 +1083,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 };
                 // Own save — keep the hot-reload baseline in step (same as
                 // autoSaveSettings), or the next prompt would "reload" it.
-                settings_fp_baseline = config_mod.settingsFingerprint(allocator, c.io);
+                _ = config_mod.refreshBaseline(allocator, c.io);
             }
             return label;
         }
@@ -1184,7 +1180,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         std.Io.Writer.print(w, "  \x1b[33m⚠ 本次会话按只读（plan）启动；确要写操作请 /mode 切换。\x1b[0m\n", .{}) catch {};
         current_mode = .plan;
     }
-    settings_fp_baseline = config_mod.settingsFingerprint(allocator, io);
+    _ = config_mod.refreshBaseline(allocator, io);
     var log = op_log.OperationLog.init(allocator);
     defer log.deinit();
     // Process-wide FileRead cache (repeat reads of unchanged files skip IO
@@ -1952,8 +1948,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // (external edit) → reload everything and resync the live permission
         // mode. Own saves refresh the baseline, so this never fires for them.
         const settings_fp = config_mod.settingsFingerprint(allocator, io);
-        if (settings_fp != settings_fp_baseline) {
-            settings_fp_baseline = settings_fp;
+        if (settings_fp != config_mod.hot_reload_baseline) {
+            config_mod.hot_reload_baseline = settings_fp;
             if (config_mod.loadSettings(allocator, io)) |fresh| {
                 // 会话中途改坏的配置文件（重载时才发现）：**这一轮不应用**——
                 // 应用了的话，那份文件里的规则、钩子、模型、key 当场消失（审查

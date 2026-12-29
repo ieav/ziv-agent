@@ -26,7 +26,7 @@ fn autoSaveSettings(w: *std.Io.Writer, file_writer: *std.Io.File.Writer, switche
     };
     // Own save — refresh the hot-reload baseline so the next prompt does
     // not "reload" what we just wrote ourselves.
-    repl_mod.settings_fp_baseline = config_mod.settingsFingerprint(alloc, io);
+    _ = config_mod.refreshBaseline(alloc, io);
     w.writeAll("  ✓ 已自动保存\n") catch {};
     std.Io.File.Writer.flush(file_writer) catch {};
 }
@@ -821,7 +821,7 @@ pub fn runModelPicker(w: *std.Io.Writer, r: *std.Io.Reader, file_writer: *std.Io
     };
     switcher.settings.default_model = name;
     config_mod.saveSettings(&switcher.settings, std.heap.smp_allocator, io) catch {};
-    repl_mod.settings_fp_baseline = config_mod.settingsFingerprint(std.heap.smp_allocator, io);
+    _ = config_mod.refreshBaseline(std.heap.smp_allocator, io);
     try std.Io.Writer.print(w, "  ✓ 已切换: {s} ({s})\n\n", .{ switcher.modelName(), switcher.backendLabel() });
 }
 

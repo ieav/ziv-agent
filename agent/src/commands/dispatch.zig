@@ -222,7 +222,7 @@ pub fn applyOutputStyle(
     // 里只有这里漏了。不刷新的话，下一个提示符指纹对不上 → 一次假的
     // "settings reloaded"，顺带把 /model <名>（只改运行时、不落盘）切过去的
     // 模型回卷成默认。pty S75 锁定。
-    repl_mod.settings_fp_baseline = config_mod.settingsFingerprint(alloc, io);
+    _ = config_mod.refreshBaseline(alloc, io);
     repl_mod.reapplySystemPromptIfNeeded(applied_prompt_setting, applied_output_style, sys_prompt_owned, sys_prompt, history, alloc, switcher.settings.system_prompt, next_style);
 }
 
@@ -967,7 +967,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 ctx.current_mode.* = m;
                 ctx.switcher.settings.permission_mode = m;
                 config_mod.saveSettings(&ctx.switcher.settings, allocator, ctx.io) catch {};
-                repl_mod.settings_fp_baseline = config_mod.settingsFingerprint(allocator, ctx.io);
+                _ = config_mod.refreshBaseline(allocator, ctx.io);
                 try std.Io.Writer.print(ctx.w, "  Permission mode: {s} (已保存)\n\n", .{auth.modeLabel(m)});
             } else {
                 try std.Io.Writer.print(ctx.w, "  未知模式：{s}\n  可选：default | plan | auto | accept_edits | dont_ask | bypass\n\n", .{arg});
@@ -998,7 +998,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             // every restart silently fell back to the configured mode.
             ctx.switcher.settings.permission_mode = ctx.current_mode.*;
             config_mod.saveSettings(&ctx.switcher.settings, allocator, ctx.io) catch {};
-            repl_mod.settings_fp_baseline = config_mod.settingsFingerprint(allocator, ctx.io);
+            _ = config_mod.refreshBaseline(allocator, ctx.io);
             try std.Io.Writer.print(ctx.w, "  Permission mode: {s} (已保存)\n\n", .{auth.modeLabel(ctx.current_mode.*)});
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
