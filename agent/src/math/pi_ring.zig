@@ -1,14 +1,14 @@
-/// π-based ring buffer — ensures uniform information coverage via π-fraction indexing.
-/// The π fractional sequence disperses access patterns, preventing hotspot clustering.
+/// 定长环形缓冲（最近 N 条事件的 FIFO）。名字里的 π 是历史：立项时设计了"π 分数
+/// 旋转索引"做经验回放的均匀采样（`getByPiIndex`），消费者"反思引擎"2026-12-11 删除，
+/// 索引本身 2026-12-29 删除（P65 A5；它连自己的测试都只敢断言覆盖 ≥ 一半——取整碰撞
+/// 本来就不均匀）。现在的读者（EventBus.summarize）按 FIFO 走。
 const std = @import("std");
-const constants = @import("constants.zig");
 
 pub fn PiRingBuffer(comptime T: type, comptime capacity: usize) type {
     return struct {
         buffer: [capacity]Entry,
         head: usize,
         count: usize,
-        pi_indices: [capacity]usize,
 
         const Self = @This();
 
@@ -22,15 +22,7 @@ pub fn PiRingBuffer(comptime T: type, comptime capacity: usize) type {
                 .buffer = undefined,
                 .head = 0,
                 .count = 0,
-                .pi_indices = undefined,
             };
-            // Generate π-dispersed indices:
-            // frac(π * i / capacity) * capacity gives well-distributed positions
-            for (0..capacity) |i| {
-                const pi_val = constants.PI * @as(f64, @floatFromInt(i));
-                const frac = pi_val - @floor(pi_val);
-                buf.pi_indices[i] = @as(usize, @intFromFloat(@round(frac * @as(f64, @floatFromInt(capacity))))) % capacity;
-            }
             // Initialize all entries as invalid
             for (&buf.buffer) |*entry| {
                 entry.valid = false;
@@ -51,41 +43,6 @@ pub fn PiRingBuffer(comptime T: type, comptime capacity: usize) type {
             const physical = (self.head + capacity - self.count + index) % capacity;
             if (!self.buffer[physical].valid) return null;
             return self.buffer[physical].data;
-        }
-
-        /// Get by π-dispersed logical index — spreads reads uniformly across the buffer.
-        pub fn getByPiIndex(self: *Self, logical_index: usize) ?T {
-            if (logical_index >= self.count) return null;
-            const physical = self.pi_indices[logical_index % capacity];
-            if (physical >= capacity or !self.buffer[physical].valid) return null;
-            return self.buffer[physical].data;
-        }
-
-        /// Iterate all valid items in π-dispersed order.
-        pub const PiIterator = struct {
-            ring: *Self,
-            pos: usize = 0,
-
-            pub fn next(self: *PiIterator) ?T {
-                // Single increment per iteration (the continue expression):
-                // a manual advance here double-stepped past the entry
-                // following every invalid π slot.
-                while (self.pos < self.ring.count) : (self.pos += 1) {
-                    const item = self.ring.getByPiIndex(self.pos);
-                    if (item) |v| return v;
-                }
-                return null;
-            }
-        };
-
-        pub fn piIterator(self: *Self) PiIterator {
-            return .{ .ring = self };
-        }
-
-        /// Oldest item when the ring is full. `head` is the next overwrite slot,
-        /// which is also the oldest entry once the ring wraps.
-        pub fn getOldest(self: *const Self) T {
-            return self.buffer[self.head].data;
         }
 
         pub fn isFull(self: *const Self) bool {
@@ -122,22 +79,4 @@ test "PiRingBuffer circular overwrite" {
     try std.testing.expectEqual(@as(u32, 3), ring.get(1).?);
     try std.testing.expectEqual(@as(u32, 4), ring.get(2).?);
     try std.testing.expectEqual(@as(u32, 5), ring.get(3).?);
-}
-
-test "PiRingBuffer π-dispersed access covers all items" {
-    var ring = PiRingBuffer(u32, 16).init();
-    for (0..16) |i| ring.push(@intCast(i));
-    // All π-indexed accesses should return valid data
-    var seen: [16]bool = @splat(false);
-    var count: usize = 0;
-    for (0..16) |i| {
-        if (ring.getByPiIndex(i)) |val| {
-            if (val < 16) {
-                seen[val] = true;
-                count += 1;
-            }
-        }
-    }
-    // Should have accessed most items via π dispersion
-    try std.testing.expect(count >= 8);
 }

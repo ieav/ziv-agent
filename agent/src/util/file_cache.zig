@@ -23,10 +23,10 @@ pub const FileState = struct {
 pub const FileStateCache = struct {
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
-    /// Plain slot ring (not PiRingBuffer): the π-dispersed iterator can
+    /// Plain slot ring (not PiRingBuffer): the old π-dispersed iterator could
     /// skip entries, which silently leaks their strings on deinit and on
     /// same-path replacement. A linear scan is the same complexity as the
-    /// old iterator walk and completely deterministic.
+    /// old iterator walk and completely deterministic.（π 索引 2026-12-29 已删）
     slots: [capacity]?FileState = @splat(null),
     head: usize = 0,
     count: usize = 0,
