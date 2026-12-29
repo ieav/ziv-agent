@@ -11,7 +11,7 @@
 //! （容量 16）即丢——通知是尽力而为，不阻塞不排队膨胀。
 
 const std = @import("std");
-const task_mod = @import("../task/mod.zig");
+const task_mod = @import("mod.zig");
 
 pub const NoteKind = enum { bg_done };
 

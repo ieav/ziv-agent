@@ -49,13 +49,10 @@ fn inList(list: []const []const u8, s: []const u8) bool {
 /// 两个 system 块维护函数 → turn，pushToPopup → skills）。新增即红，不要再加基线。
 const baseline_r1 = [_]Edge{};
 
-/// R2：util → 上层 / task。env_context 的两条（P47 引入）在 Phase A 下沉常量后归零；
-/// attachment → task 留基线（收件箱用 BoundedMPSC，另起中立模块才解得开）。
-const baseline_r2 = [_]Edge{
-    .{ .from = "util/attachment.zig", .to = "task/mod.zig" },
-    .{ .from = "util/env_context.zig", .to = "tools/bash.zig" },
-    .{ .from = "util/env_context.zig", .to = "tools/dir_tree.zig" },
-};
+/// R2：util → 上层 / task。**2026-12-29 Phase A4 后归零**：env_context（要执行 Bash /
+/// DirTree 工具）搬到 tools/，attachment（用 BoundedMPSC）搬到 task/——它们本来就不是
+/// util。新增即红，不要再加基线。
+const baseline_r2 = [_]Edge{};
 
 /// R3：llm → 上层。effort.zig 用 registry 的工具名判定"写文件的那一轮"
 ///（llm/effort.zig:34-36 自己承认）；effort 挪到 turn/ 时解开。
@@ -80,8 +77,6 @@ const baseline_cycles = [_]Edge{
     .{ .from = "llm", .to = "tools" },
     .{ .from = "llm", .to = "util" },
     .{ .from = "session", .to = "tools" },
-    .{ .from = "task", .to = "util" },
-    .{ .from = "tools", .to = "util" },
 };
 
 const Walker = struct {

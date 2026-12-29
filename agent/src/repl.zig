@@ -46,7 +46,7 @@ const op_log = @import("checkpoint/op_log.zig");
 const file_history = @import("checkpoint/file_history.zig");
 const rollback_mod = @import("checkpoint/rollback.zig");
 const llm = @import("llm/mod.zig");
-const attachment = @import("util/attachment.zig");
+const attachment = @import("task/attachment.zig");
 const at_ref = @import("util/at_ref.zig");
 const image_prep = @import("util/image_prep.zig");
 const clipboard = @import("util/clipboard.zig");
@@ -83,7 +83,7 @@ const turn_clock = @import("util/turn_clock.zig");
 const task_store = @import("tools/task_store.zig");
 const session_notes_mod = @import("tools/notes_store.zig");
 const tool_recall_mod = @import("tools/tool_recall.zig");
-const env_context = @import("util/env_context.zig");
+const env_context = @import("tools/env_context.zig");
 const format_mod = @import("util/format.zig");
 const diff_util = @import("util/diff.zig");
 const cancel_mod = @import("util/cancel.zig");
@@ -1552,7 +1552,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .content = sys_blocks,
         .timestamp = util_time.nowMillis(),
     });
-    // 环境块（2026-12-08 效率批 A，util/env_context.zig）：工作目录 / OS 与
+    // 环境块（2026-12-08 效率批 A，tools/env_context.zig）：工作目录 / OS 与
     // shell / 项目类型与测试命令 / 目录树快照 / git 状态，作为 system 消息的
     // 末块。模型此前拿不到任何环境信息——每跑先探查一轮，还有一跑自己给
     // Bash 填了 working_directory "/home" 后全盘 find（178 s）。
@@ -2416,7 +2416,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     full = joined;
                 } else |_| {}
             }
-            // 逐回合 git 状态（2026-12-08 效率批 A，util/env_context.zig）：
+            // 逐回合 git 状态（2026-12-08 效率批 A，tools/env_context.zig）：
             // 环境块里的改动数是启动快照，这里每个提示符刷新一次，随请求
             // 尾注下发（回合内冻结——F1 契约不变）。只在仓库里、且启动探测
             // 不慢时做：提示符前不该为大仓的 untracked 扫描多等几百毫秒。

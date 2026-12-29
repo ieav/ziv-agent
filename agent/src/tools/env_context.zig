@@ -18,10 +18,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const bash = @import("../tools/bash.zig");
-const dir_tree = @import("../tools/dir_tree.zig");
-const util_time = @import("time.zig");
-const env_mod = @import("env.zig");
+const bash = @import("bash.zig");
+const dir_tree = @import("dir_tree.zig");
+const util_time = @import("../util/time.zig");
+const env_mod = @import("../util/env.zig");
 
 pub const GitState = enum { none, repo };
 

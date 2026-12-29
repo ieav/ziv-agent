@@ -1000,7 +1000,7 @@ const provider = ollama.toProvider();
 | `research/` | 优化研究引擎 |
 | `checkpoint/` | 文件快照 / 操作日志 / 回滚引擎 |
 | `math/` | pi/e/phi 算法 |
-| `util/` | 50 个文件（lineinput 多行编辑器 + live-region 协议，5608 行、menu、zivroot 锚定、uwidth utf8proc 宽度、treesitter、turn_clock 遥测、llm_watchdog、env_context 会话环境块…） |
+| `util/` | 50 个文件（lineinput 多行编辑器 + live-region 协议，5608 行、menu、zivroot 锚定、uwidth utf8proc 宽度、treesitter、turn_clock 遥测、llm_watchdog、env_context 会话环境块（2026-12-29 搬到 tools/——它要执行 Bash/DirTree；attachment 收件箱搬到 task/）） |
 | `tests/` | E2E（agent_e2e）+ 集成测试 |
 | `config.zig` | 设置加载/保存（三层文件 + 环境变量兜底 + 默认值；见 §6.1） |
 | `repl.zig` | REPL + TUI v2 状态机 + 回合循环（压缩决策、错误恢复、工具批次 UI 循环）；3340 行，最近 60 笔提交有 21 笔动过——改它前先看 TODO P49 的结构结论 |

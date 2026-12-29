@@ -112,7 +112,7 @@ const denial_tracker_mod = @import("../tools/denial_tracker.zig");
 const mcp_connect = @import("../mcp/connect.zig");
 const help_mod = @import("help.zig");
 const knowledge_cmds = @import("knowledge_cmds.zig");
-const env_context = @import("../util/env_context.zig");
+const env_context = @import("../tools/env_context.zig");
 const ModelSwitcher = @import("../session/model_switcher.zig").ModelSwitcher; // 直接取定义处（2026-12-29，P65 Phase A1：不再经 repl.zig 转手）
 const rules_mod = @import("../rules/ziv_md.zig");
 const allocator = std.heap.smp_allocator; // same stateless global as repl.zig
@@ -172,7 +172,7 @@ pub const ReplCtx = struct {
     facts_block: *?[]u8,
     plan_block: *?[]u8,
     plan_raw_last: *?[]u8,
-    /// 环境块槽位（util/env_context.zig）：/clear 重建 system 消息时带上——
+    /// 环境块槽位（tools/env_context.zig）：/clear 重建 system 消息时带上——
     /// 它是项目状态，换对话不换项目（重建前先刷新一次）。
     env_block: *?[]u8,
     total_input_tokens: *u64,

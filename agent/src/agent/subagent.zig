@@ -16,7 +16,7 @@ const registry = @import("../tools/registry.zig");
 const runtime_registry = @import("../tools/runtime_registry.zig");
 const auth = @import("../tools/auth_mode.zig");
 const hooks_mod = @import("../hooks/hooks.zig");
-const env_context = @import("../util/env_context.zig");
+const env_context = @import("../tools/env_context.zig");
 const working = @import("../memory/working.zig");
 const logger = @import("../util/log.zig");
 
@@ -234,7 +234,7 @@ fn runInner(cfg: SubagentConfig) !SubagentResult {
     defer history.deinit(alloc); // blocks live in the arena, freed above
     // system (+ fork 继承) + task
     {
-        // 环境块（2026-12-08 效率批 A，util/env_context.zig）：子代理同样
+        // 环境块（2026-12-08 效率批 A，tools/env_context.zig）：子代理同样
         // 从「我在哪、项目长什么样、怎么跑测试」开始——此前它和主会话一样
         // 拿不到环境信息，第一轮先探查。arena 分配，随回合堆一起释放。
         const env_text: ?[]u8 = env_context.build(ba, cfg.io).text;

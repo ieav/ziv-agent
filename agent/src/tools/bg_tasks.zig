@@ -234,7 +234,7 @@ fn waiter(ctx: WaiterCtx) void {
     // 随行注入——模型不再轮询 BgTask status。push 内部 dupe（waiter 线程
     // → main 线程所有权移交），满箱丢弃属尽力而为语义。
     {
-        const attachment = @import("../util/attachment.zig");
+        const attachment = @import("../task/attachment.zig");
         const code: i32 = if (t.exit_code & 0x7f != 0) t.exit_code & 0x7f else (t.exit_code >> 8) & 0xff;
         const how: []const u8 = if (t.exit_code & 0x7f != 0) "signal" else "exit";
         _ = attachment.pushNote(std.heap.smp_allocator, .bg_done, "background task #{d} finished ({s} code {d}): {s} — full output: {s}", .{ t.id, how, code, t.command, t.output_path });
