@@ -74,7 +74,6 @@ pub const OllamaProvider = struct {
             .vtable = &.{
                 .complete_fn = complete,
                 .stream_fn = stream,
-                .count_tokens_fn = null,
                 .supports_tool_use_fn = supportsToolUse,
                 .supports_streaming_fn = supportsStreaming,
                 .deinit_fn = deinitVTable,

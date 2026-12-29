@@ -199,80 +199,10 @@ pub const ToolDefinition = struct {
     }
 };
 
-// ──── Comptime tool registry ────
-
-/// Comptime tool registry. Pass a compile-time known slice of ToolDefinitions.
-/// Generates type-safe lookup, execution, and JSON schema export.
-pub fn ToolRegistry(comptime tools: []const ToolDefinition) type {
-    return struct {
-        const Self = @This();
-
-        pub fn getDefinition(comptime name: []const u8) ?*const ToolDefinition {
-            comptime for (tools) |*tool| {
-                if (std.mem.eql(u8, tool.name, name)) return tool;
-            };
-            return null;
-        }
-
-        /// Find a tool by name, including aliases.
-        pub fn findByName(name: []const u8) ?*const ToolDefinition {
-            inline for (tools) |*tool| {
-                if (std.mem.eql(u8, tool.name, name)) return tool;
-                if (comptime tool.aliases != null) {
-                    inline for (tool.aliases.?) |alias| {
-                        if (std.mem.eql(u8, alias, name)) return tool;
-                    }
-                }
-            }
-            return null;
-        }
-
-        pub fn allDefinitions() []const ToolDefinition {
-            return tools;
-        }
-
-        pub fn count() usize {
-            return tools.len;
-        }
-
-        pub fn execute(
-            name: []const u8,
-            allocator: std.mem.Allocator,
-            input: std.json.Value,
-            io: std.Io,
-        ) anyerror!ToolResult {
-            inline for (tools) |tool| {
-                if (std.mem.eql(u8, tool.name, name)) {
-                    return tool.execute_fn(allocator, input, io);
-                }
-            }
-            return error.ToolNotFound;
-        }
-
-        /// Generate JSON array of tool definitions for LLM function calling.
-        pub fn toJsonSchema(allocator: std.mem.Allocator) ![]u8 {
-            var buf = std.ArrayList(u8).empty;
-            defer buf.deinit(allocator);
-            try buf.appendSlice(allocator, "[");
-            inline for (tools, 0..) |tool, i| {
-                if (i > 0) try buf.appendSlice(allocator, ",");
-                const entry = std.fmt.comptimePrint(
-                    \\{{"type":"function","function":{{"name":"{s}","description":"{s}","parameters":{s}}}}}
-                , .{ tool.name, tool.description, tool.input_schema });
-                try buf.appendSlice(allocator, entry);
-            }
-            try buf.appendSlice(allocator, "]");
-            return buf.toOwnedSlice(allocator);
-        }
-
-        pub fn has(name: []const u8) bool {
-            inline for (tools) |tool| {
-                if (std.mem.eql(u8, tool.name, name)) return true;
-            }
-            return false;
-        }
-    };
-}
+// 2026-12-29 P65 A5c：comptime `ToolRegistry(comptime tools)` 泛型与 DefaultRegistry 已删——
+// 生产路径一直是 RuntimeRegistry（运行时 ArrayList，从下面的 default_tools 静态表 seed；
+// MCP 工具只能运行时注册）。泛型八个月里只剩自己的两个测试在用，却撑着 README
+// "comptime 注册"的说法。default_tool_specs 同删（RuntimeRegistry 自己拼 specs）。
 
 // ──── Helper functions ────
 
@@ -1355,38 +1285,20 @@ pub const default_tools = &[_]ToolDefinition{
     memory_search_tool,
 };
 
-/// Convenience type for the default registry.
-pub const DefaultRegistry = ToolRegistry(default_tools);
-
-/// Provider-agnostic specs for every default tool — pass as
-/// CompleteOptions.tools so the model sees the tool declarations.
-pub const default_tool_specs = blk: {
-    var specs: [default_tools.len]llm.ToolSpec = undefined;
-    for (default_tools, 0..) |tool, i| {
-        specs[i] = .{
-            .name = tool.name,
-            .description = tool.description,
-            .input_schema = tool.input_schema,
-        };
-    }
-    break :blk specs;
-};
-
 // ──── Tests ────
 
-test "ToolRegistry has and getByName" {
-    comptime {
-        try std.testing.expect(DefaultRegistry.has("Bash"));
-        try std.testing.expect(DefaultRegistry.has("FileRead"));
-        try std.testing.expect(DefaultRegistry.has("FileWrite"));
-        try std.testing.expect(!DefaultRegistry.has("NonExistent"));
+test "default_tools: the static table RuntimeRegistry seeds from" {
+    // 内置工具数的 tripwire（原 comptime ToolRegistry 的 count 测试，泛型已删）。
+    // +2 于 2026-11-09：TaskGet + BgTask；+1 于 2026-11-19：plan_approve；
+    // +1 SessionNotes（2026-11-27）；+1 MemoryForget（2026-12-10）；
+    // +2 KnowledgeGraph / MemorySearch（2026-12-11）。
+    try std.testing.expectEqual(@as(usize, 21), default_tools.len);
+    var seen = std.StringHashMap(void).init(std.testing.allocator);
+    defer seen.deinit();
+    for (default_tools) |tool| {
+        try std.testing.expect(!seen.contains(tool.name)); // 名字唯一（别名匹配靠它不分叉）
+        try seen.put(tool.name, {});
     }
-}
-
-test "ToolRegistry count" {
-    // +2 于 2026-11-09：TaskGet（任务详情）+ BgTask（后台任务自管理）。
-    // +1 于 2026-11-19：plan_approve（T9.1 plan 出环门）。
-    try std.testing.expectEqual(@as(usize, 21), DefaultRegistry.count()); // 2026-11-27：+SessionNotes；2026-12-10：+MemoryForget；2026-12-11：+KnowledgeGraph、+MemorySearch
 }
 
 test "ToolDefinition matchesName" {

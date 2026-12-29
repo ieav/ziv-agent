@@ -1893,3 +1893,18 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 核对后确认闭合的：`destructiveKey` 顺带修掉旧代码 verdict/noteDenied 用未 trim 的命令、noteApproved 用 trim 的命令这一处不一致（带尾空白的命令点头后记不住）；`a` 对无 path 的破坏性 MCP 工具合成不出规则 → "allowed once only" → 与 y 同效、`noteApproved` 记住本会话——与提示一致；子代理 `is_error` 的唯一读者是 effort 的 `pending_error`（`effort.zig:176` 明写"权限被拒的 is_error 也在其中"），与 REPL 侧同口径；保护路径词级对 `cd /usr/…`、`python3 /usr/local/bin/x.py` 这类"只是提到"的命令会多问一次——与 `.git/` 子串检查同口径，已写进 USAGE §3。
 
 **残余（如实）**：`effectiveVerb`（破坏性判定）对 `env -S` 仍不剥——与本批无关的既有缺口，另立；MCP destructiveHint 没有端到端场景（S93 的 mock 不带 annotations），靠 captureTools / registerDynamicOpts / accept_edits 三条单测。
+
+### Phase A（2026-12-29）：断反向依赖 + 清死码
+
+| 步 | 提交 | 内容 | 验证 |
+|---|---|---|---|
+| A1 | `7542037` | 4 处 `repl_mod.ModelSwitcher` + ask.zig 的 `@import("../repl.zig").ModelSwitcher` 改直接取 `session/model_switcher.zig`，repl 删 re-export | 首版漏了 ask.zig 那处别名形态，`zig build test` 全绿但 `zig build` 编 exe 失败（测试不分析 `repl.run`，非 pub 访问不暴露）——amend 修复；**此后每步都编 exe** |
+| A2 | `091082a` | `settings_fp_baseline` 迁入 config.zig（`hot_reload_baseline` + `refreshBaseline`），12 处改引用；ask.zig 两处函数内 repl_mod 删除 → 护栏报 BASELINE STALE，R1 6 → 5（ratchet 首次真实生效） | 735/742 |
+| A3 | `c1ac763` | 9 个函数搬出 repl.zig（新文件 mcp/connect.zig、commands/help.zig、commands/knowledge_cmds.zig；其余进 decision_trace / turn/history / model_switcher / skills/loader），repl 4657 → 4145 行；13 个函数体逐一与 HEAD 比对（11 处字节相同，2 处方法形态只差预定改名）；四个文件的 repl_mod 声明删除；R1 基线清空 | 735/742；pty 99/99 |
+| A5a | `3bb53de` | 删 15 个零消费者整文件（util 11 个、thread_pool、storage/vector、runtime/error_handler、mcp/probe_real）+ re-export + 测试收集 | 708/715（−27 = 自带测试） |
+| A5b | `b5d2645` | 删文件内局部死码：错误选择器、rule_parser 旧匹配、classifier 自由函数、first_byte_seen、math 未落地项（logisticCap / explorationEpsilon / condensationTargetN / compressedDimension）、EventBus 订阅半边、cron 三常量、三张死表 + embedding_id、isSemanticDup + DUP_THRESHOLD、DecisionTrace 两方法、ExtractionEngine.condense/factCount、entityTypeForFact、MemoryTier、GapType 四变体、RuntimeContext 三字段（含 healthCheck 的 entry_count 统计与 llm_calls 每分钟清零、monitor.live_llm_calls 链）、lineinput 五项、checkpoint 四项、mu_lock 桩、repl 无引用 import | 693/700（−15）；pty 99/99 |
+| A5c | 本笔 | comptime `ToolRegistry` 泛型 + DefaultRegistry + default_tool_specs（留一条 `default_tools.len == 21` 的 tripwire）、`countTokens` vtable 槽 + 三后端实现；README / USAGE / repo-layout 对账（"comptime 注册"、`countTokens()`、"sqlite-vec 语义去重"） | 692/699 |
+
+**删前逐项分析（用户要求）**：每项"原来做什么 / 被谁替代"见本节提交信息与 2026-12-29 的分析记录；**保留** φ 剪枝 `pruneWeakEdges`（函数完整，所有边权恒 1.0 所以从未生效，等边权）、黄金分割 `goldenSectionSearch`（从没调用，可接 `scripts/memory_baseline.zig` 的阈值调优）、`ropeRotateInto`（RoPE 裁决留档）、`check_permissions_fn` 槽；**π 索引**（`PiRingBuffer.getByPiIndex/piIterator`，消费者"经验回放喂反思"已随反思引擎删除；DESIGN 对账表 §一"piSample"那行失实）**待用户裁定**。
+
+**残余**：R2 基线仍有 3 条（util/attachment → task、util/env_context → tools ×2，A4 未做）；Phase B（Esc 撤回 ×4 合一、压缩/重试梯子抽 turn/）与 Phase C（回合状态机）未开始。

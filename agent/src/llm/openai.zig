@@ -10,7 +10,6 @@ const provider = @import("provider.zig");
 const http_body = @import("../util/http_body.zig");
 const message = @import("message.zig");
 const streaming_mod = @import("streaming.zig");
-const tokens_mod = @import("../util/tokens.zig");
 
 pub const OpenAIConfig = struct {
     api_key: []const u8,
@@ -79,7 +78,6 @@ pub const OpenAIProvider = struct {
             .vtable = &.{
                 .complete_fn = complete,
                 .stream_fn = stream,
-                .count_tokens_fn = countTokens,
                 .supports_tool_use_fn = supportsToolUse,
                 .supports_streaming_fn = supportsStreaming,
                 .deinit_fn = deinitVTable,
@@ -343,11 +341,6 @@ pub const OpenAIProvider = struct {
             error.ConnectionResetByPeer, error.BrokenPipe => provider.ProviderError.NetworkTimeout,
             else => provider.ProviderError.ServerError,
         };
-    }
-
-    fn countTokens(ptr: *anyopaque, text: []const u8) anyerror!u32 {
-        _ = ptr;
-        return tokens_mod.estimateTokens(text);
     }
 
     fn supportsToolUse(ptr: *anyopaque) bool {

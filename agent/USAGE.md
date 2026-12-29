@@ -143,7 +143,7 @@ tar xzf ziv-0.9.6-aarch64-macos.tar.gz && ./ziv-aarch64-macos
 
 | 路径（相对锚点根） | 内容 |
 |------|------|
-| `.ziv/memory.db` | SQLite 情景记忆库（含 -shm/-wal，跨会话；v0.9.0 起内嵌 sqlite-vec 做语义去重）。**项目层**：只在本项目注入 |
+| `.ziv/memory.db` | SQLite 情景记忆库（含 -shm/-wal，跨会话；v0.9.0 起内嵌 sqlite-vec 做向量索引——读它的只有 `/memory search` 的"相近"栏，**查重是 `fact_dedup` 的词面规则**；此前文档写"语义去重"对应的是从未接入生产路径的 `isSemanticDup`，2026-12-29 已删）。**项目层**：只在本项目注入 |
 | `~/.local/share/ziv/memory.db` | **用户层**记忆库（2026-11-27 续批，不在锚点下）：模型判为 `user_preference` 的事实写在这里，所有项目一起注入。位置随 `$XDG_DATA_HOME`；没有 HOME 或目录不可写时自动没有这一层，一切照旧只写项目层 |
 | `.ziv/sessions.db` | 会话库（v0.8.0 起，/resume 恢复用，含未正常退出标记） |
 | `.ziv/index.db` | 代码索引（FTS5，v0.8.0 起；/stats 的 Code context 指标来自此） |
@@ -519,7 +519,7 @@ ziv> 已恢复会话 #41：24 条消息（~8100 tokens · 模型 gpt-4o · 模�
 Ziv Agent v0.9.3
 ├── math/           数学常数核心 (pi, e, phi)
 ├── llm/            多 LLM 后端 (Claude, OpenAI, Ollama) + 流式 + 消息压缩
-├── tools/          comptime 工具系统 (21 内置工具 + agent/ToolRecall 动态工具) + 权限 + 编排
+├── tools/          工具系统（21 内置的编译期静态表 + RuntimeRegistry 运行时注册表：agent / ScheduleWakeup / ToolRecall / mcp__* 动态注册）+ 权限 + 编排
 ├── agent/          子代理执行器 (subagent) + 非交互一发 (oneshot)
 ├── turn/           回合子系统 (流式/工具/历史压缩/ask)
 ├── commands/       斜杠命令分发 (dispatch/config_menu/history_cmds)
@@ -566,13 +566,13 @@ Ziv Agent v0.9.3
 | **OpenAI** | 需要 API Key | 完整实现 (GPT-4o 等)；`openai_base_url` 指向兼容网关可接 glm/deepseek 等 |
 | **Ollama** (本地) | 需要 Ollama 运行 | 完整实现 (llama3.2 等)，2026-12-15 对真服务器（0.40）验过两轮工具调用：请求带 `num_ctx` = ziv 的有效上下文窗口（见 `context_window`）、`stream` 显式写（Ollama 默认 true，非流式路径此前拿到的是分片）、最后一行随 `done` 一起到的 `tool_calls` 能读到（此前流式下的工具调用从未执行）、首字节等待给 180s 下限（冷加载 + 预填本机 14B 实测 57s，按网关的 32s 预算会被杀掉再重试）；**没有工具能力的模型**（`/api/show` 的 capabilities 里没有 `tools`，如 codegeex4、gemma2）请求里不带工具说明书——此前这类模型在 ziv 里一律 400，现在可以当纯聊天模型用（2026-12-16） |
 
-统一接口（comptime vtable）：`complete()` 同步 · `stream()` SSE 流式（REPL 默认）· `countTokens()` 估算。模型名自动路由（`claude-*`/`gpt-*`/其他），`default_backend` 显式覆盖。
+统一接口（手写 vtable）：`complete()` 同步 · `stream()` SSE 流式（REPL 默认）。模型名自动路由（`claude-*`/`gpt-*`/其他），`default_backend` 显式覆盖。
 
 **请求体 UTF-8 清洗**（v0.9.1）：非法 UTF-8 字节在出网前被清洗净化——网关对脏字节的 400 InvalidRequest 不再发生。
 
 ### 5.3 工具系统（21 内置 + 动态）
 
-comptime 泛型注册，零运行时开销。每个工具支持并发安全检查（输入级）、破坏性检测（输入级）、输入验证、权限检查、别名匹配。
+内置工具是编译期静态表（`registry.default_tools`），注册表在运行时（`tools/runtime_registry.zig` 的 `RuntimeRegistry`：内置 + agent / ScheduleWakeup / ToolRecall / mcp__\* 动态注册；2026-12-29 起不再有 comptime 泛型注册器——它只剩自己的测试在用）。每个工具支持并发安全检查（输入级）、破坏性检测（输入级）、权限检查、别名匹配。
 
 | 工具 | 别名 | 类型 | 并发安全 | 说明 |
 |------|------|------|----------|------|

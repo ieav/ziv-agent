@@ -6435,7 +6435,6 @@ const FakeProvider = struct {
     const vtable = llm.provider.ProviderVTable{
         .complete_fn = complete,
         .stream_fn = stream,
-        .count_tokens_fn = null,
         .supports_tool_use_fn = noToolUse,
         .supports_streaming_fn = noToolUse,
         .deinit_fn = noDeinit,

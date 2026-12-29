@@ -804,7 +804,6 @@ test "isContextOverflowBody recognizes gateway overflow wording" {
 pub const ProviderVTable = struct {
     complete_fn: *const fn (*anyopaque, []const Message, CompleteOptions) anyerror!CompleteResponse,
     stream_fn: *const fn (*anyopaque, []const Message, CompleteOptions, ?*anyopaque, *const StreamCallback) anyerror!void,
-    count_tokens_fn: ?*const fn (*anyopaque, []const u8) anyerror!u32,
     supports_tool_use_fn: *const fn (*anyopaque) bool,
     supports_streaming_fn: *const fn (*anyopaque) bool,
     deinit_fn: *const fn (*anyopaque) void,
@@ -828,13 +827,10 @@ pub const Provider = struct {
         return self.vtable.stream_fn(self.ptr, messages, opts, ctx, cb);
     }
 
-    pub fn countTokens(self: Provider, text: []const u8) anyerror!u32 {
-        if (self.vtable.count_tokens_fn) |fn_ptr| {
-            return fn_ptr(self.ptr, text);
-        }
-        // Char-class-aware estimate (CJK-aware) — see util/tokens.zig.
-        return @import("../util/tokens.zig").estimateTokens(text);
-    }
+    // 2026-12-29 P65 A5c：`countTokens` vtable 槽已删——零调用方；token 估算走
+    // turn/history.zig 的 estimateHistoryTokens + 网关 usage 校准（token_calib），
+    // 三套各说各话的估算口径是审计点名的混乱源。真要精确计数（Anthropic 有
+    // count_tokens API）时 10 行加回。
 
     pub fn supportsToolUse(self: Provider) bool {
         return self.vtable.supports_tool_use_fn(self.ptr);

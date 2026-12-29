@@ -45,7 +45,6 @@ pub const ClaudeProvider = struct {
             .vtable = &.{
                 .complete_fn = complete,
                 .stream_fn = stream,
-                .count_tokens_fn = countTokens,
                 .supports_tool_use_fn = supportsToolUse,
                 .supports_streaming_fn = supportsStreaming,
                 .deinit_fn = deinitVTable,
@@ -270,12 +269,6 @@ pub const ClaudeProvider = struct {
             .truncated_calls = agg.truncated,
             .malformed_calls = agg.malformed,
         } });
-    }
-
-    fn countTokens(ptr: *anyopaque, text: []const u8) anyerror!u32 {
-        _ = ptr;
-        // Rough estimate: ~3.5 chars per token for Claude
-        return @intCast(@divTrunc(text.len * 10, 35));
     }
 
     fn supportsToolUse(ptr: *anyopaque) bool {

@@ -72,9 +72,9 @@
 | `hooks/` | hooks 系统（pre-block / post-side-effect / matcher） |
 | `skills/` | skill 加载 loader + 工具门 gate（`tools:` 声明强制） |
 | `rules/` | ziv.md 项目规则块的解析与热加载 |
-| `runtime/` | 运行时自诊断：健康检测规则（每条产 CheckResult + 修复建议）、监控 monitor、错误处理、决策追踪 |
+| `runtime/` | 运行时自诊断：健康检测规则（每条产 CheckResult + 修复建议）、监控 monitor、决策追踪、`/diagnose`（`error_handler.zig` 2026-12-29 已删——错误面是退避梯子 + 红标签） |
 | `checkpoint/` | 文件历史 file_history、操作日志 op_log、回滚 rollback |
-| `task/` | 并发基建：mpsc 队列、事件总线 event_bus、cron；**线程池 thread_pool 已退役**（二进制零符号，工具批次改用按批 `std.Thread.spawn`） |
+| `task/` | 并发基建：BoundedMPSC 队列、事件环 event_bus（emit + summarize，pub/sub 半边 2026-12-29 已删）、cron；`thread_pool.zig` 2026-12-29 已删（工具批次按批 `std.Thread.spawn`，子代理自带 worker 池） |
 | `math/` | 数学原语：π 环形缓冲、e 增长/sigmoid、φ 浓缩（Fibonacci 哈希 / 黄金分割搜索）——设计三件套的落点 |
 | `util/` | 基础设施：termio（终端模式）、lineinput（输入区/region）、menu、cleanup、zivroot（锚点）、env、http_body（HTTP 响应体按协商编码解压后读取——`llm` 非流式、`/config` 模型列表、远程 MCP 共用）、`image_prep`（图片预处理：stb 解码 → 铺白 → 长边 1568 → JPEG，2026-12-16）、`clipboard`（Ctrl+V 读系统剪贴板里的图，macOS osascript）、diff… |
 | `tests/` | e2e（`agent_e2e.zig`，进程内 mock 网关）+ 集成测试 + **结构护栏 `guards.zig`**（2026-12-29：目录级 import 图 R1-R5 带只减不增的基线；命令目录 ↔ dispatch 一致性） |
