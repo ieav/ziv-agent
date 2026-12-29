@@ -101,6 +101,12 @@ pub const McpSession = struct {
         /// the permission gate still asks — but it makes the tool eligible
         /// for parallel execution (serialized per-session by call_mutex).
         read_only: bool = false,
+        /// Server-declared `annotations.destructiveHint == true`（2026-12-29，
+        /// P65 2.5）。只认**显式** true：MCP 规范写的是"缺省 true"，但 ziv 此前
+        /// 对所有 MCP 工具按非破坏性处理，这里不把未标注的一刀切改成破坏性
+        /// （否则 auto 模式下每个没写 annotations 的 MCP 工具第一次都被拒）；
+        /// 要收紧请配 ask 规则。声明的效果：accept_edits 不放行、auto 两步口径。
+        destructive: bool = false,
     };
 
     pub const TrampolineCtx = struct {
@@ -380,6 +386,7 @@ pub const McpSession = struct {
                 .description = desc,
                 .schema = schema,
                 .read_only = toolIsReadOnly(tool),
+                .destructive = toolIsDestructive(tool),
             });
         }
     }
@@ -390,6 +397,14 @@ pub const McpSession = struct {
         const ann = tool.object.get("annotations") orelse return false;
         if (ann != .object) return false;
         const hint = ann.object.get("readOnlyHint") orelse return false;
+        return hint == .bool and hint.bool;
+    }
+
+    /// `annotations.destructiveHint == true`（显式才算；见 ToolMeta.destructive）。
+    fn toolIsDestructive(tool: std.json.Value) bool {
+        const ann = tool.object.get("annotations") orelse return false;
+        if (ann != .object) return false;
+        const hint = ann.object.get("destructiveHint") orelse return false;
         return hint == .bool and hint.bool;
     }
 
@@ -587,7 +602,16 @@ pub fn bridgeSessionTools(
         // 器自宣（Unverified claim），默认不采信——default 模式维持 ask
         // 门；settings.mcp_trust_readonly_hint=true 才按只读放行（重连
         // 生效）。并发标志仍取 hint：并行安全与授权宽窄是两回事。
-        try reg.registerDynamic(full, meta.description, meta.schema, trampoline, tc, meta.read_only, trust_readonly_hint and meta.read_only);
+        // destructiveHint（2026-12-29，P65 2.5）：服务器显式声明的破坏性工具进
+        // 管道的破坏性口径——此前 is_destructive 恒 false，accept_edits 直接放行。
+        const trusted_ro = trust_readonly_hint and meta.read_only;
+        try reg.registerDynamicOpts(full, meta.description, meta.schema, trampoline, tc, .{
+            .concurrency_safe = meta.read_only,
+            .read_only = trusted_ro,
+            // 两个 hint 矛盾（既说只读又说破坏性）：采信了只读就不算破坏性——
+            // 否则 auto 模式下一个"只读"工具会先进两步口径被拒一次。
+            .is_destructive = meta.destructive and !trusted_ro,
+        });
     }
 }
 
@@ -644,8 +668,8 @@ test "captureTools parses annotations.readOnlyHint" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const tools = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
-        \\[{"name":"ro_tool","description":"d","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}},
-        \\ {"name":"rw_tool","description":"d","annotations":{"readOnlyHint":false}},
+        \\[{"name":"ro_tool","description":"d","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false}},
+        \\ {"name":"rw_tool","description":"d","annotations":{"readOnlyHint":false,"destructiveHint":true}},
         \\ {"name":"plain_tool","description":"d"}]
     , .{});
 
@@ -656,6 +680,11 @@ test "captureTools parses annotations.readOnlyHint" {
     try std.testing.expect(!sess.tool_defs.items[1].read_only);
     try std.testing.expect(!sess.tool_defs.items[2].read_only);
     try std.testing.expectEqualStrings("ro_tool", sess.tool_names.items[0]);
+    // destructiveHint 只认显式 true（2026-12-29，P65 2.5）：未标注的 plain_tool
+    // 不是破坏性——与规范的"缺省 true"不同，见 ToolMeta.destructive。
+    try std.testing.expect(!sess.tool_defs.items[0].destructive);
+    try std.testing.expect(sess.tool_defs.items[1].destructive);
+    try std.testing.expect(!sess.tool_defs.items[2].destructive);
 }
 
 test "captureToolsPage validates reply shape and follows cursor" {
@@ -878,4 +907,3 @@ fn scratchArena(io: std.Io) std.mem.Allocator {
     if (scratch_arena_state == null) scratch_arena_state = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     return scratch_arena_state.?.allocator();
 }
-

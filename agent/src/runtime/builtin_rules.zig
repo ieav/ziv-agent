@@ -18,9 +18,11 @@ pub fn checkMemory(ctx: *rules.RuntimeContext) rules.CheckResult {
                 .metric_current = ratio,
                 .metric_threshold = 0.8,
                 .suggested_fixes = &.{
-                    .{ .description = "φ 浓缩记忆", .action_type = .auto_fixable, .auto_fixable = true },
-                    .{ .description = "清理过期记忆", .action_type = .auto_fixable, .auto_fixable = true },
-                    .{ .description = "用户选择保留/删除", .action_type = .user_input_needed, .auto_fixable = false },
+                    // 这条规则现在量的是**进程 RSS**（2026-12-29，P65 2.5），不是记忆库——
+                    // 旧的"φ 浓缩记忆 / 清理过期记忆"对进程内存无能为力。
+                    .{ .description = "重启 ziv：泄漏的内存只有进程退出才归还（/quit 后重开，会话可 /resume）", .action_type = .user_input_needed, .auto_fixable = false },
+                    .{ .description = "/clear 开始新会话：释放对话历史与图片", .action_type = .clear_data, .auto_fixable = false },
+                    .{ .description = "连续几个会话都涨到这条线就是泄漏：带 /stats 与 /context 的输出报 bug", .action_type = .user_input_needed, .auto_fixable = false },
                 },
             },
         };

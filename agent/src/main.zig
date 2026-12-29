@@ -114,6 +114,7 @@ test {
     _ = @import("util/find_executable.zig");
     _ = @import("util/format.zig");
     _ = @import("util/version.zig");
+    _ = @import("util/rss.zig"); // 2026-12-29 P65 2.5：mem_usage_high 规则的 RSS 数据源
     _ = @import("util/fs_ops.zig");
     _ = @import("util/glob_match.zig");
     _ = @import("util/http_body.zig");

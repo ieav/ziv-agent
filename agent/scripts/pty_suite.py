@@ -6140,7 +6140,11 @@ def s71_session_rules():
                 raise Fail(f"the subagent's system prompt lacks the rule the user stated this session: {sys_txt[-400:]!r}")
 
             z.send("/context\r")
-            z.read_until("未启用 [mem_usage_high]", 10)
+            # 2026-12-29（P65 2.5）：mem_usage_high 喂上真 RSS 后不再是"未启用"——
+            # 剩下没有数据源的只有 concurrency_pressure。
+            ctx_txt = z.read_until("未启用 [concurrency_pressure]", 10)
+            if "未启用 [mem_usage_high]" in ctx_txt:
+                raise Fail("mem_usage_high still listed as idle although RSS is readable")
 
             z.send("/clear\r")
             z.read_until("Conversation cleared", 10)
@@ -7189,6 +7193,97 @@ def s97_context_pct_red_when_hot():
     finally:
         z.close()
 
+def s100_auto_denial_loop_falls_back_to_user():
+    """auto 模式连续拒绝后的回退提示模式（2026-12-29，TODO P65 2.5）。
+    mock：主回合（流式）前 6 次都回 FileWrite 调用（路径各异，绕开分类器缓存），
+    之后回文字；非流式请求 = 分类器裁决，恒回 "BLOCK: …"。
+    ① 前 5 次被分类器拒 → 第 6 次**不再问分类器**（分类器请求数停在 5）、直接
+    弹 y/N，并打一行"分类器本回合暂停"；答 y 才写文件。
+    ② 下一条真实用户输入后解除：新一轮的分类器又被问到（请求数 6）、照旧拒。"""
+    import threading, http.server, json as _json
+    state = {"main_n": 0, "cls_n": 0}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            if body.get("stream"):
+                state["main_n"] += 1
+                if state["main_n"] <= 6 or state["main_n"] == 8:
+                    name = f"s100_{state['main_n']}.txt"
+                    deltas = [{"tool_calls": [{"index": 0, "id": f"c{state['main_n']}", "type": "function", "function": {
+                        "name": "FileWrite", "arguments": _json.dumps({"path": name, "content": "x"})}}]}]
+                else:
+                    deltas = [{"content": "done"}]
+                self.send_response(200); self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                for d in deltas:
+                    self.wfile.write(f"data: {_json.dumps({'choices': [{'index': 0, 'delta': d}]})}\n\n".encode())
+                fin = _json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                   "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+                self.wfile.write(f"data: {fin}\n\ndata: [DONE]\n\n".encode())
+                return
+            state["cls_n"] += 1
+            resp = _json.dumps({"choices": [{"message": {"role": "assistant", "content": "BLOCK: unsafe test"}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 5, "completion_tokens": 1}}).encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(resp))); self.end_headers(); self.wfile.write(resp)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def plain(text: str) -> str:
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", text)
+
+    d = tempfile.mkdtemp(prefix="ziv-s100-")
+    try:
+        z = ZivSession(reuse_dir=d, settings=_json.dumps({"permission_mode": "auto",
+                                                          "tool_output_display": "full",
+                                                          "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{port}/v1"}}))
+        try:
+            z.wait_prompt()
+            # ① 五次分类器拒绝 → 第六次直接问用户，分类器不再被请求。
+            z.clear_buf()
+            z.send("write the files\r")
+            out = plain(z.read_until("Allow? [y/N/a]", 60))
+            denied = out.count("[Permission denied:")
+            if denied != 5:
+                raise Fail(f"expected 5 classifier denials before the fallback, saw {denied}")
+            if state["cls_n"] != 5:
+                raise Fail(f"classifier was still consulted after 5 denials ({state['cls_n']} requests)")
+            if "分类器本回合暂停" not in out:
+                raise Fail("the suspension notice was not printed")
+            if os.path.exists(os.path.join(d, "s100_6.txt")):
+                raise Fail("the 6th write ran before the user answered")
+            z.clear_buf()
+            z.send("y\r")
+            z.read_until("done", 60)
+            if not os.path.exists(os.path.join(d, "s100_6.txt")):
+                raise Fail("the approved 6th write did not create the file")
+            z.drain(1.0)  # 回合收尾（wait_prompt 只认启动横幅，回合后用 drain）
+            # ② 下一条真实输入解除暂停：分类器重新被问、照旧拒、不弹 y/N。
+            z.clear_buf()
+            z.send("more\r")
+            out2 = plain(z.read_until("done", 60))
+            if state["cls_n"] != 6:
+                raise Fail(f"suspension was not lifted at the next real user input (classifier requests: {state['cls_n']})")
+            if "Allow? [y/N/a]" in out2 or "[Permission denied:" not in out2:
+                raise Fail("the turn after a real user input did not go back through the classifier")
+            if os.path.exists(os.path.join(d, "s100_8.txt")):
+                raise Fail("a classifier-denied write created a file")
+            quit_and_wait(z)
+            return "auto: 5 classifier denials → the 6th asks the user (classifier not consulted); next real input lifts it ✓"
+        finally:
+            z.close()
+    finally:
+        srv.shutdown()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -7288,6 +7383,7 @@ SCENARIOS = [
     ("S97 the prompt's context % turns red at >=80% (context_window); transcript echoes stay plain", s97_context_pct_red_when_hot),
     ("S98 exit drains CSI-u keys arriving after the settle window, until exit — /quit, double Ctrl-C, Ctrl-D", s98_exit_drains_beyond_settle),
     ("S99 layout margins: body wraps at W-1 (right gap 1 col); tables indented 1 col from the left edge", s99_layout_margins),
+    ("S100 auto mode: 5 classifier denials in a row → the next gray-area call asks the user (classifier suspended); next real input lifts it", s100_auto_denial_loop_falls_back_to_user),
 ]
 
 

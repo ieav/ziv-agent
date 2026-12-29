@@ -74,6 +74,8 @@ pub const RuntimeRegistry = struct {
     /// which are serialized per-session by McpSession's call mutex (so the
     /// claim being wrong cannot corrupt the wire, only overserialize).
     /// Rejects name collisions with anything already registered.
+    /// 非破坏性（is_destructive=false）的便捷形态；要声明破坏性用
+    /// registerDynamicOpts（2026-12-29，P65 2.5）。
     pub fn registerDynamic(
         self: *Self,
         name: []const u8,
@@ -82,6 +84,16 @@ pub const RuntimeRegistry = struct {
         execute_ctx_fn: *const fn (?*anyopaque, std.mem.Allocator, std.json.Value, std.Io) anyerror!registry.ToolResult,
         execute_ctx: ?*anyopaque,
         concurrency_safe: bool,
+        read_only: bool,
+    ) !void {
+        try self.registerDynamicOpts(name, description, input_schema, execute_ctx_fn, execute_ctx, .{
+            .concurrency_safe = concurrency_safe,
+            .read_only = read_only,
+        });
+    }
+
+    pub const DynamicOpts = struct {
+        concurrency_safe: bool,
         /// 复审 🟡7（2026-11-19）：动态工具的只读声明与并发安全解耦——
         /// ScheduleWakeup 只碰内存/时间（read_only=true → default 免询、
         /// plan 放行）但不可并发（会话级 auto_submit 槽位）。MCP 的
@@ -89,6 +101,22 @@ pub const RuntimeRegistry = struct {
         /// （🔴2：default 模式维持 ask 门，见 mcp/session.zig 调用点）；
         /// agent 工具两者皆否。
         read_only: bool,
+        /// 破坏性声明（2026-12-29，P65 2.5）：MCP 桥接传服务器的
+        /// `annotations.destructiveHint == true`（显式声明才认，未标注按非破坏
+        /// 性——与 MCP 规范的"缺省 true"不同，见 mcp/session.zig）。破坏性在
+        /// 管道里的效果：accept_edits 不再放行、auto 走两步口径、plan 照旧拒。
+        /// agent / ScheduleWakeup / ToolRecall 都是非破坏性。
+        is_destructive: bool = false,
+    };
+
+    pub fn registerDynamicOpts(
+        self: *Self,
+        name: []const u8,
+        description: []const u8,
+        input_schema: []const u8,
+        execute_ctx_fn: *const fn (?*anyopaque, std.mem.Allocator, std.json.Value, std.Io) anyerror!registry.ToolResult,
+        execute_ctx: ?*anyopaque,
+        opts: DynamicOpts,
     ) !void {
         if (self.findByName(name) != null) return error.ToolNameTaken;
         if (self.defs_cache) |c| self.allocator.free(c);
@@ -101,11 +129,12 @@ pub const RuntimeRegistry = struct {
                 .execute_fn = unreachable_fn,
                 .execute_ctx_fn = execute_ctx_fn,
                 .execute_ctx = execute_ctx,
-                .is_read_only = read_only,
-                // MCP tools are unauditable → "destructive unknown": the
-                // permission gate asks regardless of the concurrency flag.
-                .is_destructive = false,
-                .is_concurrency_safe_fn = if (concurrency_safe) dynamicConcurrencySafe else null,
+                .is_read_only = opts.read_only,
+                // MCP 工具不可审计：default 模式下 ask 门来自 is_read_only=false
+                //（旧注释写"destructive unknown"，实际此前恒为 false）；
+                // 现在只有服务器显式声明 destructiveHint 才标破坏性。
+                .is_destructive = opts.is_destructive,
+                .is_concurrency_safe_fn = if (opts.concurrency_safe) dynamicConcurrencySafe else null,
             },
             .owned = true,
         });
@@ -242,4 +271,20 @@ test "RuntimeRegistry: dynamic register, lookup, prefix removal" {
     try std.testing.expect(reg.findByName("mcp__srv__echo") == null);
     try std.testing.expectEqual(registry.default_tools.len, reg.count());
     try std.testing.expectEqual(registry.default_tools.len, reg.toolSpecs().len);
+}
+
+test "RuntimeRegistry: registerDynamicOpts carries a destructive declaration (2026-12-29)" {
+    // P65 2.5：此前 MCP 工具的 is_destructive 恒为 false——服务器显式声明的
+    // destructiveHint 被忽略，accept_edits 放行、auto 不走两步口径。
+    var reg = RuntimeRegistry.init(std.testing.allocator);
+    defer reg.deinit();
+    try reg.registerDynamicOpts("mcp__fs__delete", "Delete", "{}", testExec, null, .{ .concurrency_safe = false, .read_only = false, .is_destructive = true });
+    try reg.registerDynamic("mcp__fs__echo", "Echo", "{}", testExec, null, false, false);
+    try std.testing.expect(reg.findByName("mcp__fs__delete").?.isDestructive(.null));
+    try std.testing.expect(!reg.findByName("mcp__fs__echo").?.isDestructive(.null));
+    // 破坏性声明进管道：accept_edits 不再自动放行它（回落 ask）。
+    const auth = @import("auth_mode.zig");
+    const ctx = registry.PermissionContext{ .mode = .accept_edits, .allow_rules = &.{}, .deny_rules = &.{}, .ask_rules = &.{} };
+    try std.testing.expect(auth.checkToolPermission(reg.findByName("mcp__fs__delete").?, .null, &ctx) == .ask);
+    try std.testing.expect(auth.checkToolPermission(reg.findByName("mcp__fs__echo").?, .null, &ctx) == .allow);
 }

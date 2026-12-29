@@ -313,6 +313,27 @@ pub fn resetDestructiveGate(alloc: std.mem.Allocator) void {
     destructive_gate.reset(alloc);
 }
 
+/// 两步口径的键（2026-12-29，P65 2.5）：Bash 用命令原文；没有 command 字段的
+/// 破坏性工具（MCP 的 destructiveHint、MemoryForget…）此前键恒为 `""`——所有
+/// 这类工具共用一个槽：第一个被拒后其余全变 ask_user、点头也记不住。现在
+/// 用"工具名 + 入参 JSON"。
+fn destructiveKey(alloc: std.mem.Allocator, tool_def: *const registry.ToolDefinition, input: std.json.Value, buf: []u8) []const u8 {
+    if (registry.getStringField(input, "command")) |cmd| return std.mem.trim(u8, cmd, " \t\r\n");
+    const json = std.json.Stringify.valueAlloc(alloc, input, .{}) catch return tool_def.name;
+    defer alloc.free(json);
+    return std.mem.print(buf, "{s} {s}", .{ tool_def.name, json }) catch tool_def.name;
+}
+
+/// DenialTracker 的"回退提示模式"（2026-12-29，P65 2.5）：auto 模式下连续 5 次
+/// 拒绝 = 模型在跟分类器 / 规则兜圈子——本回合余下的灰区裁决不再交分类器，
+/// 直接问用户（y/N 里答 `a` 能学规则，正是绕出循环的出口）。下一条真实用户
+/// 输入时解除（repl 提示符处）；dont_ask 不回退（用户显式选了"一律拒"）。
+var classifier_suspended: bool = false;
+
+pub fn resetClassifierSuspension() void {
+    classifier_suspended = false;
+}
+
 /// 最近一次权限门拒绝的原因（借用 decision 里的静态文案；repl 取去写进
 /// tool_result，下次进门清空）。
 pub var last_denial_reason: ?[]const u8 = null;
@@ -355,7 +376,8 @@ pub fn permissionGate(
         // 破坏性命令（2026-12-15，用户裁定）：不交给分类器。第一次直接拒，并在
         // 给模型的回话里说明「用户明确要的话原样重发一次」；原样重发 → 下面
         // 的 y/N 由用户本人答；点头过的本会话内不再问。
-        const dkey = registry.getStringField(input, "command") orelse "";
+        var dkey_buf: [512]u8 = undefined;
+        const dkey = destructiveKey(alloc, tool_def, input, &dkey_buf);
         switch (destructive_gate.verdict(dkey)) {
             .approved => decision = .{ .allow = {} },
             .ask_user => {
@@ -369,7 +391,10 @@ pub fn permissionGate(
             },
         }
     } else if (mode == .auto and decision == .ask and !decision.ask.must_ask_user) {
-        if (switcher.getProvider() catch null) |p| {
+        if (classifier_suspended) {
+            // 回退提示模式（见 classifier_suspended 的说明）：不问分类器，直接问用户。
+            decision.ask.message = "permission required — the auto-mode classifier is suspended for the rest of this turn after repeated denials; answer 'a' to add an allow rule and break the loop";
+        } else if (switcher.getProvider() catch null) |p| {
             var lc = classifier_mod.LLMClassifier.init(alloc, p, switcher.modelName());
             lc.effort = effort_mod.auxEffort(effort_mod.parseSetting(switcher.settings.reasoning_effort) orelse .max);
             // 分类器失败：decision 保持 .ask → 走下面的交互 y/N。不放行
@@ -399,6 +424,12 @@ pub fn permissionGate(
             last_denial_reason = d.message;
             if (denials.recordDenial()) {
                 std.Io.Writer.print(ow, "  [{d} consecutive denials — the agent is being starved; try /mode, an allow rule, or /config]\n", .{denials.consecutive_denials}) catch {};
+                // auto：本回合余下的灰区裁决改问用户（DenialTracker 文档一直写着
+                // "Falls back to prompting mode"，此前只打印一行）。
+                if (mode == .auto and !classifier_suspended) {
+                    classifier_suspended = true;
+                    std.Io.Writer.print(ow, "  [auto：分类器本回合暂停，需要确认的操作直接问你]\n", .{}) catch {};
+                }
             }
             std.Io.Writer.print(ow, "  [Permission denied: {s}]\n", .{d.message}) catch {};
             try std.Io.File.Writer.flush(file_writer);
@@ -475,9 +506,11 @@ pub fn permissionGate(
                 return false;
             }
             denials.recordApproval();
-            // 破坏性命令的第二次：用户点过头了，本会话内记住这一条。
+            // 破坏性命令的第二次：用户点过头了，本会话内记住这一条（键与两步
+            // 口径同一套：Bash 用命令原文，其它破坏性工具用工具名 + 入参）。
             if (destructive_asked) {
-                if (registry.getStringField(input, "command")) |ck| destructive_gate.noteApproved(alloc, std.mem.trim(u8, ck, " \t\r\n"));
+                var dkey_buf: [512]u8 = undefined;
+                destructive_gate.noteApproved(alloc, destructiveKey(alloc, tool_def, input, &dkey_buf));
             }
             // 带写权限的子代理派发（2026-12-14，TODO P60 B5）：用户批准 = 这一次
             // 派发的文件编辑放行。标记给 dispatch 取用（它取走即清零）；只对

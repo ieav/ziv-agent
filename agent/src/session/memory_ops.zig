@@ -17,6 +17,7 @@ const worth = @import("../memory/worth.zig");
 const knowledge_graph = @import("../knowledge/graph.zig");
 const task_mod = @import("../task/mod.zig");
 const util_time = @import("../util/time.zig");
+const rss_mod = @import("../util/rss.zig");
 const logger = @import("../util/log.zig");
 const effort_mod = @import("../llm/effort.zig");
 const menu = @import("../util/menu.zig");
@@ -2169,8 +2170,12 @@ pub fn healthCheckTask(opaque_ctx: ?*anyopaque) anyerror!void {
         }
     }
     hc.monitor.updateContext(.{
-        .memory_used_bytes = 0, // RSS not cheaply readable; rule idles
-        .memory_limit_bytes = 100 * 1024 * 1024,
+        // RSS（2026-12-29，P65 2.5）：此前恒为 0，规则永远"通过"。实测 pty 套件
+        // 里的活会话 18–28 MB；上限 256 MB（规则在 80% ≈ 205 MB 报警）——一次
+        // dispatch 泄 20 MB 的量级十几次才到，正常会话（含几张 1568px 的图）
+        // 远够不到。读不到（Windows）= 0 → 规则照旧 pass、/context 标未启用。
+        .memory_used_bytes = rss_mod.residentBytes() orelse 0,
+        .memory_limit_bytes = 256 * 1024 * 1024,
         .memory_entry_count = entry_count,
         .api_calls_last_minute = calls,
         .api_rate_limit = 60,

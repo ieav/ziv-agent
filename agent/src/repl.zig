@@ -2094,6 +2094,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // wakeup 都走上面分支）才重置 Stop 续跑计数。排队输入不重置
             // 属保守方向：上限更易触发，死循环防护只强不弱。
             if (maybe_line != null) stop_hook_continues = 0;
+            // auto 分类器的"回退提示模式"（2026-12-29，P65 2.5）只管一个回合：
+            // 下一条真实用户输入时解除。
+            if (maybe_line != null) turn_ask.resetClassifierSuspension();
         }
         const line = maybe_line orelse {
             // Ctrl-D on an empty line (EOF): same session-end cleanup as

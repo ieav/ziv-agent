@@ -83,8 +83,7 @@ pub const SessionStore = struct {
             \\    cwd TEXT NOT NULL,
             \\    model TEXT NOT NULL,
             \\    permission_mode TEXT NOT NULL,
-            \\    first_line TEXT,
-            \\    resumed_from INTEGER
+            \\    first_line TEXT
             \\);
         );
         try self.db.exec(

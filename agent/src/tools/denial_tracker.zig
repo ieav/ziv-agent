@@ -1,11 +1,18 @@
 /// Denial tracker — track consecutive permission denials to prevent loops.
 /// Falls back to prompting mode after too many consecutive denials.
+///
+/// 落地（2026-12-29，P65 2.5；此前这句只是承诺，实际只打一行警告）：
+///   · auto 模式：连续拒绝到阈值后，本回合余下的灰区裁决不再交 LLM 分类器，
+///     直接问用户（turn/ask.zig 的 classifier_suspended；下一条真实用户输入
+///     时解除）；
+///   · 其它模式：只打印提示（default 本来就在问；dont_ask 是用户显式选的
+///     "一律拒"，不回退）。
 const std = @import("std");
 
 pub const DenialTracker = struct {
     consecutive_denials: u32,
     total_denials: u32,
-    max_consecutive: u32, // threshold to fall back to prompt mode
+    max_consecutive: u32, // threshold to fall back to prompt mode (auto) / warn (others)
 
     const Self = @This();
 

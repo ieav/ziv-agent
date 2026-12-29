@@ -11,9 +11,9 @@
 ///     healthCheckTask）、`/context` 的检测规则栏、**退出存档的会话信号**
 ///     （哪些规则没过、各几次——给教训提取当线索，见 memory_ops
 ///     sessionSignalsText）、本文件自己的计数（runChecksCounted）。
-///   · 哪些规则真的有数据源：`ruleHasDataSource`。没有的（内存占用、并发
-///     压力——RSS / 在飞任务数没有便宜的读法）在 /context 里如实标"未启用"，
-///     不再显示成"全部通过"。
+///   · 哪些规则真的有数据源：`ruleHasDataSource`。没有的（并发压力——在飞任务
+///     数没有便宜的读法；内存占用自 2026-12-29 起喂 RSS，Windows 上仍无）在
+///     /context 里如实标"未启用"，不再显示成"全部通过"。
 const std = @import("std");
 const rules = @import("rules.zig");
 pub const FailedCheck = rules.FailedCheck;
@@ -137,12 +137,11 @@ pub const RuntimeMonitor = struct {
 
     /// 这条规则有没有真的数据源。没有的规则喂的是常量，永远不会没过——
     /// 报"通过"是假安心，/context 里标"未启用"。
+    /// mem_usage_high 自 2026-12-29（P65 2.5）起喂 RSS：读得到的平台启用，
+    /// 读不到的（Windows）仍标未启用。concurrency_pressure 仍无数据源。
     pub fn ruleHasDataSource(rule_id: []const u8) bool {
-        const idle = [_][]const u8{ "mem_usage_high", "concurrency_pressure" };
-        for (idle) |id| {
-            if (std.mem.eql(u8, rule_id, id)) return false;
-        }
-        return true;
+        if (std.mem.eql(u8, rule_id, "mem_usage_high")) return @import("../util/rss.zig").residentBytes() != null;
+        return !std.mem.eql(u8, rule_id, "concurrency_pressure");
     }
 
     pub fn stats(self: *const Self) MonitorStats {
@@ -245,8 +244,9 @@ test "runChecksCounted counts failing rules per rule and flags the ones that nee
         try std.testing.expectEqual(@as(usize, 2), try monitor.warnSummary(&fw, 2)); // 上限 2：只列次数最多的前 2 条
         try std.testing.expect(std.mem.indexOf(u8, fw.buffered(), "storage_corruption") == null);
     }
-    // 没有数据源的规则如实标出来。
-    try std.testing.expect(!RuntimeMonitor.ruleHasDataSource("mem_usage_high"));
+    // 没有数据源的规则如实标出来。mem_usage_high 自 2026-12-29 起喂 RSS：
+    // 读得到的平台（macOS / Linux）有数据源，读不到的（Windows）仍标未启用。
+    try std.testing.expect(RuntimeMonitor.ruleHasDataSource("mem_usage_high") == (@import("../util/rss.zig").residentBytes() != null));
     try std.testing.expect(!RuntimeMonitor.ruleHasDataSource("concurrency_pressure"));
     try std.testing.expect(RuntimeMonitor.ruleHasDataSource("context_overflow"));
 }
