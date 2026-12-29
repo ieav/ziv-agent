@@ -290,3 +290,75 @@ test "trace jsonl carries per-step durations" {
     std.Io.Dir.cwd().deleteFile(io_state.io(), fpath) catch {};
     std.Io.Dir.cwd().deleteDir(io_state.io(), dir) catch {};
 }
+
+// ── /trace 的两行摘要（2026-12-29，P65 Phase A3 从 repl.zig 搬出，纯移动）──
+
+/// One compact row from a trace JSONL step line: "phase  Nms". Header
+/// lines (query/total — no "phase" key) return null. Field scanning, not
+/// JSON parsing: /trace stays light and the field order is fixed by
+/// decision_trace.toJsonl.
+pub fn traceStepSummary(line: []const u8, buf: []u8) ?[]const u8 {
+    const phase_key = "\"phase\":\"";
+    const p0 = std.mem.indexOf(u8, line, phase_key) orelse return null;
+    const p1 = p0 + phase_key.len;
+    const p2 = std.mem.indexOfScalarPos(u8, line, p1, '"') orelse return null;
+    const ms_key = "\"ms\":";
+    const m0 = std.mem.indexOf(u8, line, ms_key) orelse return null;
+    const m1 = m0 + ms_key.len;
+    const m2 = std.mem.indexOfScalarPos(u8, line, m1, ',') orelse line.len;
+    const ms = std.fmt.parseInt(i64, line[m1..m2], 10) catch return null;
+    var eb: [24]u8 = undefined;
+    // 步骤耗时走统一口径：< 1 s 保持毫秒（memory_retrieval 0ms、tool 101ms），
+    // 之上换算成秒（llm_generation 5.6s）。
+    return std.mem.print(buf, "{s:<18} {s}", .{ line[p1..p2], time_mod.writeElapsed(&eb, ms, .precise) }) catch null;
+}
+
+/// Header row of a trace file: "「query」 · N 步 · 总 X.Ys".
+pub fn traceHeaderSummary(header: []const u8, buf: []u8) ![]const u8 {
+    const qk = "\"query\":\"";
+    const q0 = std.mem.indexOf(u8, header, qk) orelse return error.BadHeader;
+    const q1 = q0 + qk.len;
+    var q_end = std.mem.indexOf(u8, header, "\",\"steps\":") orelse header.len;
+    if (q_end < q1) q_end = header.len;
+    var query = header[q1..q_end];
+    if (query.len > 24) {
+        query = query[0..24];
+        // Back off to a UTF-8 boundary — a mid-CJK cut would mojibake.
+        while (query.len > 0 and (query[query.len - 1] & 0xC0) == 0x80) query = query[0 .. query.len - 1];
+        if (query.len > 0) query = query[0 .. query.len - 1];
+    }
+    const tk = "\"total_ms\":";
+    const t0 = std.mem.indexOf(u8, header, tk) orelse return error.BadHeader;
+    const t1 = t0 + tk.len;
+    const t2 = std.mem.indexOfScalarPos(u8, header, t1, ',') orelse header.len;
+    const total_ms = std.fmt.parseInt(i64, header[t1..t2], 10) catch 0;
+    const sk = "\"steps\":";
+    const s0 = std.mem.indexOf(u8, header, sk) orelse return error.BadHeader;
+    const s1 = s0 + sk.len;
+    const s2 = std.mem.indexOfScalarPos(u8, header, s1, ',') orelse header.len;
+    var eb: [24]u8 = undefined;
+    return std.mem.print(buf, "「{s}」 · {s} 步 · 总 {s}", .{ query, header[s1..s2], time_mod.writeElapsed(&eb, total_ms, .precise) });
+}
+
+test "trace line summary: step rows parsed, header skipped" {
+    var buf: [96]u8 = undefined;
+    const step_line = "{\"step\":3,\"phase\":\"llm_generation\",\"ts\":1793893800607,\"ms\":66895,\"conf\":0.90,\"in\":\"history + system prompt\",\"out\":\"content blocks\",\"why\":\"tool_use\"}";
+    const s = traceStepSummary(step_line, &buf).?;
+    try std.testing.expect(std.mem.indexOf(u8, s, "llm_generation") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "1min 06s") != null); // 66895ms → 统一时长口径
+    // Header rows carry no "phase" key — they must yield null, not garbage.
+    const header_line = "{\"query\":\"继续\",\"steps\":9,\"total_ms\":157941,\"started_at\":1793893733712}";
+    try std.testing.expect(traceStepSummary(header_line, &buf) == null);
+}
+
+test "trace header summary: query, steps, total seconds" {
+    var buf: [96]u8 = undefined;
+    const header = "{\"query\":\"继续任务\",\"steps\":9,\"total_ms\":157941,\"started_at\":1793893733712}";
+    const s = try traceHeaderSummary(header, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, s, "继续任务") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s, "2min 37s") != null); // 157941ms
+    // Long CJK queries truncate on a UTF-8 boundary (no mojibake tail).
+    const long_header = "{\"query\":\"一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十\",\"steps\":2,\"total_ms\":1000,\"started_at\":1}";
+    const s2 = try traceHeaderSummary(long_header, &buf);
+    try std.testing.expect(s2.len <= buf.len);
+}

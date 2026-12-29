@@ -230,6 +230,17 @@ pub const ModelSwitcher = struct {
             .ollama => "Ollama",
         };
     }
+
+    /// F2②（2026-11-15）：settings.context_window > 0 时优先于静态表。静态
+    /// 表（provider.contextEstimate）对表外模型一律按 32K 算（真窗口更大
+    /// → 过早压缩、摘要套摘要信息衰减），对表内但实际窗口更小的变体会撞
+    /// 400——用户显式配置的窗口永远最准。显示与梯子共用此口径。
+    /// pub（2026-11-27）：/context 的显示也走它——此前 /context 按写死的
+    /// 128K 算占用，和提示符里的百分比、压缩梯子两套口径。
+    /// 2026-12-29 P65 Phase A3：从 repl.zig 搬来（纯移动，改成方法）。
+    pub fn effectiveContextCeiling(self: *ModelSwitcher) u32 {
+        return llm.provider.effectiveContextWindow(self.modelName(), self.backend, self.settings.context_window);
+    }
 };
 
 /// Swap in freshly loaded (hot-reloaded) settings, dropping cached providers

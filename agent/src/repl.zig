@@ -39,6 +39,7 @@ const runtime_registry = @import("tools/runtime_registry.zig");
 const skills_mod = @import("skills/mod.zig");
 const hooks_mod = @import("hooks/hooks.zig");
 const mcp_mod = @import("mcp/mod.zig");
+const mcp_connect = @import("mcp/connect.zig"); // Phase A3：connectMcpServer / findMcpSession 的归属
 const registry = @import("tools/registry.zig");
 const denial_tracker_mod = @import("tools/denial_tracker.zig");
 const version_mod = @import("util/version.zig");
@@ -829,56 +830,6 @@ fn buildIterTail(alloc: std.mem.Allocator, overlay_text: ?[]const u8, note: ?eff
     return joined;
 }
 
-/// ziv.md hot reload: refresh both layers and swap/append/remove the
-/// rules block in history[0]. Returns true when anything changed. The
-/// swap can legitimately fail (e.g. /clear rebuilt the system message and
-/// dropped the block) — that path degrades to append, self-healing.
-pub fn reloadRulesBlock(
-    history: *std.ArrayList(llm.Message),
-    rules_state: *rules_mod.RulesState,
-    rules_text: *?[]u8,
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    w: *std.Io.Writer,
-    file_writer: *std.Io.File.Writer,
-) bool {
-    rules_mod.freeRulesState(alloc, rules_state);
-    rules_state.* = rules_mod.loadStartup(alloc, io, false); // never generates on reload
-    const fresh = rules_mod.buildBlockText(alloc, rules_state);
-    if (fresh) |nt| {
-        if (rules_text.*) |ot| {
-            if (turn_history.swapMemoryBlockText(history, alloc, ot, nt)) {
-                alloc.free(ot);
-                rules_text.* = nt;
-            } else if (turn_history.appendSystemBlock(history, alloc, nt)) {
-                alloc.free(ot);
-                rules_text.* = nt;
-            } else {
-                alloc.free(nt); // block update failed; old text stays for the next tick
-            }
-        } else if (turn_history.appendSystemBlock(history, alloc, nt)) {
-            rules_text.* = nt;
-        } else {
-            alloc.free(nt);
-        }
-        if (rules_text.* != null and rules_text.*.?.ptr == nt.ptr) {
-            std.Io.Writer.print(w, "  [ziv.md 已重载 · ~{d} tokens]\n", .{tokens_mod.estimateTokens(nt)}) catch {};
-            std.Io.File.Writer.flush(file_writer) catch {};
-            return true;
-        }
-        return false;
-    }
-    // New content empty: drop the block if one exists.
-    if (rules_text.*) |ot| {
-        // 摘不掉（内存不足）就留着文本和槽位，别在 system 消息里留悬空块
-        // （第三轮复审 n-3）。
-        if (turn_history.dropSystemBlock(history, alloc, @constCast(ot))) rules_text.* = null;
-        std.Io.Writer.print(w, "  [ziv.md 已移除（内容为空/文件删除）]\n", .{}) catch {};
-        std.Io.File.Writer.flush(file_writer) catch {};
-        return true;
-    }
-    return false;
-}
 
 /// F1（2026-11-15）：代码上下文尾注的固定前缀——显式声明"这是当前问题
 /// 的参照材料，不是新请求"，防止模型把尾随的 user 消息当成新指令作答。
@@ -911,15 +862,6 @@ fn freeCodeContextOverlay(alloc: std.mem.Allocator, overlay: []llm.Message) void
     alloc.free(overlay);
 }
 
-/// F2②（2026-11-15）：settings.context_window > 0 时优先于静态表。静态
-/// 表（provider.contextEstimate）对表外模型一律按 32K 算（真窗口更大
-/// → 过早压缩、摘要套摘要信息衰减），对表内但实际窗口更小的变体会撞
-/// 400——用户显式配置的窗口永远最准。显示与梯子共用此口径。
-/// pub（2026-11-27）：/context 的显示也走它——此前 /context 按写死的 128K
-/// 算占用，和提示符里的百分比、压缩梯子两套口径。
-pub fn effectiveContextCeiling(switcher: *ModelSwitcher) u32 {
-    return llm.provider.effectiveContextWindow(switcher.modelName(), switcher.backend, switcher.settings.context_window);
-}
 
 /// 记忆块注入（2026-11-27 记忆修复批次 #8）。取最近 1000 条做候选，按
 /// "0.5×e 衰减 + 0.5×与锚点的余弦"排序（injection.buildMemoryBlockTracked），
@@ -1574,7 +1516,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // Completion catalog tail: skills are invocable commands (/<name>) —
     // push them into the line editor for the popup + syntax coloring.
     // (Re-pushed on every /skill reload; see dispatch.)
-    pushSkillsToPopup(&skill_loader);
+    skill_loader.pushToPopup();
     // Project rules (ziv.md single source — global + project layers, each
     // with its own budget; generated on demand from AGENTS.md/CLAUDE.md,
     // see rules/ziv_md.zig). Loaded AFTER the manifest so the block order
@@ -1782,7 +1724,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         };
         for (mcp_cfg.servers.items) |*entry| {
             if (!entry.enabled) continue;
-            connectMcpServer(entry, &mcp_sessions, &reg, allocator, io, w, &file_writer, autostart_timeout, switcher.settings.mcp_trust_readonly_hint) catch |err| {
+            mcp_connect.connectMcpServer(entry, &mcp_sessions, &reg, allocator, io, w, &file_writer, autostart_timeout, switcher.settings.mcp_trust_readonly_hint) catch |err| {
                 logger.warning("mcp autostart {s}: {}", .{ entry.name, err });
             };
         }
@@ -1975,7 +1917,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                             logger.warning("reload: model switch to {s} failed: {}", .{ fresh.default_model, err });
                         };
                     }
-                    reapplySystemPromptIfNeeded(&applied_prompt_setting, &applied_output_style, &sys_prompt_owned, &sys_prompt, &history, allocator, switcher.settings.system_prompt, switcher.settings.output_style);
+                    turn_history.reapplySystemPromptIfNeeded(&applied_prompt_setting, &applied_output_style, &sys_prompt_owned, &sys_prompt, &history, allocator, switcher.settings.system_prompt, switcher.settings.output_style);
                     // 显示档跟随热重载（与 permission_mode 同批即时应用）。
                     turn_tools.tool_display.store(@backingInt(turn_tools.displayLevelFromSetting(switcher.settings.tool_output_display)), .monotonic);
                     logger.info("settings reloaded: mode={s}", .{@tagName(current_mode)});
@@ -2004,7 +1946,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         const rfp = rules_mod.fingerprint(io);
         if (!rules_mod.sameFingerprint(rfp, rules_fp_last)) {
             rules_fp_last = rfp;
-            _ = reloadRulesBlock(&history, &rules_state, &rules_text, allocator, io, w, &file_writer);
+            _ = turn_history.reloadRulesBlock(&history, &rules_state, &rules_text, allocator, io, w, &file_writer);
         }
 
         // 健康检查读的上下文水位要先刷新（2026-12-11 审查）：drainDue 在下面这行
@@ -2028,7 +1970,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // Parity: the prompt % uses the SAME adaptive ceiling and the SAME
         // calibrated estimate as the pressure ladder — display and decision
         // must not diverge on small-context models.
-        const ctx_ceiling = effectiveContextCeiling(&switcher);
+        const ctx_ceiling = switcher.effectiveContextCeiling();
         const ctx_pct = @as(u32, @intFromFloat(@as(f64, @floatFromInt(turn_history.applyCalibration(est_ctx, token_calib))) / @as(f64, @floatFromInt(ctx_ceiling)) * 100.0));
         // 压前预警（2026-12-17）：≥80% 把百分比染红——梯子 75% 起压，但压前
         // 用户在界面上看不到任何征兆（旧的 ≥80% 转录提示行早已不在）。序列
@@ -2596,7 +2538,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // phi 应急。现在增长可见，梯子按设计走 hybrid 提炼。O(n)
                 // 扫描在历史有界的前提下可忽略（≤50 轮 × 有界消息数）。
                 est_ctx = turn_history.estimateHistoryTokens(history.items);
-                const ceiling = effectiveContextCeiling(&switcher);
+                const ceiling = switcher.effectiveContextCeiling();
                 // F2：梯子读校准刻度——字符估算 × 会话系数（首响应后归真）。
                 var est_eff = turn_history.applyCalibration(est_ctx, token_calib);
                 const level = turn_history.pressureLadder(est_eff, ceiling);
@@ -4046,247 +3988,11 @@ fn fillAutoSubmitFromQueue(alloc: std.mem.Allocator, auto_submit: *?[]u8) void {
     };
 }
 
-/// `/knowledge`——知识图谱的常用操作（2026-12-11 补齐读路径；此前只有计数）。
-///
-///   /knowledge                    概况：节点 / 边数、体检、最近几个实体
-///   /knowledge find <实体>         这个实体连着什么（出边、入边各带关系名）
-///   /knowledge search <片段>      实体名包含这段文字的节点
-///   /knowledge edges [N]          最近的关系（默认 20 条）
-///   /knowledge orphans            没有任何边连着的节点
-///   /knowledge forget <实体>      删掉一个节点和它的全部边（名字要完全一致）
-///
-/// 名字可以不完全一致：`find` 在没有同名节点时接受**唯一**的片段匹配，多个
-/// 就列出来让人选——不猜。主线程调用（回合中属于"轮间只读显示"）。
-pub fn printKnowledge(kg: ?*knowledge_graph.KnowledgeGraph, args: []const u8, w: *std.Io.Writer) !void {
-    if (kg == null) {
-        try std.Io.Writer.writeAll(w, "  Knowledge graph unavailable (database disabled).\n\n");
-        return;
-    }
-    const g: *knowledge_graph.KnowledgeGraph = kg.?;
-    var it = std.mem.tokenizeAny(u8, args, " \t");
-    const sub = it.next() orelse "";
-    // 子命令在 args 里可能前面有空格：按位置切，不能按 token 长度切
-    // （"/knowledge find Ziv" 曾被切成 "d Ziv"）。
-    const rest = std.mem.trim(u8, args[(if (sub.len > 0) std.mem.indexOf(u8, args, sub).? else 0) + sub.len ..], " \t");
 
-    if (std.ascii.eqlIgnoreCase(sub, "search")) {
-        if (rest.len == 0) {
-            try std.Io.Writer.writeAll(w, "  Usage: /knowledge search <text>\n\n");
-            return;
-        }
-        const rows = g.searchNodes(rest, 20) catch {
-            try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
-            return;
-        };
-        defer g.freeNodeRows(rows);
-        if (rows.len == 0) {
-            try std.Io.Writer.print(w, "  No entity contains \"{s}\".\n\n", .{rest});
-            return;
-        }
-        try std.Io.Writer.print(w, "  Entities containing \"{s}\" ({d}{s}):\n", .{ rest, rows.len, if (rows.len == 20) "+, first 20 shown" else "" });
-        for (rows) |r| try std.Io.Writer.print(w, "    {s}  ({s})\n", .{ knowledgeLine(r.entity, 80), r.entity_type });
-        try std.Io.Writer.writeAll(w, "  /knowledge find <实体> 看它连着什么。\n\n");
-        return;
-    }
-    if (std.ascii.eqlIgnoreCase(sub, "find")) {
-        if (rest.len == 0) {
-            try std.Io.Writer.writeAll(w, "  Usage: /knowledge find <entity>   (a unique name fragment also works)\n\n");
-            return;
-        }
-        const id = g.findNodeId(rest) orelse blk: {
-            const rows = g.searchNodes(rest, 50) catch break :blk null;
-            defer g.freeNodeRows(rows);
-            if (rows.len == 0) {
-                try std.Io.Writer.print(w, "  No entity is named \"{s}\" and none contains it.\n\n", .{rest});
-                break :blk null;
-            }
-            if (rows.len > 1) {
-                try std.Io.Writer.print(w, "  \"{s}\" matches {d} entities — use the exact name:\n", .{ rest, rows.len });
-                for (rows[0..@min(rows.len, 12)]) |r| try std.Io.Writer.print(w, "    {s}\n", .{knowledgeLine(r.entity, 80)});
-                try std.Io.Writer.writeAll(w, "\n");
-                break :blk null;
-            }
-            break :blk rows[0].id;
-        };
-        const nid = id orelse return;
-        const rows = g.neighbors(nid, 60) catch {
-            try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
-            return;
-        };
-        defer g.freeNeighborRows(rows);
-        if (rows.len == 0) {
-            try std.Io.Writer.print(w, "  \"{s}\" has no relations (an isolated node).\n\n", .{rest});
-            return;
-        }
-        try std.Io.Writer.print(w, "  \"{s}\" — {d} relation(s):\n", .{ rest, rows.len });
-        for (rows) |r| {
-            if (r.outgoing) {
-                try std.Io.Writer.print(w, "    --[{s}]--> {s}  ({s})\n", .{ knowledgeLine(r.relation, 48), knowledgeLine(r.entity, 64), r.entity_type });
-            } else {
-                try std.Io.Writer.print(w, "    <--[{s}]-- {s}  ({s})\n", .{ knowledgeLine(r.relation, 48), knowledgeLine(r.entity, 64), r.entity_type });
-            }
-        }
-        try std.Io.Writer.writeAll(w, "\n");
-        return;
-    }
-    if (std.ascii.eqlIgnoreCase(sub, "edges")) {
-        const n: usize = if (rest.len > 0) (std.fmt.parseInt(usize, rest, 10) catch 20) else 20;
-        const rows = g.recentEdges(@min(n, 200)) catch {
-            try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
-            return;
-        };
-        defer g.freeEdgeRows(rows);
-        const total = g.edgeCount() catch rows.len;
-        try std.Io.Writer.print(w, "  Relations: {d} total{s}:\n", .{ total, if (rows.len < total) " (newest first)" else "" });
-        for (rows) |r| try std.Io.Writer.print(w, "    {s}  --[{s}]-->  {s}\n", .{ knowledgeLine(r.from_entity, 48), knowledgeLine(r.relation, 40), knowledgeLine(r.to_entity, 48) });
-        try std.Io.Writer.writeAll(w, "\n");
-        return;
-    }
-    if (std.ascii.eqlIgnoreCase(sub, "orphans")) {
-        const rows = g.orphanNodes(40) catch {
-            try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
-            return;
-        };
-        defer g.freeNodeRows(rows);
-        if (rows.len == 0) {
-            try std.Io.Writer.writeAll(w, "  No isolated nodes — every entity has at least one relation.\n\n");
-            return;
-        }
-        try std.Io.Writer.print(w, "  Isolated nodes ({d}{s}):\n", .{ rows.len, if (rows.len == 40) "+, first 40 shown" else "" });
-        for (rows) |r| try std.Io.Writer.print(w, "    {s}  ({s})\n", .{ knowledgeLine(r.entity, 80), r.entity_type });
-        try std.Io.Writer.writeAll(w, "  /knowledge forget <实体> 可删。\n\n");
-        return;
-    }
-    if (std.ascii.eqlIgnoreCase(sub, "forget")) {
-        if (rest.len == 0) {
-            try std.Io.Writer.writeAll(w, "  Usage: /knowledge forget <entity>   (exact name)\n\n");
-            return;
-        }
-        const nid = g.findNodeId(rest) orelse {
-            try std.Io.Writer.print(w, "  No entity is exactly named \"{s}\" — /knowledge search <片段> 找名字。\n\n", .{rest});
-            return;
-        };
-        const removed = g.removeNode(nid) catch {
-            try std.Io.Writer.writeAll(w, "  (failed to delete the node)\n\n");
-            return;
-        };
-        try std.Io.Writer.print(w, "  Removed \"{s}\" and {d} relation(s) from the knowledge graph.\n\n", .{ knowledgeLine(rest, 80), removed });
-        // 这里直接改了库（不经事实落库）：立刻重建快照，否则 KnowledgeGraph
-        // 工具到下一次落库之前还看得到被删的节点。此时没有回合在飞。
-        knowledge_graph_tool.refresh(allocator, g);
-        return;
-    }
-    if (sub.len > 0) {
-        try std.Io.Writer.print(w, "  Unknown subcommand \"{s}\". Usage: /knowledge · find <entity> · search <text> · edges [N] · orphans · forget <entity>\n\n", .{sub});
-        return;
-    }
 
-    // 概况（原行为）。
-    // P5: π 图谱扫描报告（孤立节点/断边）。
-    if (memory_ops.last_graph_scan) |h| {
-        if (h.orphan_nodes > 0 or h.broken_edges > 0) {
-            try std.Io.Writer.print(w, "  \x1b[2m[图谱扫描: {d} 孤立节点 / {d} 断边 — 提取链路自查]\x1b[0m\n", .{ h.orphan_nodes, h.broken_edges });
-        } else {
-            try std.Io.Writer.print(w, "  \x1b[2m[图谱扫描: 健康（{d} 节点 / {d} 边全连通）]\x1b[0m\n", .{ h.total_nodes, h.total_edges });
-        }
-    }
-    const total = g.nodeCount() catch 0;
-    if (total == 0) {
-        try std.Io.Writer.writeAll(w, "  Knowledge graph is empty — nodes are added when sessions extract memories.\n\n");
-        return;
-    }
-    const rows = g.recentNodes(8) catch {
-        try std.Io.Writer.writeAll(w, "  (failed to read knowledge graph)\n\n");
-        return;
-    };
-    defer g.freeNodeRows(rows);
-    try std.Io.Writer.print(w, "  Knowledge graph: {d} entities, {d} relations. Most recent:\n", .{ total, g.edgeCount() catch 0 });
-    for (rows) |r| {
-        try std.Io.Writer.print(w, "    {s}  ({s})\n", .{ knowledgeLine(r.entity, 80), r.entity_type });
-    }
-    try std.Io.Writer.writeAll(w, "  Subcommands: find <entity> · search <text> · edges [N] · orphans · forget <entity>\n\n");
-}
 
-/// 图谱的一行：取到首个换行、最多 `limit` 字节、不切 UTF-8。
-fn knowledgeLine(text: []const u8, limit: usize) []const u8 {
-    var s = text;
-    if (std.mem.indexOfScalar(u8, s, '\n')) |nl| s = s[0..nl];
-    var end = @min(s.len, limit);
-    while (end > 0 and end < s.len and (s[end] & 0xC0) == 0x80) end -= 1;
-    return s[0..end];
-}
 
-/// Append one step to the live decision trace (all strings duped; the
-/// trace frees them in deinit).
-/// One compact row from a trace JSONL step line: "phase  Nms". Header
-/// lines (query/total — no "phase" key) return null. Field scanning, not
-/// JSON parsing: /trace stays light and the field order is fixed by
-/// decision_trace.toJsonl.
-pub fn traceStepSummary(line: []const u8, buf: []u8) ?[]const u8 {
-    const phase_key = "\"phase\":\"";
-    const p0 = std.mem.indexOf(u8, line, phase_key) orelse return null;
-    const p1 = p0 + phase_key.len;
-    const p2 = std.mem.indexOfScalarPos(u8, line, p1, '"') orelse return null;
-    const ms_key = "\"ms\":";
-    const m0 = std.mem.indexOf(u8, line, ms_key) orelse return null;
-    const m1 = m0 + ms_key.len;
-    const m2 = std.mem.indexOfScalarPos(u8, line, m1, ',') orelse line.len;
-    const ms = std.fmt.parseInt(i64, line[m1..m2], 10) catch return null;
-    var eb: [24]u8 = undefined;
-    // 步骤耗时走统一口径：< 1 s 保持毫秒（memory_retrieval 0ms、tool 101ms），
-    // 之上换算成秒（llm_generation 5.6s）。
-    return std.mem.print(buf, "{s:<18} {s}", .{ line[p1..p2], util_time.writeElapsed(&eb, ms, .precise) }) catch null;
-}
 
-/// Header row of a trace file: "「query」 · N 步 · 总 X.Ys".
-pub fn traceHeaderSummary(header: []const u8, buf: []u8) ![]const u8 {
-    const qk = "\"query\":\"";
-    const q0 = std.mem.indexOf(u8, header, qk) orelse return error.BadHeader;
-    const q1 = q0 + qk.len;
-    var q_end = std.mem.indexOf(u8, header, "\",\"steps\":") orelse header.len;
-    if (q_end < q1) q_end = header.len;
-    var query = header[q1..q_end];
-    if (query.len > 24) {
-        query = query[0..24];
-        // Back off to a UTF-8 boundary — a mid-CJK cut would mojibake.
-        while (query.len > 0 and (query[query.len - 1] & 0xC0) == 0x80) query = query[0 .. query.len - 1];
-        if (query.len > 0) query = query[0 .. query.len - 1];
-    }
-    const tk = "\"total_ms\":";
-    const t0 = std.mem.indexOf(u8, header, tk) orelse return error.BadHeader;
-    const t1 = t0 + tk.len;
-    const t2 = std.mem.indexOfScalarPos(u8, header, t1, ',') orelse header.len;
-    const total_ms = std.fmt.parseInt(i64, header[t1..t2], 10) catch 0;
-    const sk = "\"steps\":";
-    const s0 = std.mem.indexOf(u8, header, sk) orelse return error.BadHeader;
-    const s1 = s0 + sk.len;
-    const s2 = std.mem.indexOfScalarPos(u8, header, s1, ',') orelse header.len;
-    var eb: [24]u8 = undefined;
-    return std.mem.print(buf, "「{s}」 · {s} 步 · 总 {s}", .{ query, header[s1..s2], util_time.writeElapsed(&eb, total_ms, .precise) });
-}
-
-test "trace line summary: step rows parsed, header skipped" {
-    var buf: [96]u8 = undefined;
-    const step_line = "{\"step\":3,\"phase\":\"llm_generation\",\"ts\":1793893800607,\"ms\":66895,\"conf\":0.90,\"in\":\"history + system prompt\",\"out\":\"content blocks\",\"why\":\"tool_use\"}";
-    const s = traceStepSummary(step_line, &buf).?;
-    try std.testing.expect(std.mem.indexOf(u8, s, "llm_generation") != null);
-    try std.testing.expect(std.mem.indexOf(u8, s, "1min 06s") != null); // 66895ms → 统一时长口径
-    // Header rows carry no "phase" key — they must yield null, not garbage.
-    const header_line = "{\"query\":\"继续\",\"steps\":9,\"total_ms\":157941,\"started_at\":1793893733712}";
-    try std.testing.expect(traceStepSummary(header_line, &buf) == null);
-}
-
-test "trace header summary: query, steps, total seconds" {
-    var buf: [96]u8 = undefined;
-    const header = "{\"query\":\"继续任务\",\"steps\":9,\"total_ms\":157941,\"started_at\":1793893733712}";
-    const s = try traceHeaderSummary(header, &buf);
-    try std.testing.expect(std.mem.indexOf(u8, s, "继续任务") != null);
-    try std.testing.expect(std.mem.indexOf(u8, s, "2min 37s") != null); // 157941ms
-    // Long CJK queries truncate on a UTF-8 boundary (no mojibake tail).
-    const long_header = "{\"query\":\"一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十\",\"steps\":2,\"total_ms\":1000,\"started_at\":1}";
-    const s2 = try traceHeaderSummary(long_header, &buf);
-    try std.testing.expect(s2.len <= buf.len);
-}
 
 test "fillAutoSubmitFromQueue: command alone, then the message run behind it" {
     // Queue shaped like a mid-turn typing session (QUEUED_MAX = 4):
@@ -4348,6 +4054,8 @@ test "fillAutoSubmitFromQueue: command alone, then the message run behind it" {
     lineinput.queued_read = 0;
 }
 
+/// Append one step to the live decision trace (all strings duped; the
+/// trace frees them in deinit).
 fn traceAddStep(
     t: *decision_trace.DecisionTrace,
     phase: decision_trace.DecisionPhase,
@@ -4372,242 +4080,15 @@ fn traceAddStep(
     });
 }
 
-/// Streaming aggregation state: prints text deltas live while assembling a
-/// CompleteResponse equivalent owned by the REPL (no DOM arena).
-/// Turn start (P1): the stream tick's status row shows BOTH the current
-/// round's elapsed time and the CUMULATIVE turn time — the old per-
-/// generation timer reset to 0.0s on every round, hiding what the
-/// previous rounds cost. Main-thread only: set by run() right before
-/// regionBegin, read by streamCb's tick on the same thread.
 // Turn timing/round/trace-path state lives in util/turn_clock.zig (R2:
 // three loose globals → one atomic namespaced object, single writer).
 
-pub fn findMcpSession(sessions: []*mcp_mod.session.McpSession, name: []const u8) ?*mcp_mod.session.McpSession {
-    for (sessions) |sess| {
-        if (std.mem.eql(u8, sess.name, name)) return sess;
-    }
-    return null;
-}
 
-/// Spawn + handshake + bridge one server's tools into the runtime registry.
-pub fn connectMcpServer(
-    entry: *mcp_mod.config.ServerEntry,
-    sessions: *std.ArrayList(*mcp_mod.session.McpSession),
-    reg: *runtime_registry.RuntimeRegistry,
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    w: *std.Io.Writer,
-    file_writer: *std.Io.File.Writer,
-    /// 0 = 默认 20s（手动 /mcp connect，人在主动等）。启动自动连接传
-    /// 短预算：挂起的 server 拖住的是每一次冷启动（实测 20.7s 才出
-    /// 提示符），3s 是「等一个正常 server 起来」的合理上限。
-    handshake_timeout_ms: u32,
-    /// 信任服务器自宣 readOnlyHint（settings.mcp_trust_readonly_hint）。
-    trust_readonly_hint: bool,
-) !void {
-    if (findMcpSession(sessions.items, entry.name)) |existing| {
-        if (existing.connected) {
-            try std.Io.Writer.print(w, "  {s} already connected ({d} tools)\n\n", .{ entry.name, existing.tool_names.items.len });
-            return;
-        }
-        // Stale "down" session from a failed attempt: reap it so we never
-        // hold two entries for one server.
-        mcp_mod.session.unbridgeSessionTools(existing, reg);
-        existing.disconnect(io);
-        existing.deinit();
-        alloc.free(existing.name);
-        alloc.destroy(existing);
-        for (sessions.items, 0..) |sess, i| {
-            if (sess == existing) {
-                _ = sessions.orderedRemove(i);
-                break;
-            }
-        }
-    }
-    const sess = try alloc.create(mcp_mod.session.McpSession);
-    errdefer alloc.destroy(sess);
-    sess.* = .{ .allocator = alloc, .name = try alloc.dupe(u8, entry.name), .allocator_io = io };
-    errdefer alloc.free(sess.name);
-    var cfg = mcp_mod.session.ServerConfig{ .name = entry.name };
-    if (handshake_timeout_ms > 0) cfg.handshake_timeout_ms = handshake_timeout_ms;
-    // argv 的所有权归本函数：释放放在**函数作用域**（2026-12-16 启动崩溃 RCA）。
-    // 此前 `defer freeArgv` 写在下面的 else 块里——defer 的作用域是所在的块，
-    // if/else 一结束它就执行了：argv 提前释放、cfg.argv 悬空，session 记配置时
-    // 拷贝的是已释放内存（Debug 构建 @memcpy "arguments alias" panic，Release
-    // 静默拷垃圾）。凡是配了 stdio 类型 MCP 服务器的 ziv 从 P61 起都起不来。
-    var argv_owned: ?[][]const u8 = null;
-    defer if (argv_owned) |v| mcp_mod.config.freeArgv(alloc, v);
-    if (entry.url) |u| {
-        cfg.url = u;
-        cfg.headers = blk: {
-            // mcp.json 的 headers（鉴权 Token 等，2026-12-15）：字符串借自配置条目。
-            const hs = alloc.alloc(std.http.Header, entry.headers.len) catch break :blk &.{};
-            for (hs, entry.headers) |*dst, kv| dst.* = .{ .name = kv.name, .value = kv.value };
-            break :blk hs;
-        };
-    } else {
-        const argv = entry.argv(alloc) catch {
-            try std.Io.Writer.writeAll(w, "  Failed to parse command\n\n");
-            sess.deinit();
-            alloc.free(sess.name);
-            alloc.destroy(sess);
-            return;
-        };
-        cfg.argv = argv;
-        cfg.env = entry.env;
-        argv_owned = argv;
-    }
-    cfg.call_timeout_ms = entry.timeout_ms;
-    defer if (cfg.headers.len > 0) alloc.free(cfg.headers);
-    sess.connect(io, cfg) catch |err| {
-        try std.Io.Writer.print(w, "  Connect failed: {s}\n  ({s}: {s})\n\n", .{ @errorName(err), if (entry.url != null) "url" else "command", if (entry.url) |u| u else entry.command });
-        sess.deinit();
-        alloc.free(sess.name);
-        alloc.destroy(sess);
-        try std.Io.File.Writer.flush(file_writer);
-        return;
-    };
-    sessions.append(allocator, sess) catch {
-        // Append failed: the child is already spawned — close it before
-        // the errdefers free the session.
-        sess.disconnect(io);
-        return error.OutOfMemory;
-    };
-    mcp_mod.session.bridgeSessionTools(sess, reg, trust_readonly_hint) catch {};
-    logger.info("mcp: {s} connected ({d} tools bridged)", .{ entry.name, sess.tool_names.items.len });
-    try std.Io.Writer.print(w, "  {s} connected: {d} tools available as mcp__{s}__*\n\n", .{ entry.name, sess.tool_names.items.len, entry.name });
-    try std.Io.File.Writer.flush(file_writer);
-}
 
-/// True when both slice-optionals are null or hold equal bytes.
-fn sameOptSlice(a: ?[]const u8, b: ?[]const u8) bool {
-    if (a == null and b == null) return true;
-    if (a == null or b == null) return false;
-    return std.mem.eql(u8, a.?, b.?);
-}
 
-/// Rebuild the baked system-prompt text (history[0] block 0) after the
-/// setting changed via /config or a settings hot reload. Without this the
-/// menu reported "(已保存)" while the model kept answering with the old
-/// prompt until /clear or restart — the baked-in variant of
-/// "配置仅启动加载" (bug-patterns.md).
-pub fn reapplySystemPromptIfNeeded(
-    applied: *?[]const u8,
-    applied_style: *[]const u8,
-    owned: *?[]u8,
-    prompt: *[]const u8,
-    history: *std.ArrayList(llm.Message),
-    alloc: std.mem.Allocator,
-    setting: ?[]const u8,
-    style: []const u8,
-) void {
-    // 双键对比：system_prompt 与 output_style 任一变化都要重建提示
-    // （T4 坑：漏 style 键则 /style 切换不生效——开发计划风险表 #2）。
-    if (sameOptSlice(applied.*, setting) and std.mem.eql(u8, applied_style.*, style)) return;
-    applied.* = setting;
-    applied_style.* = style;
-    if (owned.*) |sp| alloc.free(sp);
-    owned.* = system_prompt_mod.buildSystemPrompt(alloc, setting, style) catch null;
-    prompt.* = owned.* orelse system_prompt_mod.default_system_prompt;
-    if (history.items.len == 0) return;
-    // Content blocks are const — rebuild the slice with the new prompt,
-    // carrying over any memory/skill-manifest blocks after it.
-    const old = history.items[0].content;
-    const nb = alloc.alloc(llm.ContentBlock, old.len) catch return;
-    nb[0] = .{ .text = prompt.* };
-    for (old[1..], 1..) |b, i| nb[i] = b;
-    alloc.free(@constCast(old));
-    history.items[0].content = nb;
-}
 
-/// 把 loader 当前技能推给补全目录（lineinput 持有拷贝——loader reload
-/// 会重建列表，直接借用不安全）。启动与 /skill reload 两处调用。
-pub fn pushSkillsToPopup(loader: *skills_mod.loader.SkillLoader) void {
-    var items: std.ArrayList(lineinput.ExtraCmd) = .empty;
-    defer items.deinit(allocator);
-    for (loader.skills.items) |sk| {
-        items.append(allocator, .{ .name = sk.name, .desc = sk.description }) catch break;
-    }
-    lineinput.setExtraCommands(allocator, items.items);
-}
 
-/// Usage column for one catalog row: "/name, /alias <args>".
-fn helpUsageOf(w: *std.Io.Writer, c: slash_cmds.CommandSpec) !void {
-    try std.Io.Writer.print(w, "/{s}", .{c.name});
-    for (c.aliases) |a| {
-        try std.Io.Writer.print(w, ", /{s}", .{a});
-    }
-    if (c.args.len > 0) try std.Io.Writer.print(w, " {s}", .{c.args});
-}
 
-pub fn printHelp(w: *std.Io.Writer) !void {
-    try std.Io.Writer.writeAll(w, "Available commands:\n");
-    // Rendered from the canonical catalog (util/slash_commands.zig) so
-    // help can never drift from the completion popup or the editor's
-    // syntax coloring. Usage column width is measured across the WHOLE
-    // table once — stable alignment, no per-group jitter.
-    var usage_w: usize = 0;
-    for (slash_cmds.table) |c| {
-        var n: usize = 1 + c.name.len;
-        for (c.aliases) |a| n += 3 + a.len;
-        if (c.args.len > 0) n += 1 + c.args.len;
-        usage_w = @max(usage_w, n);
-    }
-    const groups = [_]slash_cmds.Group{ .meta, .model_config, .conversation, .task_bg, .memory, .mcp_skill };
-    for (groups) |g| {
-        var printed_header = false;
-        for (slash_cmds.table) |c| {
-            if (c.group != g) continue;
-            if (!printed_header) {
-                try std.Io.Writer.print(w, "\n{s}:\n", .{g.label()});
-                printed_header = true;
-            }
-            try std.Io.Writer.writeAll(w, "  ");
-            var b: [128]u8 = undefined;
-            var uw = std.Io.Writer.fixed(&b);
-            try helpUsageOf(&uw, c);
-            const usage = b[0..uw.end];
-            try std.Io.Writer.writeAll(w, usage);
-            var pad = usage_w - usage.len;
-            while (pad > 0) : (pad -= 1) try std.Io.Writer.writeAll(w, " ");
-            try std.Io.Writer.print(w, "  {s}\n", .{c.desc});
-        }
-    }
-    try std.Io.Writer.writeAll(w,
-        \\
-        \\Models (use /model to switch):
-        \\  Claude:   claude-opus-4-6, claude-sonnet-4-6, claude-haiku-4-5
-        \\  OpenAI:   gpt-4o, gpt-4o-mini, o3-mini
-        \\  Ollama:   llama3.2, qwen2.5, deepseek-r1 (local)
-        \\
-        \\Permission modes (cycle with /mode):
-        \\  Default       — Ask for dangerous operations
-        \\  Accept Edits  — Auto-accept file edits
-        \\  Plan          — Read-only mode
-        \\  Bypass        — Skip all permission checks
-        \\  Don't Ask     — Auto-deny whatever would ask (reads still run)
-        \\  Auto          — LLM classifier decides
-        \\
-        \\Keys:
-        \\  Enter 发送 · Shift+Enter / Ctrl+Enter 换行（需终端支持 kitty/
-        \\  modifyOtherKeys 协议，否则用 `\`+Enter / Ctrl+J / Option+Enter）
-        \\  敲 / 弹命令补全：↑↓ 选择 · Tab 补全不发送 · Enter 选中执行 · Esc 关闭
-        \\  多行/超长粘贴自动折叠为一条消息（提交时展开） · Ctrl+R 历史搜索
-        \\  行编辑（提示符与回合中同样生效）：
-        \\    Ctrl-A/E 行首/行尾 · Ctrl-B/F 左右移 · Ctrl-U/K 删至行首/行尾
-        \\    Ctrl-W 删前一个词 · Ctrl-D 向前删 · Home/End/←→/↑↓ 历史
-        \\  Esc / Ctrl-C 中断生成或撤回刚发的消息 · Ctrl-C 快速连按两次退出
-        \\  Ctrl+O 工具输出显示档循环：全量 → 简要(前3行) → 关键链路(仅工具头)（提示符与回合中都可切，写入配置）
-        \\  Ctrl+T 输出风格 default/concise 互切（同 /style）
-        \\
-        \\Example:
-        \\  /config                       Open configuration menu
-        \\  /model claude-sonnet-4-6      Switch to Claude Sonnet
-        \\  /compact                      Summarize the conversation (LLM)
-        \\  /run Bash {"command":"ls"}
-        \\
-    );
-}
 
 test "pasted image path: tokenizer keeps escaped spaces, splitter stops at bare ones (2026-12-16)" {
     var i: usize = 0;

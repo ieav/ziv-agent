@@ -10,7 +10,6 @@ const menu = @import("../util/menu.zig");
 const op_log = @import("../checkpoint/op_log.zig");
 const rollback_mod = @import("../checkpoint/rollback.zig");
 const turn_history = @import("../turn/history.zig");
-const repl_mod = @import("../repl.zig");
 
 /// Show current context usage.
 ///

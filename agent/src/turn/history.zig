@@ -17,7 +17,8 @@ const working_mem = @import("../memory/working.zig");
 const config_mod = @import("../config.zig");
 const embedding_mod = @import("../util/embedding.zig");
 const math_mod = @import("../math/mod.zig");
-const repl_mod = @import("../repl.zig");
+const rules_mod = @import("../rules/ziv_md.zig");
+const system_prompt_mod = @import("../system_prompt.zig");
 const ModelSwitcher = @import("../session/model_switcher.zig").ModelSwitcher; // 直接取定义处（2026-12-29，P65 Phase A1：不再经 repl.zig 转手）
 
 /// Deep-copy content blocks so history owns every string and JSON tree.
@@ -3063,4 +3064,98 @@ test "repairToolPairing drops a head [tool_result, image] message and frees the 
     try std.testing.expectEqualStrings("summary", history.items[0].content[0].text);
     try std.testing.expectEqualStrings("ok", history.items[1].content[0].text);
     for (history.items) |m| freeMessage(m, alloc);
+}
+
+// ── 2026-12-29 P65 Phase A3：从 repl.zig 搬来的两个 system 块维护函数（纯移动）──
+
+/// ziv.md hot reload: refresh both layers and swap/append/remove the
+/// rules block in history[0]. Returns true when anything changed. The
+/// swap can legitimately fail (e.g. /clear rebuilt the system message and
+/// dropped the block) — that path degrades to append, self-healing.
+pub fn reloadRulesBlock(
+    history: *std.ArrayList(llm.Message),
+    rules_state: *rules_mod.RulesState,
+    rules_text: *?[]u8,
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    w: *std.Io.Writer,
+    file_writer: *std.Io.File.Writer,
+) bool {
+    rules_mod.freeRulesState(alloc, rules_state);
+    rules_state.* = rules_mod.loadStartup(alloc, io, false); // never generates on reload
+    const fresh = rules_mod.buildBlockText(alloc, rules_state);
+    if (fresh) |nt| {
+        if (rules_text.*) |ot| {
+            if (swapMemoryBlockText(history, alloc, ot, nt)) {
+                alloc.free(ot);
+                rules_text.* = nt;
+            } else if (appendSystemBlock(history, alloc, nt)) {
+                alloc.free(ot);
+                rules_text.* = nt;
+            } else {
+                alloc.free(nt); // block update failed; old text stays for the next tick
+            }
+        } else if (appendSystemBlock(history, alloc, nt)) {
+            rules_text.* = nt;
+        } else {
+            alloc.free(nt);
+        }
+        if (rules_text.* != null and rules_text.*.?.ptr == nt.ptr) {
+            std.Io.Writer.print(w, "  [ziv.md 已重载 · ~{d} tokens]\n", .{tokens_mod.estimateTokens(nt)}) catch {};
+            std.Io.File.Writer.flush(file_writer) catch {};
+            return true;
+        }
+        return false;
+    }
+    // New content empty: drop the block if one exists.
+    if (rules_text.*) |ot| {
+        // 摘不掉（内存不足）就留着文本和槽位，别在 system 消息里留悬空块
+        // （第三轮复审 n-3）。
+        if (dropSystemBlock(history, alloc, @constCast(ot))) rules_text.* = null;
+        std.Io.Writer.print(w, "  [ziv.md 已移除（内容为空/文件删除）]\n", .{}) catch {};
+        std.Io.File.Writer.flush(file_writer) catch {};
+        return true;
+    }
+    return false;
+}
+
+/// True when both slice-optionals are null or hold equal bytes.
+fn sameOptSlice(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+/// Rebuild the baked system-prompt text (history[0] block 0) after the
+/// setting changed via /config or a settings hot reload. Without this the
+/// menu reported "(已保存)" while the model kept answering with the old
+/// prompt until /clear or restart — the baked-in variant of
+/// "配置仅启动加载" (bug-patterns.md).
+pub fn reapplySystemPromptIfNeeded(
+    applied: *?[]const u8,
+    applied_style: *[]const u8,
+    owned: *?[]u8,
+    prompt: *[]const u8,
+    history: *std.ArrayList(llm.Message),
+    alloc: std.mem.Allocator,
+    setting: ?[]const u8,
+    style: []const u8,
+) void {
+    // 双键对比：system_prompt 与 output_style 任一变化都要重建提示
+    // （T4 坑：漏 style 键则 /style 切换不生效——开发计划风险表 #2）。
+    if (sameOptSlice(applied.*, setting) and std.mem.eql(u8, applied_style.*, style)) return;
+    applied.* = setting;
+    applied_style.* = style;
+    if (owned.*) |sp| alloc.free(sp);
+    owned.* = system_prompt_mod.buildSystemPrompt(alloc, setting, style) catch null;
+    prompt.* = owned.* orelse system_prompt_mod.default_system_prompt;
+    if (history.items.len == 0) return;
+    // Content blocks are const — rebuild the slice with the new prompt,
+    // carrying over any memory/skill-manifest blocks after it.
+    const old = history.items[0].content;
+    const nb = alloc.alloc(llm.ContentBlock, old.len) catch return;
+    nb[0] = .{ .text = prompt.* };
+    for (old[1..], 1..) |b, i| nb[i] = b;
+    alloc.free(@constCast(old));
+    history.items[0].content = nb;
 }

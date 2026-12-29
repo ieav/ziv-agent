@@ -13,7 +13,6 @@ const format_mod = @import("../util/format.zig");
 const http_body = @import("../util/http_body.zig");
 const effort_mod = @import("../llm/effort.zig");
 const openai_mod = @import("../llm/openai.zig");
-const repl_mod = @import("../repl.zig");
 
 const ModelSwitcher = @import("../session/model_switcher.zig").ModelSwitcher; // 直接取定义处（2026-12-29，P65 Phase A1：不再经 repl.zig 转手）
 

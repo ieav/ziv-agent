@@ -9,6 +9,7 @@ const wincompat = @import("../util/wincompat.zig");
 const time_mod = @import("../util/time.zig");
 const env_mod = @import("../util/env.zig");
 const tokens = @import("../util/tokens.zig");
+const lineinput = @import("../util/lineinput.zig");
 
 pub const Skill = struct {
     name: []const u8,
@@ -269,6 +270,18 @@ pub const SkillLoader = struct {
         defer allocator.free(text);
         const fm = parseFrontmatter(text) orelse return allocator.dupe(u8, text);
         return allocator.dupe(u8, text[fm.body_start..]);
+    }
+
+    /// 把当前技能推给补全目录（lineinput 持有拷贝——reload 会重建列表，直接
+    /// 借用不安全）。启动与 /skill reload 两处调用。2026-12-29 P65 Phase A3 从
+    /// repl.zig 搬来（纯移动）。
+    pub fn pushToPopup(self: *SkillLoader) void {
+        var items: std.ArrayList(lineinput.ExtraCmd) = .empty;
+        defer items.deinit(std.heap.smp_allocator);
+        for (self.skills.items) |sk| {
+            items.append(std.heap.smp_allocator, .{ .name = sk.name, .desc = sk.description }) catch break;
+        }
+        lineinput.setExtraCommands(std.heap.smp_allocator, items.items);
     }
 };
 

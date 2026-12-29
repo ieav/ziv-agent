@@ -109,7 +109,9 @@ const decision_trace = @import("../runtime/decision_trace.zig");
 const runtime_registry = @import("../tools/runtime_registry.zig");
 const knowledge_graph = @import("../knowledge/graph.zig");
 const denial_tracker_mod = @import("../tools/denial_tracker.zig");
-const repl_mod = @import("../repl.zig");
+const mcp_connect = @import("../mcp/connect.zig");
+const help_mod = @import("help.zig");
+const knowledge_cmds = @import("knowledge_cmds.zig");
 const env_context = @import("../util/env_context.zig");
 const ModelSwitcher = @import("../session/model_switcher.zig").ModelSwitcher; // 直接取定义处（2026-12-29，P65 Phase A1：不再经 repl.zig 转手）
 const rules_mod = @import("../rules/ziv_md.zig");
@@ -150,10 +152,10 @@ pub const ReplCtx = struct {
     skill_manifest_slot: *?[]u8,
     /// ziv.md 规则块（rules/ziv_md.zig）：state 指针与 text 槽位供
     /// /agents reload；text 值快照供 /clear 重建 system 块时带上规则。
-    rules_state: *repl_mod.rules_mod.RulesState,
+    rules_state: *rules_mod.RulesState,
     rules_text: ?[]const u8,
     rules_text_slot: *?[]u8,
-    rules_fp: *repl_mod.rules_mod.Fingerprint,
+    rules_fp: *rules_mod.Fingerprint,
     sys_prompt: *[]const u8,
     sys_prompt_owned: *?[]u8,
     applied_prompt_setting: *?[]const u8,
@@ -223,7 +225,7 @@ pub fn applyOutputStyle(
     // "settings reloaded"，顺带把 /model <名>（只改运行时、不落盘）切过去的
     // 模型回卷成默认。pty S75 锁定。
     _ = config_mod.refreshBaseline(alloc, io);
-    repl_mod.reapplySystemPromptIfNeeded(applied_prompt_setting, applied_output_style, sys_prompt_owned, sys_prompt, history, alloc, switcher.settings.system_prompt, next_style);
+    turn_history.reapplySystemPromptIfNeeded(applied_prompt_setting, applied_output_style, sys_prompt_owned, sys_prompt, history, alloc, switcher.settings.system_prompt, next_style);
 }
 
 /// 对话边界收尾（修复批复审 I-1/I-2）：/clear 与 /resume 共用**一份**序列。
@@ -310,7 +312,7 @@ fn rescanSkills(ctx: *ReplCtx) bool {
     ctx.skill_loader.reload();
     // Completion catalog follows the rescan (skills are /<name> commands in
     // the popup and the coloring).
-    repl_mod.pushSkillsToPopup(ctx.skill_loader);
+    ctx.skill_loader.pushToPopup();
     const old: ?[]u8 = ctx.skill_manifest_slot.*;
     // 建不出清单（内存不足）就是没同步成——哪怕新旧都是空的也不报"已同步"
     // （第三轮复审 n-1）。返回 null 则是合法的"没有可列的技能"，不算失败。
@@ -378,7 +380,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .quit;
         } else if (std.mem.eql(u8, input, "/help") or std.mem.eql(u8, input, "/h")) {
-            try repl_mod.printHelp(ctx.w);
+            try help_mod.printHelp(ctx.w);
             // Dynamic catalog tail: skills are invocable commands (/<name>)
             // but live in the loader, not the static table — list them so
             // /help answers "what can I type" in one place.
@@ -410,7 +412,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 } else {
                     try std.Io.Writer.writeAll(ctx.w, "  MCP servers:\n");
                     for (ctx.mcp_cfg.servers.items) |srv| {
-                        const sess = repl_mod.findMcpSession(ctx.mcp_sessions.items, srv.name);
+                        const sess = mcp_connect.findMcpSession(ctx.mcp_sessions.items, srv.name);
                         const state = if (sess) |ss| (if (ss.connected) "connected" else "down") else "off";
                         try std.Io.Writer.print(ctx.w, "    {s} [{s}] — {s}\n", .{ srv.name, state, if (srv.url) |u| u else srv.command });
                     }
@@ -448,7 +450,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 try std.Io.Writer.print(ctx.w, "  Added. Connect with: /mcp connect {s}\n\n", .{args_str[0..sp]});
             } else if (std.mem.startsWith(u8, rest_mcp, "remove ")) {
                 const want = std.mem.trim(u8, rest_mcp[7..], " \t");
-                if (repl_mod.findMcpSession(ctx.mcp_sessions.items, want)) |sess| {
+                if (mcp_connect.findMcpSession(ctx.mcp_sessions.items, want)) |sess| {
                     mcp_mod.session.unbridgeSessionTools(sess, ctx.reg);
                     sess.disconnect(ctx.io);
                     // 会话对象一并销毁（2026-12-20）：remove 已释放配置条目，
@@ -485,10 +487,10 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     try std.Io.File.Writer.flush(ctx.file_writer);
                     return .handled;
                 };
-                try repl_mod.connectMcpServer(entry, ctx.mcp_sessions, ctx.reg, allocator, ctx.io, ctx.w, ctx.file_writer, 0, ctx.switcher.settings.mcp_trust_readonly_hint);
+                try mcp_connect.connectMcpServer(entry, ctx.mcp_sessions, ctx.reg, allocator, ctx.io, ctx.w, ctx.file_writer, 0, ctx.switcher.settings.mcp_trust_readonly_hint);
             } else if (std.mem.startsWith(u8, rest_mcp, "disconnect ")) {
                 const want = std.mem.trim(u8, rest_mcp[11..], " \t");
-                if (repl_mod.findMcpSession(ctx.mcp_sessions.items, want)) |sess| {
+                if (mcp_connect.findMcpSession(ctx.mcp_sessions.items, want)) |sess| {
                     mcp_mod.session.unbridgeSessionTools(sess, ctx.reg);
                     sess.disconnect(ctx.io);
                     try std.Io.Writer.print(ctx.w, "  {s} disconnected\n\n", .{want});
@@ -752,7 +754,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     defer allocator.free(gp);
                     try std.Io.Writer.print(ctx.w, "  已生成 {s}（整合自 AGENTS.md/CLAUDE.md，此后以它为准）\n", .{gp});
                     ctx.rules_fp.* = rules_mod.fingerprint(ctx.io);
-                    _ = repl_mod.reloadRulesBlock(ctx.history, ctx.rules_state, ctx.rules_text_slot, allocator, ctx.io, ctx.w, ctx.file_writer);
+                    _ = turn_history.reloadRulesBlock(ctx.history, ctx.rules_state, ctx.rules_text_slot, allocator, ctx.io, ctx.w, ctx.file_writer);
                     ctx.rules_text = ctx.rules_text_slot.*;
                 } else {
                     try std.Io.Writer.writeAll(ctx.w, "  未生成：ziv.md 已存在，或项目根没有 AGENTS.md/CLAUDE.md\n\n");
@@ -781,13 +783,13 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     .write_failed => try std.Io.Writer.writeAll(ctx.w, "  写入失败（权限/磁盘？）\n"),
                 }
                 ctx.rules_fp.* = rules_mod.fingerprint(ctx.io);
-                _ = repl_mod.reloadRulesBlock(ctx.history, ctx.rules_state, ctx.rules_text_slot, allocator, ctx.io, ctx.w, ctx.file_writer);
+                _ = turn_history.reloadRulesBlock(ctx.history, ctx.rules_state, ctx.rules_text_slot, allocator, ctx.io, ctx.w, ctx.file_writer);
                 ctx.rules_text = ctx.rules_text_slot.*;
                 try std.Io.File.Writer.flush(ctx.file_writer);
                 return .handled;
             }
             if (std.mem.eql(u8, rest_a, "reload")) {
-                if (repl_mod.reloadRulesBlock(ctx.history, ctx.rules_state, ctx.rules_text_slot, allocator, ctx.io, ctx.w, ctx.file_writer)) {
+                if (turn_history.reloadRulesBlock(ctx.history, ctx.rules_state, ctx.rules_text_slot, allocator, ctx.io, ctx.w, ctx.file_writer)) {
                     ctx.rules_text = ctx.rules_text_slot.*;
                 } else {
                     try std.Io.Writer.writeAll(ctx.w, "  ziv.md 无变化或无内容\n\n");
@@ -1074,7 +1076,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
             if (!ctx.forced_readonly.*) ctx.current_mode.* = ctx.switcher.settings.permission_mode;
             // A changed system prompt must reach the baked history[0]
             // this session, not after the next restart.
-            repl_mod.reapplySystemPromptIfNeeded(ctx.applied_prompt_setting, ctx.applied_output_style, ctx.sys_prompt_owned, ctx.sys_prompt, ctx.history, allocator, ctx.switcher.settings.system_prompt, ctx.switcher.settings.output_style);
+            turn_history.reapplySystemPromptIfNeeded(ctx.applied_prompt_setting, ctx.applied_output_style, ctx.sys_prompt_owned, ctx.sys_prompt, ctx.history, allocator, ctx.switcher.settings.system_prompt, ctx.switcher.settings.output_style);
             return .handled;
         } else if (std.mem.eql(u8, input, "/compact phi")) {
             // Original φ truncation strategy, kept as an explicit option
@@ -1214,7 +1216,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
         } else if (std.mem.eql(u8, input, "/context")) {
             // 占用口径与提示符百分比、压缩梯子同源（2026-11-27）：校准后的估算
             // 除以当前模型的有效窗口，不再按写死的 128K 算。
-            const context_ceiling = repl_mod.effectiveContextCeiling(ctx.switcher);
+            const context_ceiling = ctx.switcher.effectiveContextCeiling();
             const context_est = turn_history.applyCalibration(turn_history.estimateHistoryTokens(ctx.history.items), ctx.token_calib.*);
             try history_cmds.showContext(ctx.history, ctx.total_input_tokens.*, ctx.total_output_tokens.*, ctx.w, context_est, context_ceiling);
             // 检测规则现场跑 + 建议分级（2026-11-10 #2）：auto_fixable
@@ -1264,7 +1266,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                     var lines_it = std.mem.splitScalar(u8, data, '\n');
                     const header = lines_it.next() orelse "";
                     var qb: [96]u8 = undefined;
-                    const qtxt = repl_mod.traceHeaderSummary(header, &qb) catch "（表头解析失败）";
+                    const qtxt = decision_trace.traceHeaderSummary(header, &qb) catch "（表头解析失败）";
                     try std.Io.Writer.print(ctx.w, "  ⏱ 上一回合 {s}\n", .{qtxt});
                     var step_no: usize = 0;
                     while (lines_it.next()) |ln| {
@@ -1272,7 +1274,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                         step_no += 1;
                         if (step_no > 80) break;
                         var sb: [96]u8 = undefined;
-                        if (repl_mod.traceStepSummary(ln, &sb)) |s| {
+                        if (decision_trace.traceStepSummary(ln, &sb)) |s| {
                             try std.Io.Writer.print(ctx.w, "    {d:>3}. {s}\n", .{ step_no, s });
                         }
                     }
@@ -1349,7 +1351,7 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
         {
             // 只认裸命令和带空格的子命令：/knowledgeX 不是它（落到链尾当消息）。
             const rest_k = if (input.len > "/knowledge".len) input["/knowledge".len..] else "";
-            try repl_mod.printKnowledge(if (ctx.kgraph.*) |*g| g else null, rest_k, ctx.w);
+            try knowledge_cmds.printKnowledge(if (ctx.kgraph.*) |*g| g else null, rest_k, ctx.w);
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .handled;
         } else if (std.mem.startsWith(u8, input, "/diagnose")) {
@@ -1839,7 +1841,7 @@ fn completeMcpArgs(ctx: *ReplCtx, alloc: std.mem.Allocator, rest: []const u8, bu
         alloc.free(labels);
     }
     for (servers, 0..) |srv, i| {
-        const sess = repl_mod.findMcpSession(ctx.mcp_sessions.items, srv.name);
+        const sess = mcp_connect.findMcpSession(ctx.mcp_sessions.items, srv.name);
         const state: []const u8 = if (sess) |ss| (if (ss.connected) "connected" else "down") else "off";
         labels[i] = try alloc.print("{s} [{s}] — {s}", .{ srv.name, state, if (srv.url) |u| u else srv.command });
     }

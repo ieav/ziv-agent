@@ -43,15 +43,11 @@ fn inList(list: []const []const u8, s: []const u8) bool {
 
 // ── 基线（2026-12-29 实测；只减不增）──
 
-/// R1：反向 import repl.zig 的文件。项目 3 Phase A 把这 13 个符号搬走后归零
-///（A1/A2 后 6 → 5：ask.zig 已归零）。
-const baseline_r1 = [_]Edge{
-    .{ .from = "commands/config_menu.zig", .to = "repl.zig" },
-    .{ .from = "commands/dispatch.zig", .to = "repl.zig" },
-    .{ .from = "commands/history_cmds.zig", .to = "repl.zig" },
-    .{ .from = "session/memory_ops.zig", .to = "repl.zig" },
-    .{ .from = "turn/history.zig", .to = "repl.zig" },
-};
+/// R1：反向 import repl.zig 的文件。**2026-12-29 Phase A3 后归零**——13 个符号各归其位
+/// （ModelSwitcher / effectiveContextCeiling → session，settings 基线 → config，
+/// connectMcpServer → mcp，printHelp / printKnowledge → commands，trace 摘要 → runtime，
+/// 两个 system 块维护函数 → turn，pushToPopup → skills）。新增即红，不要再加基线。
+const baseline_r1 = [_]Edge{};
 
 /// R2：util → 上层 / task。env_context 的两条（P47 引入）在 Phase A 下沉常量后归零；
 /// attachment → task 留基线（收件箱用 BoundedMPSC，另起中立模块才解得开）。
@@ -334,3 +330,4 @@ test "guard: every catalog slash command has a dispatch arm" {
     }
     try std.testing.expectEqual(@as(usize, 0), missing);
 }
+
