@@ -1,0 +1,79 @@
+# ziv 的 CI（2026-12-29，TODO P65 1b/1c）——此前 733 个单测 + 98 个 pty 场景只在
+# 一台 Mac 上手跑（P49 #2）。三件事：
+#   unit  —— macos(arm64) + ubuntu(x86_64) 原生 build + `zig build test`
+#            （含 tests/guards.zig 的 import 图护栏与命令目录一致性）
+#   cross —— 五个发布目标交叉编译（与 release.sh 同一组 -Dtarget），只编不跑
+#   pty   —— 真二进制 pty 端到端 98 场景，**先只 macOS**、先 continue-on-error：
+#            S1 用 BSD 语法 `stty -a -f`，S92/S94 在非 Darwin 自动 skip；S87 已知
+#            偶发超时（P64）。跑两周稳定后去掉 continue-on-error 转硬门。
+# Zig 版本钉 0.17.0（与 build.zig.zon 的 minimum_zig_version 同口径）。
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: agent
+
+jobs:
+  unit:
+    name: build + test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-22.04]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          cache-key: unit-${{ matrix.os }}
+      - name: zig build
+        run: zig build --summary all
+      - name: zig build test
+        run: zig build test --summary all
+
+  cross:
+    name: cross-compile (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, target: aarch64-macos }
+          - { os: macos-14, target: x86_64-macos }
+          - { os: ubuntu-22.04, target: aarch64-linux-musl }
+          - { os: ubuntu-22.04, target: x86_64-linux-musl }
+          - { os: ubuntu-22.04, target: x86_64-windows-gnu }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          cache-key: cross-${{ matrix.os }}-${{ matrix.target }}
+      - name: zig build -Dtarget
+        run: zig build -Doptimize=ReleaseFast -Dstrip=true -Dtarget=${{ matrix.target }} --summary all
+
+  pty:
+    name: pty suite (macos, advisory)
+    needs: unit
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+          cache-key: pty-macos
+      - name: zig build (debug binary with symbols)
+        run: zig build --summary all
+      - name: pty suite
+        run: python3 scripts/pty_suite.py zig-out/bin/ziv

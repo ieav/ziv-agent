@@ -1845,3 +1845,51 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 用户要求复核第二梯队后确认的残留：`nextArchiveStem` 的「查存在→算 stem→再写」不是原子的——同项目两个 ziv 窗口**同一毫秒**退出会算出同一个 stem，各自 rename 到同一个 `<stem>.txt`，后写者把先写者的存档**静默覆盖**（一份会话的记忆提取整份丢失；P64 主批的 pid-tmp 只防了写坏、没防丢）。修法：`claimArchiveStem`——先以 O_EXCL 零字节占位**原子占下** `<stem>.txt` 本身（`Dir.createFile{.exclusive=true, .truncate=false}`），占了再 `writeFileAtomic` 正文覆掉自己的占位；撞名 stem+1 重试（有界 1000）。崩溃落在占位与正文之间留下空 `.txt`，提取侧按「没有可用内容」有界处理。验证：单测新增 1 条（顺序递增 + 双线程同 now 并发 20 轮，互异性用改红再复原证明真的在跑）——**728 pass / 7 skip / 0 fail**（735）。
 
 （stem 收口批终验：pty 全量 **98/98 ALL GREEN**，含退出链 S59/S60/S61。P64 累计：单测 728 pass / 7 skip / 0 fail、pty 98/98，未提交。）
+
+## P65（2026-12-29）结构护栏 + 安全语义四件套 + 五处接线 + CI —— 1a → 2 → 2.5 → 1b/1c
+
+**背景**：2026-12-28 的一次全仓四路只读审计（工具/权限、LLM/压缩、记忆/运行时、TUI/agent/MCP）+ 对 TODO P49 死码清单的重新核实。用户逐条裁定：顺序 1a → 2 → 1b/1c → 3；#2 分词器不换认引号版；#3 保护路径的 ask 不标 must_ask_user；B2 四处 Esc 撤回统一都发 `user_concern_raised`；死码"现在没用、未来也没用才删"；CI 的 pty 先只 macOS、先 advisory；B 类五处作为 2.5 一起改。本批是 1a / 2 / 2.5 / 1b-1c 四段；3（拆 repl.run）另起。
+
+### 1a 护栏（`src/tests/guards.zig`，`zig build test` 内强制）
+
+- **目录级 import 图 R1-R5 + 基线（ratchet：新违规即红；基线条目被修掉后必须同步删，否则红）**。R1 下层不得 import `repl.zig`（根 `main.zig` 与 `config.zig`/`system_prompt.zig` 两个叶子不受限）；R2 `util/` 不得 import 上层/task；R3 `llm/` 不得 import 上层；R4 底座（memory/knowledge/storage/math/task）对上层与 llm 为 0；R5 目录环只减不增。实测：170 个文件、655 条跨目录 import、13 个目录环；基线 R1 6 条（commands ×3 / session/memory_ops / turn/ask / turn/history）、R2 3 条（attachment→task、env_context→tools ×2）、R3 1 条（effort→registry）、环 13。**P49 的三处 nm 误判在此纠正**：`runtime/rules.zig`（类型模块）、`storage/sqlite_c.zig`（extern 绑定）、`math/constants.zig`（comptime）都是活的。
+- **命令目录 ↔ dispatch 一致性**：`slash_commands.table` 每条命令在 `commands/dispatch.zig` 里要有 `"/name"` 字面量（P49 登记的"两处之间没有一致性测试"）。
+- 判别力验证：往 `memory/working.zig` 注入 `@import("../repl.zig")` → 恰好报 R1 + R5 各一次；删掉基线里 `turn/ask.zig` 一条 → 立刻红；还原后全绿。
+- 读 `src/` 源码，cwd 必须是 `agent/`；找不到 `src/` 直接红（护栏不许像 P37 那样静默空转）。
+
+### 2 安全语义四件套
+
+| # | 问题 | 修法 | 锚点 / 测试 |
+|---|---|---|---|
+| 9 | 子代理路径的 PreToolUse 阻断返回 `is_error=false`，模型当成功 | 标 error；**顺带**同函数另 5 处"没执行"的结果（名单外 / 未知工具 / 权限拒绝 / deny）一并对齐（REPL 侧一直是 error） | `subagent.zig` `executeWhitelistedFull`；新单测（真跑 `exit 2` / `exit 0` 钩子） |
+| 1 | USAGE 称"保护位置在 bypass 下依然会问"，代码自 2026-11-09 起 bypass 跳过保护路径 | 只改文档：列出 bypass 真正不豁免的五样（skill 门 / deny / ask / 带写派发询问 / 只读派发限制），写明要拦 `/etc` 请配 deny | `USAGE.md` §3；`auth_mode.zig:154` 注释本就正确 |
+| 2 | deny/ask 规则不剥包装器：`Bash(rm *)` 拦不住 `sudo rm`、`Bash(git push*)` 拦不住 `git -C … push`（破坏性判定会剥，规则匹配侧不会；bypass 下 deny 是唯一防线） | `registry.effectiveCommand`（剥 `VAR=x`/包装动词/git 全局选项，子命令接到 `git ` 后）；`inputMatchesPatternAny` 与替换体匹配各加一次归一化匹配；**allow 侧不动**（按字面匹配用户规则）；分词器不换（`echo "a; rm"` 的过度拦截保持） | `registry.zig` `effectiveCommand`；`auth_mode.zig` `anyNormalizedSegmentMatches`；表驱动单测 11 种包装 + 4 种 git 形态 + allow 不剥的对照 |
+| 3 | 保护路径守卫把整条命令喂给 `startsWith("/etc/")`：`rm -rf /etc/x` 命不中，用户配了 `Bash(rm *)` 就直接放行 | 命令按词查（认引号的 `splitSegments` → 空白切词 → 去引号 → `=` 后半段），加 `isProtectedRoot`（裸 `/etc`）；只读工具不进守卫；`must_ask_user` 不动 | `auth_mode.zig` `hasProtectedPathInput` / `commandTouchesProtectedRoot`；`sanitization.zig` `isProtectedRoot`；单测含 allow `Bash(rm *)` 下的四种保护根 + 只读对照 + bypass 仍不检查 |
+
+### 2.5 五处"建了没接"的接线
+
+- **`mem_usage_high` 喂真 RSS**：新 `util/rss.zig`（macOS `mach task_info` 当前常驻、Linux `getrusage` 峰值、Windows null）；上限 256 MB（80% 报警；实测活会话 18–28 MB）；`ruleHasDataSource` 随平台；规则的建议动作从"φ 浓缩记忆"改成重启 / `/clear` / 报 bug。pty S71 契约随之改（剩下的未启用只有 `concurrency_pressure`）。
+- **MCP `destructiveHint` 进破坏性口径**：`ToolMeta.destructive`（只认显式 true——与规范的"缺省 true"不同，未标注的不一刀切收紧）；`registerDynamicOpts`；桥接传入。效果：accept_edits 不再放行、auto 两步口径。**顺带修两步口径的键**：没有 command 字段的破坏性工具此前键恒 `""`、互相串，现在"工具名 + 入参"。
+- **`DenialTracker` 的"回退提示模式"落地**：auto 模式连续 5 次拒绝后本回合余下的灰区裁决不问分类器、直接问用户（答 `a` 学规则即出口）；下一条真实用户输入 / `/clear` 解除；dont_ask 不回退。此前文档承诺、实现只打一行。
+- **`check_permissions_fn` 槽**：保留（destructiveHint 走 `is_destructive`，不需要它；它是按入参定制权限的扩展点，未来可能有用）。
+- **`resumed_from` 列**：接不上——`adopt()` 是续写同一行、不建新行，列在现行模型下没有写法；按"现在没用、未来也没用才删"从 CREATE 里去掉（已有库不动）。
+
+### 1b/1c CI
+
+`.github/workflows/ci.yml`：`unit`（macos-14 + ubuntu-22.04：build + test）、`cross`（五个发布目标 ReleaseFast 交叉编译）、`pty`（macos-14，`continue-on-error`）。`mlugg/setup-zig@v2` 钉 0.17.0。文档三处"没有 CI"改口；repo-layout 的工具数 18 → 21、pty 78 → 98 对账。
+
+**验证**：单测 **735 pass / 7 skip / 0 fail（742）**（基线 728/735，新增：护栏 ×2、auth_mode ×2、subagent ×1、rss ×1、runtime_registry ×1）；pty 全量 **99/99 ALL GREEN**（1a+2 后一轮、2.5 后一轮，S71 改契约；闭环审查后新增 S100 再跑一轮）。`zig fmt` 只对本批动过且 HEAD 时干净的文件执行（`mcp/session.zig` HEAD 末尾多一个空行，一并归一）；`repl.zig` / `memory_ops.zig` 存量不 fmt 状态未动。**首次 push 后要在 Actions 页看三平台真跑结果**——Windows/Linux 的单测从未在真机跑过。未提交——等用户指令。
+
+### 闭环审查（/code-review-skill，2026-12-29，对本批全部改动按"写入方 × 读取方 × 回写方"逐链对口径）
+
+沿 8 条链枚举全部读写点（`is_destructive` 7 处读、`inputMatchesPatternAny` 2 处调、`hasProtectedPathInput` 1 处调、`memory_used_bytes` 1 写 1 读、`destructive_gate` 3 读写、`classifier_suspended` 3 写 1 读、`is_error` 子代理侧 1 读 + effort 2 读、`resumed_from` 0 读）。坐实并已修的三处：
+
+| # | 问题 | 修法 |
+|---|---|---|
+| R1 | `effectiveCommand` 继承 `effectiveVerb` 的两个缺口：`env -S "rm -rf x"`（-S 的值是整条命令，按空白切成 `"rm` / `-rf` / `x"` 后动词成了 `x"`）、`timeout -k 5 10 rm x`（flagTakesValue 对 timeout 的任何选项都跳一个值，时长被当成动词）——deny `rm *` 两种都漏 | `-S` 取引号内整串递归剥一层；timeout 的取值型选项单独列表（`-k/--kill-after/-s/--signal`，带等号的不算）后再数时长；`caffeinate -t/-w`、`arch -arch` 补进 flagTakesValue（破坏性判定同时受益）。表驱动补 5 个形态 |
+| R2 | MCP 两个 hint 矛盾（采信了 readOnlyHint 又声明 destructiveHint）：auto 下"只读"工具会先进两步口径被拒一次 | 采信只读即不算破坏性（`is_destructive = destructive and !trusted_ro`） |
+| R3 | 链 G（分类器暂停）只有单测级别的推理，没有端到端证据 | 新增 pty **S100**：mock 分类器恒 BLOCK、连发 FileWrite → 第 6 次弹 y/N 且分类器请求数停在 5；下一条真实输入后分类器重新被问（请求数 6）、照旧拒 |
+
+核对后确认闭合的：`destructiveKey` 顺带修掉旧代码 verdict/noteDenied 用未 trim 的命令、noteApproved 用 trim 的命令这一处不一致（带尾空白的命令点头后记不住）；`a` 对无 path 的破坏性 MCP 工具合成不出规则 → "allowed once only" → 与 y 同效、`noteApproved` 记住本会话——与提示一致；子代理 `is_error` 的唯一读者是 effort 的 `pending_error`（`effort.zig:176` 明写"权限被拒的 is_error 也在其中"），与 REPL 侧同口径；保护路径词级对 `cd /usr/…`、`python3 /usr/local/bin/x.py` 这类"只是提到"的命令会多问一次——与 `.git/` 子串检查同口径，已写进 USAGE §3。
+
+**残余（如实）**：`effectiveVerb`（破坏性判定）对 `env -S` 仍不剥——与本批无关的既有缺口，另立；MCP destructiveHint 没有端到端场景（S93 的 mock 不带 annotations），靠 captureTools / registerDynamicOpts / accept_edits 三条单测。

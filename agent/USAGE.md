@@ -977,7 +977,7 @@ const provider = ollama.toProvider();
 | `scripts/` | 开发脚本：`pty_suite.py`（78 个场景的 pty 端到端测试，TUI 行为改动的验收标准）、`bench/`（真模型效率基准：录制代理 / pty 驱动 / 沙盒 / 分析）、`memory_baseline.zig` + `memory-baseline.json`（记忆检索的词面基线：`zig run --dep emb -Mroot=scripts/memory_baseline.zig -Memb=src/util/embedding.zig`）、`worth_check.zig`（入库前过滤在标注样本上的成绩：`zig run --dep worth -Mroot=scripts/worth_check.zig -Mworth=src/memory/worth.zig -- <样本.json>`；样本是 `{"content","label":"keep|junk"}` 数组，真实记忆行不进 git） |
 | `release.sh` / `deps/` | 出包脚本（多目标交叉编译）与 vendored C 依赖（sqlite3 / sqlite-vec / tree-sitter / utf8proc） |
 
-完整目录导览（含 git 跟踪状态、`.ziv/` 内部布局）见 `docs/repo-layout.md`。**注意：仓库没有 CI**——单测与 pty 套件都只在本地手跑。
+完整目录导览（含 git 跟踪状态、`.ziv/` 内部布局）见 `docs/repo-layout.md`。**CI**（2026-12-29 起，`.github/workflows/ci.yml`）：macOS(arm64) + Ubuntu 上 `zig build` + `zig build test`、五个发布目标交叉编译；pty 套件先只在 macOS runner 上跑、且为 advisory（`continue-on-error`，S1 用 BSD 语法 `stty -f`、S87 已知偶发超时），稳定后转硬门。`zig build test` 里带两条结构护栏（`tests/guards.zig`）：目录级 import 图（R1-R5，带只减不增的基线）与命令目录 ↔ dispatch 一致性。
 
 ### 7.1 源码结构（`src/`）
 

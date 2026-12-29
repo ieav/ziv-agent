@@ -22,7 +22,7 @@
 |---|---|---|
 | `release.sh` | 出包脚本：5 目标交叉编译 → tar.gz/zip/pkg → SHA256SUMS + install.sh/ps1 | 跟踪 |
 | `dist/` | release.sh 产物（`ziv-v<版本>/`：5 平台二进制 + 校验和 + 安装脚本）。**不跟踪**（2026-11-22 用户裁定，见 agent/CLAUDE.md；分发走 GitHub Releases） | 忽略 |
-| `scripts/` | 开发脚本：`pty_suite.py`（78 个场景 pty 端到端测试，TUI 行为改动的验收标准；用法 `python3 scripts/pty_suite.py zig-out/bin/ziv`）；同目录 `bench/` 是真模型效率基准（2026-12-06 入仓：录制代理 / pty 驱动 / 沙盒 / 分析，见其 README）；`memory_baseline.zig` + `memory-baseline.json` 是记忆检索的词面基线（2026-12-10）；`worth_check.zig` 把入库前过滤跑在一份标注样本上（样本不进 git，2026-12-11）。**没有 CI**——这些只在本地手跑；`bench` 同样跟踪；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
+| `scripts/` | 开发脚本：`pty_suite.py`（99 个场景 pty 端到端测试，TUI 行为改动的验收标准；用法 `python3 scripts/pty_suite.py zig-out/bin/ziv`，全量约 7.5 分钟）；同目录 `bench/` 是真模型效率基准（2026-12-06 入仓：录制代理 / pty 驱动 / 沙盒 / 分析，见其 README）；`memory_baseline.zig` + `memory-baseline.json` 是记忆检索的词面基线（2026-12-10）；`worth_check.zig` 把入库前过滤跑在一份标注样本上（样本不进 git，2026-12-11）。**CI**（2026-12-29 起）：仓库根 `.github/workflows/ci.yml`——macOS + Ubuntu 跑 `zig build test`，五目标交叉编译，pty 套件先只在 macOS 上 advisory 跑；`bench` 同样跟踪；`__pycache__/` 是 Python 字节码缓存（pty_suite 被 import 时生成，可删可重建） | pty_suite 跟踪；__pycache 忽略 |
 
 ### 运行时数据
 
@@ -58,7 +58,7 @@
 |---|---|
 | `main.zig` / `repl.zig` | 入口（Windows 控制台初始化、VT gate、cleanup 注册、把各模块测试收进 test 构建）+ REPL 主循环（提示符、回合循环、压缩决策、错误恢复、工具批次 UI 循环、ziv.md 热加载）。**repl.zig 3340 行，最近 60 笔提交有 21 笔动过**——下表里带「经 `repl_mod`」字样的模块都反向依赖它 |
 | `commands/` | 斜杠命令分发 `dispatch.zig`（1675 行，37 分支的 `else if` 链；命令名与说明另存一份在 `util/slash_commands.zig`，两处之间**没有一致性测试**）+ /config 菜单 `config_menu.zig` + 历史命令 |
-| `tools/` | 给 LLM 的工具层（18 个内置：bash、文件读写、后台任务、agent 调度、ask_user、WebFetch…）+ 注册器 `registry` + 权限管道 `auth_mode` + 编排 `orchestration` + MCP 动态工具 `runtime_registry` |
+| `tools/` | 给 LLM 的工具层（21 个内置（2026-12-29 对账，`registry.zig` 的 `default_tools`）：bash、文件三件套、Glob/Grep/DirTree、WebSearch/WebFetch、Task 四件、BgTask、ask_user、plan_approve、ToolSearch、SessionNotes、MemoryForget、KnowledgeGraph、MemorySearch；另有 agent / ScheduleWakeup / ToolRecall 三个动态注册）+ 注册器 `registry` + 权限管道 `auth_mode` + 编排 `orchestration` + MCP 动态工具 `runtime_registry` |
 | `turn/` | 单回合执行：流式输出 `stream`、工具执行与显示档 `tools`、历史压缩/折叠 `history`（2293 行）、ask 门 `ask`、错误恢复 `error_recovery`（其中四选项选择器是死代码） |
 | `agent/` | oneshot（`-p` 打印模式）+ subagent 子代理 |
 | `llm/` | 后端适配（openai / claude / ollama）+ 历史 compaction + 推理强度 `effort` + 消息模型 |
@@ -77,5 +77,5 @@
 | `task/` | 并发基建：mpsc 队列、事件总线 event_bus、cron；**线程池 thread_pool 已退役**（二进制零符号，工具批次改用按批 `std.Thread.spawn`） |
 | `math/` | 数学原语：π 环形缓冲、e 增长/sigmoid、φ 浓缩（Fibonacci 哈希 / 黄金分割搜索）——设计三件套的落点 |
 | `util/` | 基础设施：termio（终端模式）、lineinput（输入区/region）、menu、cleanup、zivroot（锚点）、env、http_body（HTTP 响应体按协商编码解压后读取——`llm` 非流式、`/config` 模型列表、远程 MCP 共用）、`image_prep`（图片预处理：stb 解码 → 铺白 → 长边 1568 → JPEG，2026-12-16）、`clipboard`（Ctrl+V 读系统剪贴板里的图，macOS osascript）、diff… |
-| `tests/` | e2e + 集成测试 |
+| `tests/` | e2e（`agent_e2e.zig`，进程内 mock 网关）+ 集成测试 + **结构护栏 `guards.zig`**（2026-12-29：目录级 import 图 R1-R5 带只减不增的基线；命令目录 ↔ dispatch 一致性） |
 | `config.zig` / `system_prompt.zig` | 配置三层加载/保存（用户 → 项目 → 本地）+ 系统提示词与输出风格 |
