@@ -12,12 +12,20 @@
 //! 改 embedding、分词或 RELATED_MIN_COS 前后各跑一次，把数字记进
 //! docs/memory-fix-plan.md。这里量的是**词面**检索的极限：同义改写召不回
 //! 是方法本身的上限，不是调参能解决的。
-//! 2026-12-30（P65）：修一处双重计数——此前每条命中的相关记忆同时被计进噪声
-//! （两个独立 `if`：在 `relevant` 里 +1、在 `near`/`pool` 里再 +1，而每条 relevant
-//! 都也在 pool 里），噪声率因此虚高：0.20 阈值下"召回 7 条、噪声 11 条"实为 7 + 4。
-//! 现在每条命中只计一次（先相关、否则噪声）。
+//!
+//! `--tune`（2026-12-30，P65：黄金分割搜索第一次有了消费者）：不再手挑 6 个阈值
+//! 逐个试，用 math.phi_condense.goldenSectionSearch 在 [0.05, 0.80] 上直接找
+//! `漏掉的相关 + 混进的噪声` 最小的阈值（DESIGN §一 黄金分割的定位就是"超参优化"）：
+//!
+//!   cd agent && zig run --dep emb --dep math -Mroot=scripts/memory_baseline.zig \
+//!          -Memb=src/util/embedding.zig -Mmath=src/math/mod.zig -- --tune [baseline.json]
+//!
+//! 目标函数是阶跃的（命中数整数跳），黄金分割会收敛到最优平台内部的一点；
+//! 平台左端点（多收一条）与右端点（多拒一条）同分，脚本把平台两端一并打出，
+//! 并与原 6 点网格的最优对照。样本只有十几个提问，结论是"量级"不是"小数点后两位"。
 const std = @import("std");
 const emb = @import("emb");
+const math = @import("math");
 
 const MIN_QUERY_BYTES = 12; // = memory/injection.zig RELATED_MIN_QUERY_BYTES
 const MAX_HITS = 4; // = RELATED_MAX
@@ -49,7 +57,15 @@ pub fn main(init: std.process.Init) !void {
     var args_it = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer args_it.deinit();
     _ = args_it.next(); // skip argv[0]
-    const path = args_it.next() orelse "scripts/memory-baseline.json";
+    var tune = false;
+    var path: []const u8 = "scripts/memory-baseline.json";
+    while (args_it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--tune")) {
+            tune = true;
+        } else {
+            path = arg;
+        }
+    }
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20));
     const parsed = try std.json.parseFromSliceLeaky(Set, alloc, text, .{ .ignore_unknown_fields = true });
 
@@ -113,6 +129,45 @@ pub fn main(init: std.process.Init) !void {
         const total = rel_hit[ti] + noise_hit[ti];
         const rate: f64 = if (total == 0) 0 else @as(f64, @floatFromInt(noise_hit[ti])) / @as(f64, @floatFromInt(total));
         std.debug.print("  {d:.2}       {d:>3}              {d:>3}            {d:.0}%\n", .{ t, total, noise_hit[ti], rate * 100 });
+    }
+
+    if (tune) {
+        const Ctx = struct {
+            rows: []const []Scored,
+            rel_total: usize,
+            fn loss(self: @This(), t: f64) f64 {
+                var tp: usize = 0;
+                var fp: usize = 0;
+                for (self.rows) |row| {
+                    for (row) |h| {
+                        if (h.score < t) continue;
+                        if (h.relevant) tp += 1 else fp += 1;
+                    }
+                }
+                return @floatFromInt((self.rel_total - tp) + fp); // 漏掉的相关 + 混进的噪声
+            }
+        };
+        const ctx = Ctx{ .rows = per_case.items, .rel_total = rel_total };
+        const TOL = 0.002;
+        const best = math.goldenSectionSearch(Ctx, Ctx.loss, ctx, 0.05, 0.80, TOL);
+        // 阶跃目标：最优平台的两端（左端多收、右端多拒同分）一并打出。
+        var lo = best;
+        while (lo - TOL >= 0.05 and ctx.loss(lo - TOL) <= ctx.loss(best)) lo -= TOL;
+        var hi = best;
+        while (hi + TOL <= 0.80 and ctx.loss(hi + TOL) <= ctx.loss(best)) hi += TOL;
+        var grid_best = thresholds[0];
+        var grid_loss: f64 = std.math.floatMax(f64);
+        for (thresholds) |t| {
+            const l = ctx.loss(t);
+            if (l < grid_loss) {
+                grid_loss = l;
+                grid_best = t;
+            }
+        }
+        std.debug.print("\n--tune · 黄金分割搜索（math.goldenSectionSearch，[0.05, 0.80]，tol {d}）\n", .{TOL});
+        std.debug.print("  最优阈值 ≈ {d:.3}（同分平台 {d:.3} – {d:.3}）· loss = {d:.0}\n", .{ best, lo, hi, ctx.loss(best) });
+        std.debug.print("  对照：6 点网格最优 {d:.2} · loss = {d:.0}\n", .{ grid_best, grid_loss });
+        std.debug.print("  样本只有十几个提问：结论是量级，不是小数点后两位；同义改写召不回是词面方法的上限。\n", .{});
     }
 }
 
