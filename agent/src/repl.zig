@@ -21,6 +21,9 @@ const turn_ask = @import("turn/ask.zig");
 const turn_tools = @import("turn/tools.zig");
 const turn_history = @import("turn/history.zig");
 const turn_pressure = @import("turn/pressure.zig"); // Phase B4：上下文压力梯子
+const tk = @import("turn/takeback.zig"); // Phase C1：撤回 / 粘图一族
+const turn_wait = @import("turn/wait.zig"); // Phase C2：可中断等待
+const turn_overlay = @import("turn/overlay.zig"); // Phase C2：请求尾注 / 临时叠加层
 pub const rules_mod = @import("rules/ziv_md.zig");
 const memory_ops = @import("session/memory_ops.zig");
 const config_menu = @import("commands/config_menu.zig");
@@ -102,565 +105,6 @@ const allocator = std.heap.smp_allocator;
 /// now drain due tasks on their quiet 100ms slices.
 var cron_ptr: ?*task_mod.CronScheduler = null;
 
-/// 工作记忆的宿主：Esc 取回的回调定义在 mem_sys 之前，拿它来作废被撤回的
-/// 那条消息里立的规矩（run() 启动时赋值）。
-var takeback_mem: ?*memory_mod.MemorySystem = null;
-
-// ── Esc / ↑ 撤回（2026-12-15 重做）────────────────────────────────────
-// 撤回回调原先只看「末尾是 user 角色」就弹掉最后一条——而工具结果在 history
-// 里也是 user 角色。工具跑完之后、模型生成长回答时按 Esc（最常见的那种）：
-// 被弹掉的是 tool_result 那条，留下悬空的 assistant(tool_use)，重发即 400。
-// 现在先找到本回合的提问（is_prompt）：
-//   · 提问还没被回答（第一轮生成期）→ 弹掉提问，行为同前；
-//   · 本回合已跑过工具 / 有回合中追加的消息 → **整回合撤回到提问**，再
-//     repairToolPairing；op_log 的 epoch +1（与 /undo 同口径：这一回合的
-//     回滚点此后只回滚文件、不动对话）。
-// 提交时排在提问前面、重发会再生成的帧（plan 契约、@引用）一并摘掉——否则
-// 每 Esc 重发一次就多一份。后台通知帧不可再生：提交点之前的留在原位，回合
-// 中注入的挪到历史末尾。回合中追加的补充消息（queuedTake 注入的用户话）
-// 收回来并进预填文本——用户说过的话不能静默丢失。
-var takeback_log: ?*op_log.OperationLog = null;
-var takeback_regen_ts: [2]i64 = .{ 0, 0 };
-var takeback_regen_n: usize = 0;
-var takeback_extras: std.ArrayList([]const u8) = .empty;
-/// 并进了补充消息的预填文本（alloc 持有；下一次提交 / 撤回时释放）。
-var takeback_merged: ?[]u8 = null;
-/// 最近一次撤回是否整回合改写了历史（调用方据此多打一行提示）。
-var takeback_rewound = false;
-
-// ── Ctrl+V 粘贴的图（2026-12-16，TODO P63）──────────────────────────────
-/// 粘进来、还没随提问入史的图。提交时并入提问消息；命令行（/ 开头）提交时丢弃。
-var pasted_images: std.ArrayList(llm.provider.ImageBlock) = .empty;
-/// 网关 400 过一次带图的请求：本会话此后不再附图（provider.imageSupport 判不出
-/// 的模型靠这条兜底）。
-var images_rejected = false;
-
-/// 历史里有没有图（最近的消息里）。
-fn historyHasImages(history: *std.ArrayList(llm.Message)) bool {
-    for (history.items) |msg| {
-        for (msg.content) |b| if (b == .image) return true;
-    }
-    return false;
-}
-
-/// 去掉历史里所有的图：图所在的 user 消息若只剩图，换成一行说明；否则只摘图。
-/// 返回摘了几张。所有权：图字节在这里释放。
-fn stripImagesFromHistory(alloc: std.mem.Allocator, history: *std.ArrayList(llm.Message)) usize {
-    var stripped: usize = 0;
-    for (history.items) |*msg| {
-        var n_img: usize = 0;
-        for (msg.content) |b| if (b == .image) {
-            n_img += 1;
-        };
-        if (n_img == 0) continue;
-        stripped += n_img;
-        const kept = alloc.alloc(llm.ContentBlock, msg.content.len - n_img) catch continue;
-        var k: usize = 0;
-        for (msg.content) |b| {
-            if (b == .image) {
-                alloc.free(b.image.data);
-                if (b.image.source.len > 0) alloc.free(b.image.source);
-                continue;
-            }
-            kept[k] = b;
-            k += 1;
-        }
-        // 只剩图的消息不能留成空 content（2026-12-20）：函数头注释承诺的
-        // 「换成一行说明」此前没有代码——空 content 的 user 消息正是本文件
-        // 3243 行注释里点名会被严格网关拒掉的形态，重试再 400 一次、图也
-        // 已释放，这条提问就白费了。OOM 时退回空切片（仍不悬空）。
-        if (k == 0) {
-            const blocks = alloc.alloc(llm.ContentBlock, 1) catch {
-                alloc.free(kept);
-                alloc.free(@constCast(msg.content));
-                msg.content = &.{};
-                continue;
-            };
-            alloc.free(kept);
-            alloc.free(@constCast(msg.content));
-            blocks[0] = .{ .text = "[image removed: the gateway rejected image content]" };
-            msg.content = blocks;
-            continue;
-        }
-        alloc.free(@constCast(msg.content));
-        msg.content = kept;
-    }
-    return stripped;
-}
-const PasteCtx = struct {
-    switcher: *ModelSwitcher,
-    io: std.Io,
-    alloc: std.mem.Allocator,
-    w: *std.Io.Writer,
-};
-var paste_ctx: ?*PasteCtx = null;
-var paste_token_buf: [32]u8 = undefined;
-
-fn pastedFreeAll() void {
-    const a = allocator;
-    for (pasted_images.items) |img| {
-        a.free(img.data);
-        if (img.source.len > 0) a.free(img.source);
-    }
-    pasted_images.clearRetainingCapacity();
-}
-
-/// Ctrl+V 的回调（lineinput）：读剪贴板 → 预处理 → 存进 pasted_images → 返回占位文本。
-fn onPasteImage() ?[]const u8 {
-    const c = paste_ctx orelse return null;
-    if (images_rejected or c.switcher.imageSupport() == .no) {
-        lineinput.regionPrintLine(c.w, "\x1b[2m[当前模型不支持图片，未附图——/model 换多模态模型]\x1b[0m");
-        return null;
-    }
-    const clip = clipboard.readImage(c.alloc, c.io) catch |err| {
-        const why: []const u8 = switch (err) {
-            error.NoImage => "剪贴板里没有图片",
-            error.UnsupportedPlatform => "读不到剪贴板：这个平台没接，或 Linux 下没有图形会话",
-            error.ToolMissing => "没装读剪贴板的工具（Linux：X11 装 xclip，Wayland 装 wl-clipboard）",
-            else => "读剪贴板失败",
-        };
-        lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&paste_token_buf, "\x1b[2m[{s}]\x1b[0m", .{why}) catch "[读剪贴板失败]");
-        return null;
-    };
-    defer c.alloc.free(clip.data);
-    const prep = image_prep.prepare(c.alloc, clip.data) catch |err| {
-        const why: []const u8 = switch (err) {
-            error.NotAnImage => "剪贴板里的内容不是可解码的图片",
-            error.TooLargePixels => "剪贴板图片像素超过 8000×8000",
-            else => "图片处理失败",
-        };
-        lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&paste_token_buf, "\x1b[2m[{s}]\x1b[0m", .{why}) catch "[图片处理失败]");
-        return null;
-    };
-    const source = c.alloc.dupe(u8, "clipboard") catch {
-        c.alloc.free(prep.data);
-        return null;
-    };
-    pasted_images.append(c.alloc, .{ .media_type = .jpeg, .data = prep.data, .width = prep.width, .height = prep.height, .source = source }) catch {
-        c.alloc.free(prep.data);
-        c.alloc.free(source);
-        return null;
-    };
-    var nb: [160]u8 = undefined;
-    lineinput.regionPrintLine(c.w, std.fmt.bufPrint(&nb, "\x1b[2m[Image] 剪贴板 {d}×{d} → JPEG {s}（随下一条消息发送）\x1b[0m", .{ prep.width, prep.height, fmtKb(&kb_buf, prep.data.len) }) catch "[附图]");
-    return std.fmt.bufPrint(&paste_token_buf, "[Image #{d}]", .{pasted_images.items.len}) catch null;
-}
-
-var kb_buf: [24]u8 = undefined;
-
-/// 附图说明行的大小：≥10 KB 取整，否则一位小数（小图不再显示 0 KB）。
-fn fmtKb(buf: []u8, n: usize) []const u8 {
-    if (n >= 10 * 1024) return std.fmt.bufPrint(buf, "{d} KB", .{n / 1024}) catch "?";
-    return std.fmt.bufPrint(buf, "{d}.{d} KB", .{ n / 1024, (n % 1024) * 10 / 1024 }) catch "?";
-}
-
-var pasted_path_buf: [4096]u8 = undefined;
-var pasted_tokens_buf: [192]u8 = undefined;
-
-/// 终端粘贴钩子（lineinput.on_paste_text，2026-12-16）：终端把剪贴板里的图粘成
-/// **文件路径**——Herdr / iTerm2 / 往终端里拖文件都这样（Claude Code 同场景显示
-/// [Image #N]）。此前路径以 / 开头被当斜杠命令，报 Unknown command。整段粘贴
-/// 只含图片文件路径（一个或多个；Terminal.app 把空格转义成 `\ `，也认）→ 逐个
-/// 读文件附图，返回 `[Image #N]` 占位串替代原文；其它内容 → null，原样插入。
-/// 先验后附：任一路径不是图片文件就整段原样插入，不附一半。
-fn onPastedText(body_in: []const u8) ?[]const u8 {
-    const c = paste_ctx orelse return null;
-    if (images_rejected or c.switcher.imageSupport() == .no) return null;
-    const body = std.mem.trim(u8, body_in, " \t\r");
-    if (body.len == 0 or (body[0] != '/' and body[0] != '~')) return null;
-    if (std.mem.indexOfAny(u8, body, "\n\t\r") != null) return null;
-    const n_before = pasted_images.items.len;
-    // 候选 1：整段就是一个路径（iTerm2 不转义空格）。
-    if (pastedPathIsImage(body)) {
-        return if (pastedAttachPath(c, body)) pastedTokens(n_before) else null;
-    }
-    // 候选 2：空白分隔的多个路径，`\ ` 转义的空格留在路径里。
-    var count: usize = 0;
-    var i: usize = 0;
-    while (nextPathToken(body, &i)) |tok| {
-        if (!pastedPathIsImage(tok)) return null;
-        count += 1;
-        if (count > 8) return null;
-    }
-    if (count == 0) return null;
-    i = 0;
-    while (nextPathToken(body, &i)) |tok| {
-        if (!pastedAttachPath(c, tok)) {
-            for (pasted_images.items[n_before..]) |img| {
-                allocator.free(img.data);
-                if (img.source.len > 0) allocator.free(img.source);
-            }
-            pasted_images.shrinkRetainingCapacity(n_before);
-            return null;
-        }
-    }
-    return pastedTokens(n_before);
-}
-
-/// 从 `i` 起取一个路径词：跳过空白，吃到未转义的空白为止；`\x` → `x`。
-fn nextPathToken(body: []const u8, i: *usize) ?[]const u8 {
-    while (i.* < body.len and (body[i.*] == ' ' or body[i.*] == '\t')) i.* += 1;
-    if (i.* >= body.len) return null;
-    const start = i.*;
-    while (i.* < body.len) : (i.* += 1) {
-        const ch = body[i.*];
-        if (ch == '\\' and i.* + 1 < body.len) {
-            i.* += 1;
-            continue;
-        }
-        if (ch == ' ' or ch == '\t') break;
-    }
-    return body[start..i.*];
-}
-
-/// 去转义 + `~/` 展开，写进 pasted_path_buf；放不下 → null。
-fn pastedResolve(raw: []const u8) ?[]const u8 {
-    var n: usize = 0;
-    var s = raw;
-    if (std.mem.startsWith(u8, raw, "~/")) {
-        const home = env.get("HOME") orelse return null;
-        if (home.len >= pasted_path_buf.len) return null;
-        @memcpy(pasted_path_buf[0..home.len], home);
-        n = home.len;
-        s = raw[1..]; // 保留开头的 /
-    }
-    var k: usize = 0;
-    while (k < s.len) : (k += 1) {
-        var ch = s[k];
-        if (ch == '\\' and k + 1 < s.len) {
-            k += 1;
-            ch = s[k];
-        }
-        if (n >= pasted_path_buf.len) return null;
-        pasted_path_buf[n] = ch;
-        n += 1;
-    }
-    return pasted_path_buf[0..n];
-}
-
-fn pastedPathIsImage(raw: []const u8) bool {
-    const io = paste_ctx.?.io;
-    const path = pastedResolve(raw) orelse return false;
-    const st = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
-    return st.kind == .file and llm.provider.ImageMediaType.fromPath(path) != null;
-}
-
-/// 读图片文件 → 预处理 → 进待提交列表；失败打一行说明，返回 false。
-fn pastedAttachPath(c: *PasteCtx, raw: []const u8) bool {
-    const path = pastedResolve(raw) orelse return false;
-    const st = std.Io.Dir.cwd().statFile(c.io, path, .{}) catch return false;
-    if (st.size > image_prep.MAX_SOURCE_BYTES) {
-        lineinput.regionPrintLine(c.w, "\x1b[2m[图片文件过大，未附图]\x1b[0m");
-        return false;
-    }
-    const bytes = std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), c.io, path, c.alloc, .limited(image_prep.MAX_SOURCE_BYTES)) catch {
-        lineinput.regionPrintLine(c.w, "\x1b[2m[读图片文件失败，未附图]\x1b[0m");
-        return false;
-    };
-    defer c.alloc.free(bytes);
-    const prep = image_prep.prepare(c.alloc, bytes) catch {
-        lineinput.regionPrintLine(c.w, "\x1b[2m[图片文件不是可解码的图片，未附图]\x1b[0m");
-        return false;
-    };
-    // source 带 "pasted:" 前缀：撤回时凭它和 `@图` 的图块（source 是裸路径、
-    // 重发会重新读文件）区分开——粘贴来的图要收回待提交列表。
-    const source = c.alloc.print("pasted:{s}", .{path}) catch {
-        c.alloc.free(prep.data);
-        return false;
-    };
-    pasted_images.append(c.alloc, .{ .media_type = .jpeg, .data = prep.data, .width = prep.width, .height = prep.height, .source = source }) catch {
-        c.alloc.free(prep.data);
-        c.alloc.free(source);
-        return false;
-    };
-    var nb: [320]u8 = undefined;
-    const note = std.fmt.bufPrint(&nb, "\x1b[2m[Image] {s} {d}×{d} → JPEG {s}（随下一条消息发送）\x1b[0m", .{ std.fs.path.basename(path), prep.width, prep.height, fmtKb(&kb_buf, prep.data.len) }) catch "[附图]";
-    lineinput.regionPrintLine(c.w, note);
-    return true;
-}
-
-/// 第 from+1 张起的占位串（空格分隔），写进 pasted_tokens_buf。
-fn pastedTokens(from: usize) ?[]const u8 {
-    var f = std.Io.Writer.fixed(&pasted_tokens_buf);
-    for (from..pasted_images.items.len) |k| {
-        if (k > from) std.Io.Writer.writeAll(&f, " ") catch return null;
-        std.Io.Writer.print(&f, "[Image #{d}]", .{k + 1}) catch return null;
-    }
-    return f.buffered();
-}
-
-/// 快照 id 的进程内序号：id 此前只由毫秒时间戳算出，不同批次撞上同一毫秒
-/// 就共用一个快照——后一批的备份把前一批的原始备份覆盖掉，/rewind 再也回不到
-/// 最初的样子。
-var snap_seq = std.atomic.Value(u32).init(0);
-
-fn newSnapshotId() [16]u8 {
-    var sid: [16]u8 = undefined;
-    const ts: u64 = @bitCast(util_time.nowMillis());
-    const seq: u64 = snap_seq.fetchAdd(1, .monotonic);
-    for (&sid, 0..) |*byte, i| {
-        byte.* = @truncate(ts +% (seq +% @as(u64, i)) *% 0x9e3779b97f4a7c15);
-    }
-    return sid;
-}
-
-/// 提交点记下一个「重发会再生成」的随行帧（plan 契约 / @引用）。
-fn noteRegenerableFrame(ts: i64) void {
-    if (takeback_regen_n < takeback_regen_ts.len) {
-        takeback_regen_ts[takeback_regen_n] = ts;
-        takeback_regen_n += 1;
-    }
-}
-
-fn isRegenerableFrame(ts: i64) bool {
-    for (takeback_regen_ts[0..takeback_regen_n]) |t| {
-        if (t == ts) return true;
-    }
-    return false;
-}
-
-fn takebackFreeExtras() void {
-    for (takeback_extras.items) |e| allocator.free(e);
-    takeback_extras.clearRetainingCapacity();
-}
-
-fn takebackPopFree(h: *std.ArrayList(llm.Message)) void {
-    if (h.items.len == 0) return;
-    const last = h.pop().?;
-    turn_history.freeMessage(last, allocator);
-}
-
-/// 撤回时把提问里 **粘进来的图**（Ctrl+V 剪贴板图、终端粘的图片文件路径）收回
-/// 待提交列表（所有权转移：块里的字节指针清空，freeMessage 不会再释放），重发时
-/// 自动重新附上——2026-12-16 审查：此前图随提问一起释放，预填的 占位 还在、
-/// 重发时图没了，没有提示。`@图` 的图块（source 是裸路径）不收回：重发时 `@`
-/// 会重新读文件，收回来会重复。
-///
-/// 序号：收回的图追加在列表末尾，新序号未必等于原占位里的（之前 Ctrl-C 丢过
-/// 带图的草稿就会错位）——文本里第 j 个 占位 对应第 j 张收回的图，把
-/// 「原 N → 新序号」记进 pasted_renum，预填文本按它改写（renumberPasteTokens）。
-fn harvestPastedImages(msg: llm.Message) void {
-    pasted_renum_n = 0;
-    var j: usize = 0;
-    const text = if (msg.content.len > 0 and msg.content[0] == .text) msg.content[0].text else "";
-    for (@constCast(msg.content)) |*b| {
-        if (b.* != .image) continue;
-        if (!isPastedImageSource(b.image.source)) continue;
-        pasted_images.append(allocator, b.image) catch continue;
-        b.image.data = "";
-        b.image.source = "";
-        if (j < pasted_renum.len) {
-            if (nthPasteToken(text, j)) |from| {
-                pasted_renum[pasted_renum_n] = .{ from, pasted_images.items.len };
-                pasted_renum_n += 1;
-            }
-        }
-        j += 1;
-    }
-}
-
-/// 粘贴来源的图块：Ctrl+V 的 "clipboard"、终端粘路径的 "pasted:<path>"。
-fn isPastedImageSource(source: []const u8) bool {
-    return std.mem.eql(u8, source, "clipboard") or std.mem.startsWith(u8, source, "pasted:");
-}
-
-/// 粘贴图的占位：`[Image #N]`（2026-12-16 起，Claude Code 同款；此前是 `[图 #N]`）。
-/// 旧前缀只认不生成——旧会话撤回的草稿里还有，匹配时不能把它当普通文字。
-const PASTE_TOK_PFX = "[Image #";
-const PASTE_TOK_OLD_PFX = "[图 #";
-
-const PasteTok = struct { at: usize, v: usize, close: usize };
-
-/// 从 `from` 起找下一个占位（新旧前缀都认），数字后必须紧跟 `]`。
-fn nextPasteTok(text: []const u8, from: usize) ?PasteTok {
-    var i = from;
-    while (true) {
-        const n1 = std.mem.indexOfPos(u8, text, i, PASTE_TOK_PFX);
-        const n2 = std.mem.indexOfPos(u8, text, i, PASTE_TOK_OLD_PFX);
-        const at = if (n1 != null and n2 != null) @min(n1.?, n2.?) else (n1 orelse n2 orelse return null);
-        const digits = at + (if (n2 != null and n2.? == at) PASTE_TOK_OLD_PFX.len else PASTE_TOK_PFX.len);
-        var k = digits;
-        var v: usize = 0;
-        while (k < text.len and std.ascii.isDigit(text[k])) : (k += 1) v = v * 10 + (text[k] - '0');
-        if (k < text.len and text[k] == ']' and k > digits) return .{ .at = at, .v = v, .close = k };
-        i = digits;
-    }
-}
-
-/// 文本里第 `n` 个（0 起）占位的序号；没有 → null。
-fn nthPasteToken(text: []const u8, n: usize) ?usize {
-    var seen: usize = 0;
-    var i: usize = 0;
-    while (nextPasteTok(text, i)) |t| {
-        if (seen == n) return t.v;
-        seen += 1;
-        i = t.close + 1;
-    }
-    return null;
-}
-
-var pasted_renum: [16][2]usize = undefined;
-var pasted_renum_n: usize = 0;
-
-/// 按 pasted_renum 改写占位序号；没有要改的就原样返回（不分配）。
-fn renumberPasteTokens(text: []const u8) []const u8 {
-    if (pasted_renum_n == 0) return text;
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    var i: usize = 0;
-    while (i < text.len) {
-        const t = nextPasteTok(text, i) orelse break;
-        var to: ?usize = null;
-        for (pasted_renum[0..pasted_renum_n]) |r| {
-            if (r[0] == t.v) to = r[1];
-        }
-        if (to) |tv| {
-            aw.writer.writeAll(text[i..t.at]) catch {};
-            aw.writer.print("[Image #{d}]", .{tv}) catch {};
-            i = t.close + 1;
-        } else {
-            aw.writer.writeAll(text[i..t.close]) catch {};
-            i = t.close;
-        }
-    }
-    if (i < text.len) aw.writer.writeAll(text[i..]) catch {};
-    return aw.toOwnedSlice() catch text;
-}
-
-/// 摘掉历史末尾紧邻的、重发会再生成的帧。
-fn takebackDropRegenerable(h: *std.ArrayList(llm.Message)) void {
-    while (h.items.len > 1) {
-        const last = h.items[h.items.len - 1];
-        if (!frame_mod.isHarnessFrame(last) or !isRegenerableFrame(last.timestamp)) break;
-        takebackPopFree(h);
-    }
-}
-
-/// 整回合撤回到提问（含提问）。回合中注入的后台通知帧保留（挪到末尾）；
-/// 回合中追加的补充消息收进 takeback_extras。
-fn takebackRewindTurn(h: *std.ArrayList(llm.Message), prompt_idx: usize) void {
-    var kept: std.ArrayList(llm.Message) = .empty;
-    defer kept.deinit(allocator);
-    var i = h.items.len;
-    while (i > prompt_idx + 1) {
-        i -= 1;
-        const m = h.items[i];
-        if (frame_mod.isHarnessFrame(m)) {
-            // 所有权移交 kept；下面 shrink 时不释放它。
-            kept.append(allocator, m) catch {
-                turn_history.freeMessage(m, allocator);
-            };
-            continue;
-        }
-        if (m.role == .user) {
-            for (m.content) |b| {
-                if (b != .text) continue;
-                if (std.mem.trim(u8, b.text, " \t\r\n").len > 0) {
-                    const copy = allocator.dupe(u8, b.text) catch break;
-                    takeback_extras.append(allocator, copy) catch {
-                        allocator.free(copy);
-                    };
-                }
-                break;
-            }
-        }
-        turn_history.freeMessage(m, allocator);
-    }
-    harvestPastedImages(h.items[prompt_idx]);
-    turn_history.freeMessage(h.items[prompt_idx], allocator);
-    h.shrinkRetainingCapacity(prompt_idx);
-    var k = kept.items.len;
-    while (k > 0) {
-        k -= 1; // kept 是从末尾往前收的：倒回去才是原顺序
-        const m = kept.items[k];
-        h.append(allocator, m) catch {
-            turn_history.freeMessage(m, allocator);
-        };
-    }
-    kept.clearRetainingCapacity(); // 所有权已移交 history
-    turn_history.repairToolPairing(h, allocator);
-}
-
-/// 撤回之后给编辑器预填的文本：原提问 + 收回来的补充消息。返回值借用自
-/// last_sent 或 takeback_merged（后者由下一次提交 / 撤回释放）。
-/// 把一条单块文本作为 user 消息入史（2026-12-30，P65 Phase B3：此前五处手写同一段
-/// alloc + append）。文本所有权随之移交 history（clearHistory / freeMessage 释放）。
-fn appendUserText(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocator, text: []const u8, ts: i64) !void {
-    const blocks = try alloc.alloc(llm.ContentBlock, 1);
-    blocks[0] = .{ .text = text };
-    try history.append(alloc, .{ .role = .user, .content = blocks, .timestamp = ts });
-}
-
-/// Esc / Ctrl-C 打断后的统一撤回（2026-12-30，P65 Phase B1）。此前是四份复制
-/// （生成期 / 首字节退避等待 / 退避重试等待 / 预算重发），其中等待的两份漏发了
-/// `user_concern_raised`——用户打断是教训提取的会话信号，四处一律发（用户裁定）。
-/// 取下 region → 回卷本回合的提问与追加 → 提示 → 把原文预填进输入框；调用方随后
-/// `break` 结束回合。`waiting`：打断的是退避等待（提示词写"已中断等待"）。
-fn takebackOnInterrupt(
-    ow: *std.Io.Writer,
-    w: *std.Io.Writer,
-    file_writer: *std.Io.File.Writer,
-    evbus: *task_mod.EventBus,
-    last_sent: ?[]const u8,
-    waiting: bool,
-) !void {
-    lineinput.regionEnd(w);
-    if (lineinput.on_takeback) |cb| cb(lineinput.takeback_ctx);
-    lineinput.rewind_pending = false;
-    evbus.emit(.user_concern_raised); // 用户打断 = 会话信号（2026-12-11）
-    const msg: []const u8 = if (waiting)
-        "\n  [Esc — 已中断等待，输入已撤回，可直接编辑重发]\n"
-    else
-        "\n  [Esc — 已中断，输入已撤回，可直接编辑重发]\n";
-    try std.Io.Writer.writeAll(ow, msg);
-    takebackNote(ow, takeback_extras.items.len > 0);
-    try std.Io.Writer.print(ow, "\n", .{});
-    const back = takebackPrefillText(last_sent);
-    lineinput.recall_text = back;
-    lineinput.prefill_text = back;
-    lineinput.prefill_pending = true;
-    try std.Io.File.Writer.flush(file_writer);
-}
-
-fn takebackPrefillText(last_sent: ?[]const u8) ?[]const u8 {
-    const base = last_sent orelse return null;
-    if (takeback_extras.items.len == 0) {
-        if (pasted_renum_n == 0) return base;
-        const re = renumberPasteTokens(base);
-        if (re.ptr == base.ptr) return base;
-        if (takeback_merged) |old| allocator.free(old);
-        takeback_merged = @constCast(re);
-        return re;
-    }
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    aw.writer.print("{s}", .{base}) catch {};
-    // extras 是从末尾往前收的：倒序才是用户说话的顺序。
-    var k = takeback_extras.items.len;
-    while (k > 0) {
-        k -= 1;
-        aw.writer.print("\n\n{s}", .{takeback_extras.items[k]}) catch {};
-    }
-    takebackFreeExtras();
-    var merged = aw.toOwnedSlice() catch return base;
-    if (pasted_renum_n > 0) {
-        const re = renumberPasteTokens(merged);
-        if (re.ptr != merged.ptr) {
-            allocator.free(merged);
-            merged = @constCast(re);
-        }
-    }
-    if (takeback_merged) |old| allocator.free(old);
-    takeback_merged = merged;
-    return merged;
-}
-
-/// 整回合撤回之后多打的一行提示（文件改动仍在、补充消息已并回输入框）。
-fn takebackNote(ow: *std.Io.Writer, merged_extras: bool) void {
-    if (!takeback_rewound) return;
-    std.Io.Writer.print(ow, "  \x1b[2m[本回合已经执行的操作不随撤回撤销——改过的文件可用 /rewind 回滚{s}]\x1b[0m\n", .{
-        if (merged_extras) "；回合中追加的消息已并回输入框" else "",
-    }) catch {};
-}
-
 // Agent-loop cap lives in settings.agent_loop_limit (default 50, clamp
 // 1..200) — see the turn loop's max_agent_iters.
 pub const MAX_CONTEXT_TOKENS: u32 = 128_000;
@@ -678,7 +122,6 @@ pub const CONTEXT_WARN_PCT: u32 = 80;
 /// guards pathological sizes (a 1000-line generated blob would flood the
 /// screen past any usefulness).
 const DIFF_READ_CAP: usize = 1024 * 1024; // diff-size consts moved to turn/tools.zig
-
 
 /// Ctrl+T 输出风格 toggle 的接线上下文：on_style_toggle 是无参回调
 /// （与 on_verbose_toggle 同形），只能经模块级取 run() 的常驻局部。
@@ -796,109 +239,7 @@ fn shortDirLabel(out: []u8, cwd: []const u8) []const u8 {
     return std.mem.print(out, "{s}/{s}", .{ parent, cur }) catch cur;
 }
 
-/// 退避等待（429/网络类自动重试之间）：200ms 一片，Esc/Ctrl-C 立即中止
-/// （返回 true）。2026-12-06 之前这里是裸 sleepMs——账户并发占满时网关
-/// 要等到"别的请求跑完"（几十秒），退避随之变长，期间既看不到状态、
-/// 也取消不了。等待期终端进 raw：编辑键由编辑器泵消费，不泄漏给 shell。
-/// 2026-12-09：等待期状态行实时刷新（剩余秒数 + spinner 帧）——最长
-/// 60s 的退避此前是全屏幕静止，用户无从区分"在等"和"卡死"（TODO P45
-/// 登记「退避等待期间状态行不走」即此）。regionStatus 与流式 tick 同一
-/// 通道，回合 region 此时仍在（streamComplete 的错误返回不拆 region）。
-fn waitInterruptible(ms: u32, label: []const u8, r: ?*std.Io.Reader, w: *std.Io.Writer, fw: *std.Io.File.Writer) bool {
-    if (r) |rr| {
-        var guard = menu.RawGuard{};
-        guard.enterNoSig();
-        if (guard.active) {
-            defer guard.restore();
-            var waited: u32 = 0;
-            var frame: usize = 0;
-            while (waited < ms) : (waited += 200) {
-                const slice: i32 = @intCast(@min(@as(u32, 200), ms - waited));
-                if (termio.pollInput(slice) == 1) {
-                    if (lineinput.editorLiveKey(rr, w)) return true;
-                } else {
-                    var sb: [128]u8 = undefined;
-                    const st = std.mem.print(&sb, "{s} {s} · 剩余 {d}s/{d}s · Esc 取消", .{
-                        format_mod.spinnerFrame(frame),
-                        label,
-                        (ms - waited + 999) / 1000,
-                        (ms + 999) / 1000,
-                    }) catch label;
-                    frame += 1;
-                    lineinput.regionStatus(w, st);
-                    std.Io.File.Writer.flush(fw) catch {};
-                }
-            }
-            return false;
-        }
-    }
-    util_time.sleepMs(ms);
-    return false;
-}
 
-/// 一次请求的尾注文本：代码上下文/相关记忆（overlay_text，借用）+ 会话笔记
-/// （每次现取——回合中途写的笔记下一个请求就要可见）+ 可选的思考提醒
-/// （note，llm/effort.zig 的护栏，排在最后，正文在这里现写）。alloc 持有；
-/// 三者皆无 → null。内存不足一律降级（少一段尾注），不让回合因此失败。
-fn buildIterTail(alloc: std.mem.Allocator, overlay_text: ?[]const u8, note: ?effort_mod.TailNote) !?[]u8 {
-    var base: ?[]u8 = null;
-    errdefer if (base) |b| alloc.free(b);
-    if (session_notes_mod.overlayText(alloc)) |fresh_notes| {
-        if (overlay_text) |ot| {
-            if (alloc.print("{s}\n{s}", .{ ot, fresh_notes })) |joined| {
-                base = joined;
-                alloc.free(fresh_notes);
-            } else |_| {
-                // 拼接失败（OOM）：保住代码上下文，这一迭代丢笔记。
-                alloc.free(fresh_notes);
-                base = alloc.dupe(u8, ot) catch null;
-            }
-        } else {
-            base = fresh_notes;
-        }
-    } else if (overlay_text) |ot| {
-        base = alloc.dupe(u8, ot) catch null;
-    }
-    const n = note orelse return base;
-    var note_buf: [effort_mod.NUDGE_MAX_BYTES]u8 = undefined;
-    const reminder = effort_mod.writeNote(&note_buf, n);
-    // OOM：保住已有的尾注，这一次请求不带提醒（下次请求会重新判定）。
-    const joined = alloc.print("{s}{s}{s}", .{ base orelse "", if (base != null) "\n\n" else "", reminder }) catch return base;
-    if (base) |b| alloc.free(b);
-    return joined;
-}
-
-
-/// F1（2026-11-15）：代码上下文尾注的固定前缀——显式声明"这是当前问题
-/// 的参照材料，不是新请求"，防止模型把尾随的 user 消息当成新指令作答。
-const code_context_wrap_prefix = "Reference context for the current question (from the workspace index — not a new request):\n";
-
-/// F1：请求消息 = 稳定历史 + 可选的临时尾消息。块文本由会话态
-/// `code_block` 拥有（跨回合存活）；这里只分配消息数组与块数组，由
-/// freeCodeContextOverlay 成对释放。时间戳取回合固定值——回合内多次
-/// 迭代的请求字节完全一致，网关前缀缓存全程保留。
-fn codeContextOverlay(
-    alloc: std.mem.Allocator,
-    history_items: []const llm.Message,
-    block_text: ?[]const u8,
-    ts: i64,
-) !?[]llm.Message {
-    const bt = block_text orelse return null;
-    const blocks = try alloc.alloc(llm.ContentBlock, 1);
-    errdefer alloc.free(blocks);
-    blocks[0] = .{ .text = bt };
-    const arr = try alloc.alloc(llm.Message, history_items.len + 1);
-    errdefer alloc.free(arr);
-    @memcpy(arr[0..history_items.len], history_items);
-    arr[history_items.len] = .{ .role = .user, .content = blocks, .timestamp = ts };
-    return arr;
-}
-
-fn freeCodeContextOverlay(alloc: std.mem.Allocator, overlay: []llm.Message) void {
-    if (overlay.len == 0) return;
-    alloc.free(@constCast(overlay[overlay.len - 1].content));
-    alloc.free(overlay);
-}
 
 
 /// 记忆块注入（2026-11-27 记忆修复批次 #8）。取最近 1000 条做候选，按
@@ -1090,9 +431,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 "\x1b[2m[输出风格: default——完整叙述（Ctrl+T 切 concise）]\x1b[0m";
         }
     }.cb;
-    // Ctrl+V 粘图的回调：按键只在 readLine 里触发，那时 paste_ctx 已就绪。
-    lineinput.on_paste_image = onPasteImage;
-    lineinput.on_paste_text = onPastedText;
+    // Ctrl+V 粘图的回调：按键只在 readLine 里触发，那时 tk.paste_ctx 已就绪。
+    lineinput.on_paste_image = tk.onPasteImage;
+    lineinput.on_paste_text = tk.onPastedText;
     // Writer setup
     var write_buf: [4096]u8 = undefined;
     var file_writer = std.Io.File.Writer.initStreaming(stdout_file, io, &write_buf);
@@ -1196,51 +537,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // taking back the newest unanswered message also removes it from the
     // conversation — restore-and-rewind in one step, no resubmit dupes.
     lineinput.takeback_ctx = @ptrCast(&history);
-    lineinput.on_takeback = struct {
-        fn cb(ctx: ?*anyopaque) void {
-            const h: *std.ArrayList(llm.Message) = @ptrCast(@alignCast(ctx orelse return));
-            if (h.items.len == 0) return;
-            takebackFreeExtras();
-            takeback_rewound = false;
-            // 本回合的提问（见 takeback_log 处的说明）。
-            var prompt_idx: ?usize = null;
-            var i = h.items.len;
-            while (i > 1) {
-                i -= 1;
-                if (h.items[i].is_prompt) {
-                    prompt_idx = i;
-                    break;
-                }
-            }
-            var prompt_ts: i64 = 0;
-            if (prompt_idx) |pi| {
-                prompt_ts = h.items[pi].timestamp;
-                if (h.items.len - 1 == pi) {
-                    harvestPastedImages(h.items[h.items.len - 1]);
-                    takebackPopFree(h); // 提问还没被回答：只弹它
-                } else {
-                    takebackRewindTurn(h, pi);
-                    takeback_rewound = true;
-                }
-            } else {
-                // 没有标记的历史（不该出现）：退回旧行为——末尾是 user 才弹。
-                const last = h.items[h.items.len - 1];
-                if (last.role != .user) return;
-                prompt_ts = last.timestamp;
-                takebackPopFree(h);
-            }
-            takebackDropRegenerable(h);
-            // 这条消息被撤走了：它里面立的规矩一并作废（否则用户取回、删掉
-            // 那句话重发之后，旧规矩还在往子代理那里送）。mem_sys 在回调定义
-            // 之后才建，所以经进程级的指针拿（2026-12-11 审查）。
-            if (takeback_mem) |ms| _ = ms.dropSessionRulesFrom(prompt_ts);
-            // 整回合撤回改写了历史：这一回合的回滚点此后只回滚文件（epoch
-            // 与 /undo 同口径）。
-            if (takeback_rewound) {
-                if (takeback_log) |lg| lg.bumpEpoch();
-            }
-        }
-    }.cb;
+    lineinput.on_takeback = tk.onTakeback; // Phase C1：回调实现搬到 turn/takeback.zig
 
     // ──── Persistent memory (episodic tier, cross-session) ────
     var injected_count: usize = 0;
@@ -1327,8 +624,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     else
         null;
     defer if (mem_sys) |*ms| ms.deinit();
-    takeback_mem = if (mem_sys) |*ms| ms else null;
-    takeback_log = &log;
+    tk.takeback_mem = if (mem_sys) |*ms| ms else null;
+    tk.takeback_log = &log;
     // 接入用户层（库打不开时 hasUserStore() 为 false，写入回落项目层）。
     if (mem_sys) |*ms| {
         if (user_db) |*udb| ms.attachUserStore(udb);
@@ -1508,7 +805,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // 图谱快照对应"第几批落库的事实"（applyLlmExtraction 写图谱）。
     var kgraph_snap_seq: u64 = memory_ops.graphSeq();
     // P6-③ + F1: per-question code context text (index-backed). NEVER enters
-    // history — injected as an ephemeral request tail (codeContextOverlay)
+    // history — injected as an ephemeral request tail (turn_overlay.codeContextOverlay)
     // so persisted bytes stay identical across requests and the gateway
     // prefix cache survives question changes. Rebuilt only when the raw
     // snippets differ; freed/nil when the index has no fresh hits.
@@ -1516,7 +813,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     defer if (code_block) |cb| allocator.free(cb);
     // B5（2026-11-15）：请求尾注的最终合成文本 = 代码上下文（可选）+
     // 会话读迹清单（可选）。每个提示符重建并冻结——回合内字节恒定的
-    // F1 契约不变；codeContextOverlay 与校准分母都消费这一份。
+    // F1 契约不变；turn_overlay.codeContextOverlay 与校准分母都消费这一份。
     var overlay_text: ?[]u8 = null;
     defer if (overlay_text) |ot| allocator.free(ot);
     // 请求尾注的追加段（2026-11-27 记忆修复批次 #10）：按问题检索到的相关
@@ -1838,8 +1135,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         .history = &history,
         .io = io,
     };
-    var paste_ctx_storage = PasteCtx{ .switcher = &switcher, .io = io, .alloc = allocator, .w = w };
-    paste_ctx = &paste_ctx_storage;
+    var paste_ctx_storage = tk.PasteCtx{ .switcher = &switcher, .io = io, .alloc = allocator, .w = w };
+    tk.paste_ctx = &paste_ctx_storage;
 
     // T5.2 SessionStart 钩子：启动完成后触发。先装一次配置——首轮
     // loop-top 的 setConfig 要到第一次用户输入后才跑，不预装则首启
@@ -2192,7 +1489,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // 聊天消息不算批准。
             // 新的一回合：重发会再生成的帧（plan 契约、@引用）从现在起重新记——
             // 必须在下面注入之前清，否则刚记的时间戳就被抹掉了。
-            takeback_regen_n = 0;
+            tk.takeback_regen_n = 0;
             if (current_mode == .plan) {
                 const plan_text = try allocator.dupe(u8,
                     \\<system-reminder>
@@ -2203,21 +1500,21 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     \\</system-reminder>
                 );
                 const plan_frame_at = util_time.nowMillis();
-                noteRegenerableFrame(plan_frame_at);
-                try appendUserText(&history, allocator, plan_text, plan_frame_at);
+                tk.noteRegenerableFrame(plan_frame_at);
+                try tk.appendUserText(&history, allocator, plan_text, plan_frame_at);
             }
             // T7 @引用：用户行里的 @path[:行域] 展开为随行文件内容帧
             // （只读喂料不设询问；读不动的文件标注跳过）。先于异步通知。
             // 图片 ref（2026-12-16，TODO P63）：解码压缩成 JPEG，作为提问消息的
             // 兄弟块入史（OpenAI 兼容格式要求图与文字在同一条 user 消息里）。
             var prompt_images: []llm.provider.ImageBlock = &.{};
-            if (at_ref.renderRefsEx(allocator, io, input, !images_rejected and switcher.imageSupport() != .no)) |rendered_in| {
+            if (at_ref.renderRefsEx(allocator, io, input, !tk.images_rejected and switcher.imageSupport() != .no)) |rendered_in| {
                 var rendered = rendered_in;
                 defer rendered.deinit(allocator);
                 if (rendered.text) |frame| {
                     const ref_frame_at = util_time.nowMillis();
-                    noteRegenerableFrame(ref_frame_at);
-                    try appendUserText(&history, allocator, frame, ref_frame_at);
+                    tk.noteRegenerableFrame(ref_frame_at);
+                    try tk.appendUserText(&history, allocator, frame, ref_frame_at);
                     rendered.text = null; // 所有权已移交 history，下面的 deinit 不许再释放
                 }
                 for (rendered.notes) |n| {
@@ -2231,7 +1528,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // 发话时随行送达（bg 任务完成等事实；CC getAttachments 同款
             // 语义）。reminder 所有权随 blocks 移交 history。
             if (attachment.drainAndRender(allocator, ow)) |reminder| {
-                try appendUserText(&history, allocator, reminder, util_time.nowMillis());
+                try tk.appendUserText(&history, allocator, reminder, util_time.nowMillis());
             }
             // Ctrl+V 粘进来的图：随这条提问入史——但只附占位 `[Image #N]` 还在文本里的
             // 那些张（2026-12-16 审查：此前不管占位在不在全附上，用户删掉占位想丢图
@@ -2239,36 +1536,36 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             var kept_images: usize = 0;
             {
                 var keep: usize = 0;
-                for (pasted_images.items, 0..) |img, i| {
+                for (tk.pasted_images.items, 0..) |img, i| {
                     // 新旧两种占位前缀都认（旧会话撤回的草稿里是 [图 #N]）
-                    const wanted = nthPasteToken(input, 0) != null and blk: {
+                    const wanted = tk.nthPasteToken(input, 0) != null and blk: {
                         var j: usize = 0;
-                        while (nextPasteTok(input, j)) |t| : (j = t.close + 1) {
+                        while (tk.nextPasteTok(input, j)) |t| : (j = t.close + 1) {
                             if (t.v == i + 1) break :blk true;
                         }
                         break :blk false;
                     };
                     if (wanted) {
-                        pasted_images.items[keep] = img;
+                        tk.pasted_images.items[keep] = img;
                         keep += 1;
                     } else {
                         allocator.free(img.data);
                         if (img.source.len > 0) allocator.free(img.source);
                     }
                 }
-                pasted_images.shrinkRetainingCapacity(keep);
+                tk.pasted_images.shrinkRetainingCapacity(keep);
                 kept_images = keep;
             }
             if (kept_images > 0 and std.mem.startsWith(u8, std.mem.trim(u8, input, " \t\r\n"), "/")) {
-                pastedFreeAll();
+                tk.pastedFreeAll();
                 kept_images = 0;
             }
             var user_blocks = try allocator.alloc(llm.ContentBlock, 1 + prompt_images.len + kept_images);
             user_blocks[0] = .{ .text = try allocator.dupe(u8, input) };
             for (prompt_images, 0..) |img, i| user_blocks[1 + i] = .{ .image = img };
             if (prompt_images.len > 0) allocator.free(prompt_images);
-            for (pasted_images.items, 0..) |img, i| user_blocks[1 + prompt_images.len + i] = .{ .image = img };
-            if (kept_images > 0) pasted_images.clearRetainingCapacity(); // 所有权移交 history
+            for (tk.pasted_images.items, 0..) |img, i| user_blocks[1 + prompt_images.len + i] = .{ .image = img };
+            if (kept_images > 0) tk.pasted_images.clearRetainingCapacity(); // 所有权移交 history
             const prompt_at = util_time.nowMillis();
             try history.append(allocator, .{
                 .role = .user,
@@ -2348,9 +1645,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // seconds at the next empty prompt pulls this text back into the
         // editor for editing/resending.
         if (last_sent) |ls| allocator.free(ls);
-        if (takeback_merged) |m| allocator.free(m);
-        takeback_merged = null;
-        takebackFreeExtras(); // ↑ 撤回不并预填：收回的补充消息没人用，放掉
+        if (tk.takeback_merged) |m| allocator.free(m);
+        tk.takeback_merged = null;
+        tk.takebackFreeExtras(); // ↑ 撤回不并预填：收回的补充消息没人用，放掉
         last_sent = allocator.dupe(u8, input) catch null;
         lineinput.recall_text = last_sent;
 
@@ -2374,7 +1671,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         // 按问题变化的块放在消息序列头部，等于每个新问题都击穿网关前缀
         // 缓存（其后整段会话全价重读，M3 的阈值调优挡不住这种频率）。
         // 现在历史字节跨请求恒定；块以临时 user 消息追加在请求末尾随发
-        // 随弃（见 codeContextOverlay），回合内多次迭代共享同一份字节。
+        // 随弃（见 turn_overlay.codeContextOverlay），回合内多次迭代共享同一份字节。
         // 无命中时照旧清空——陈旧的代码上下文会误导。
         {
             const nb = code_index.buildContextBlock(allocator, io, input, 8);
@@ -2384,9 +1681,9 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 if (code_block) |cb| {
                     // Compare the RAW tail under the fixed preamble — the
                     // stored text is preamble + raw (wrapped below).
-                    if (cb.len >= code_context_wrap_prefix.len and
-                        std.mem.eql(u8, cb[0..code_context_wrap_prefix.len], code_context_wrap_prefix) and
-                        std.mem.eql(u8, cb[code_context_wrap_prefix.len..], raw))
+                    if (cb.len >= turn_overlay.code_context_wrap_prefix.len and
+                        std.mem.eql(u8, cb[0..turn_overlay.code_context_wrap_prefix.len], turn_overlay.code_context_wrap_prefix) and
+                        std.mem.eql(u8, cb[turn_overlay.code_context_wrap_prefix.len..], raw))
                     {
                         swap_needed = false;
                     }
@@ -2394,7 +1691,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 if (swap_needed) {
                     // A trailing user message needs an explicit "reference,
                     // not a new request" frame so the model doesn't answer it.
-                    const wrapped = allocator.print("{s}{s}", .{ code_context_wrap_prefix, raw }) catch null;
+                    const wrapped = allocator.print("{s}{s}", .{ turn_overlay.code_context_wrap_prefix, raw }) catch null;
                     if (wrapped) |wtxt| {
                         if (code_block) |cb| allocator.free(cb);
                         code_block = wtxt;
@@ -2613,13 +1910,13 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             else
                 null;
             // F1: ephemeral code-context tail — request-only, freed with the
-            // iteration（拼装见 buildIterTail：代码上下文/相关记忆 + 会话
+            // iteration（拼装见 turn_overlay.buildIterTail：代码上下文/相关记忆 + 会话
             // 笔记 + 思考提醒）。
-            const iter_tail: ?[]u8 = try buildIterTail(allocator, overlay_text, note);
+            const iter_tail: ?[]u8 = try turn_overlay.buildIterTail(allocator, overlay_text, note);
             defer if (iter_tail) |t| allocator.free(t);
             const tail_for_request: ?[]const u8 = iter_tail orelse overlay_text;
-            const ctx_overlay: ?[]llm.Message = try codeContextOverlay(allocator, history.items, tail_for_request, turn_t0);
-            defer if (ctx_overlay) |ov| freeCodeContextOverlay(allocator, ov);
+            const ctx_overlay: ?[]llm.Message = try turn_overlay.codeContextOverlay(allocator, history.items, tail_for_request, turn_t0);
+            defer if (ctx_overlay) |ov| turn_overlay.freeCodeContextOverlay(allocator, ov);
             const req_msgs: []const llm.Message = ctx_overlay orelse history.items;
             const first_resp = stream_mod.streamComplete(prov, cron_ptr, req_msgs, .{
                 .max_tokens = switcher.settings.max_tokens,
@@ -2659,8 +1956,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     .auto_fix_retries = auto_fix_retries,
                     .auto_fix = switcher.settings.auto_fix,
                     .overflow_compacted = overflow_compacted,
-                    .images_rejected = images_rejected,
-                    .has_images = historyHasImages(&history),
+                    .images_rejected = tk.images_rejected,
+                    .has_images = tk.historyHasImages(&history),
                 })) {
                     .esc_takeback => {
                         // Esc: abort this exchange and pull the input back into
@@ -2668,7 +1965,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         // v2.1.73 parity): the unanswered user message also
                         // leaves the conversation, so resubmitting never
                         // duplicates it.
-                        try takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, false);
+                        try tk.takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, false);
                         break;
                     },
                     .retry_ttft => |backoff_s| {
@@ -2686,8 +1983,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         try std.Io.File.Writer.flush(&file_writer);
                         var tb_: [64]u8 = undefined;
                         const ttft_label = std.mem.print(&tb_, "网关无响应，退避后重试 {d}/2", .{ttft_retries}) catch "网关无响应，退避重试";
-                        if (waitInterruptible(@as(u32, backoff_s) * 1000, ttft_label, r, w, &file_writer)) {
-                            try takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, true);
+                        if (turn_wait.waitInterruptible(@as(u32, backoff_s) * 1000, ttft_label, r, w, &file_writer)) {
+                            try tk.takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, true);
                             break;
                         }
                         continue;
@@ -2729,10 +2026,10 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                         try std.Io.File.Writer.flush(&file_writer);
                         var wb: [96]u8 = undefined;
                         const wait_label = std.mem.print(&wb, "{s} · 重试 {d}/{d}", .{ rb.plan.reason, auto_fix_retries, rb.max_retries }) catch rb.plan.reason;
-                        if (waitInterruptible(rb.plan.ms, wait_label, r, w, &file_writer)) {
+                        if (turn_wait.waitInterruptible(rb.plan.ms, wait_label, r, w, &file_writer)) {
                             // Esc during the wait: same restore+rewind path as a
                             // generation-phase cancel.
-                            try takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, true);
+                            try tk.takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, true);
                             break;
                         }
                         continue;
@@ -2740,8 +2037,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     .strip_images => {
                         // 带图的请求被网关 400（2026-12-16，TODO P63）：模型 / 网关不收图——去掉历史里
                         // 的图（留一行说明），记住"这个会话不收图"，同一回合重发一次。
-                        images_rejected = true;
-                        const stripped = stripImagesFromHistory(allocator, &history);
+                        tk.images_rejected = true;
+                        const stripped = tk.stripImagesFromHistory(allocator, &history);
                         std.Io.Writer.print(ow, "  \x1b[2m[网关拒绝了带图的请求（400）——已去掉 {d} 张图按纯文字重发；本会话不再附图，换多模态模型后新会话生效]\x1b[0m\n", .{stripped}) catch {};
                         try std.Io.File.Writer.flush(&file_writer);
                         continue;
@@ -2871,15 +2168,15 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                     var retry_tail: ?[]u8 = null;
                     defer if (retry_tail) |t| allocator.free(t);
                     var retry_overlay: ?[]llm.Message = null;
-                    defer if (retry_overlay) |ov| freeCodeContextOverlay(allocator, ov);
+                    defer if (retry_overlay) |ov| turn_overlay.freeCodeContextOverlay(allocator, ov);
                     var retry_msgs: []const llm.Message = req_msgs;
                     // 重发失败时手里还是重试前那一份——它是上一个 sent_note 那次
                     // 请求产出的，标注要跟着还原（2026-12-11 审查）。
                     const sent_before_retry = sent_note;
                     if (effort_mod.escalationNote(effort_setting, view, response.usage.reasoning_tokens, turn_reasoning_tokens + response.usage.reasoning_tokens)) |esc| {
                         sent_note = esc;
-                        retry_tail = try buildIterTail(allocator, overlay_text, esc);
-                        retry_overlay = try codeContextOverlay(allocator, history.items, retry_tail orelse overlay_text, turn_t0);
+                        retry_tail = try turn_overlay.buildIterTail(allocator, overlay_text, esc);
+                        retry_overlay = try turn_overlay.codeContextOverlay(allocator, history.items, retry_tail orelse overlay_text, turn_t0);
                         retry_msgs = retry_overlay orelse history.items;
                     }
                     if (same_cap) {
@@ -2957,7 +2254,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 }
                 if (esc_after_retry) {
                     // Same restore+rewind path as the main Esc branch above.
-                    try takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, false);
+                    try tk.takebackOnInterrupt(ow, w, &file_writer, &evbus, last_sent, false);
                     break;
                 }
                 if (ate and !retry_failed) {
@@ -3206,7 +2503,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                             // The /config toggle used to be a placebo —
                             // snapshots were taken unconditionally.
                             if (switcher.settings.checkpointing_enabled) {
-                                if (batch_snap_id == null) batch_snap_id = newSnapshotId();
+                                if (batch_snap_id == null) batch_snap_id = tk.newSnapshotId();
                                 fhist.trackEdit(fp, batch_snap_id.?, io) catch {};
                                 snap_id = batch_snap_id;
                                 snap_path = fp;
@@ -3355,7 +2652,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 // previous Esc would silently no-op every tool in this one.
                 cancel_mod.toolBatchReset();
                 // 工具附图的开关（FileRead 读图片）：按当前模型每批次前设置。
-                image_prep.setModelAcceptsImages(!images_rejected and switcher.imageSupport() != .no);
+                image_prep.setModelAcceptsImages(!tk.images_rejected and switcher.imageSupport() != .no);
                 const th = if (has_interactive) null else std.Thread.spawn(.{}, ToolJob.run, .{ &tool_job, batches, allocator, io, reg.definitions() }) catch null;
                 {
                     if (th) |t| {
@@ -3559,12 +2856,12 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
             // T1.2 工具轮间续投：回合进行中完成的 bg 任务通知在同一位置
             // 并入（比等下一次用户发话更即时；同为 user 消息形态）。
             if (attachment.drainAndRender(allocator, ow)) |reminder| {
-                try appendUserText(&history, allocator, reminder, util_time.nowMillis());
+                try tk.appendUserText(&history, allocator, reminder, util_time.nowMillis());
             }
             while (lineinput.queuedTake()) |qm| {
                 const q = try allocator.dupe(u8, qm); // slot shifts on next take
                 const q_at = util_time.nowMillis();
-                try appendUserText(&history, allocator, q, q_at);
+                try tk.appendUserText(&history, allocator, q, q_at);
                 // 回合中追进来的用户话也是用户说的话：立的规矩当场收（同一个
                 // 回合里之后派出的子代理就带得上）。时间戳与消息一致。
                 if (mem_sys) |*ms| _ = ms.captureSessionRule(q, q_at);
@@ -3846,8 +3143,6 @@ fn fillAutoSubmitFromQueue(alloc: std.mem.Allocator, auto_submit: *?[]u8) void {
 
 
 
-
-
 test "fillAutoSubmitFromQueue: command alone, then the message run behind it" {
     // Queue shaped like a mid-turn typing session (QUEUED_MAX = 4):
     // "/stats", "hello", "there", "/help". Each refill takes ONE command or
@@ -3919,51 +3214,14 @@ const traceAddStep = decision_trace.addTraceStep; // Phase B4：实现搬到 dec
 
 
 
-
-
-
-test "pasted image path: tokenizer keeps escaped spaces, splitter stops at bare ones (2026-12-16)" {
-    var i: usize = 0;
-    const body = "/a\\ b/c.png   /d.png\\  /e.png";
-    const t1 = nextPathToken(body, &i).?;
-    try std.testing.expectEqualStrings("/a\\ b/c.png", t1);
-    const t2 = nextPathToken(body, &i).?;
-    try std.testing.expectEqualStrings("/d.png\\ ", t2); // `\ `：转义的空格留在词里，到下个裸空白才停
-    const t3 = nextPathToken(body, &i).?;
-    try std.testing.expectEqualStrings("/e.png", t3);
-    try std.testing.expect(nextPathToken(body, &i) == null);
-}
-
 test "pasted image path: resolve unescapes and expands ~ (2026-12-16)" {
-    try std.testing.expectEqualStrings("/a b/c.png", pastedResolve("/a\\ b/c.png").?);
+    try std.testing.expectEqualStrings("/a b/c.png", tk.pastedResolve("/a\\ b/c.png").?);
     const home = env.get("HOME") orelse return error.SkipZigTest;
-    const tilde = pastedResolve("~/x y.png").?;
+    const tilde = tk.pastedResolve("~/x y.png").?;
     try std.testing.expectEqualStrings(home, tilde[0..home.len]);
     try std.testing.expectEqualStrings("/x y.png", tilde[home.len..]);
     // 放不下 → null，不截断成半个路径
     var long: [5000]u8 = @splat('a');
     long[0] = '/';
-    try std.testing.expect(pastedResolve(&long) == null);
-}
-
-test "takeback: pasted image sources are told apart from @-image blocks; token lookup + renumber (2026-12-16)" {
-    try std.testing.expect(isPastedImageSource("clipboard"));
-    try std.testing.expect(isPastedImageSource("pasted:/a b/c.png"));
-    try std.testing.expect(!isPastedImageSource("/a b/c.png"));
-    const text = "look [Image #3] and [图 #5] then [Image #x] [Image #7]";
-    try std.testing.expectEqual(@as(?usize, 3), nthPasteToken(text, 0));
-    try std.testing.expectEqual(@as(?usize, 5), nthPasteToken(text, 1));
-    try std.testing.expectEqual(@as(?usize, 7), nthPasteToken(text, 2));
-    try std.testing.expectEqual(@as(?usize, null), nthPasteToken(text, 3));
-    pasted_renum[0] = .{ 3, 1 };
-    pasted_renum[1] = .{ 5, 2 };
-    pasted_renum_n = 2;
-    defer pasted_renum_n = 0;
-    const out = renumberPasteTokens(text);
-    defer if (out.ptr != text.ptr) allocator.free(@constCast(out));
-    // 旧前缀的占位改写后也变成新前缀
-    try std.testing.expectEqualStrings("look [Image #1] and [Image #2] then [Image #x] [Image #7]", out);
-    const same = renumberPasteTokens("no tokens [图 #9]");
-    defer if (same.ptr != "no tokens [图 #9]".ptr) allocator.free(@constCast(same));
-    try std.testing.expectEqualStrings("no tokens [图 #9]", same);
+    try std.testing.expect(tk.pastedResolve(&long) == null);
 }

@@ -44,6 +44,8 @@ test {
     _ = @import("turn/tools.zig");
     _ = @import("turn/history.zig");
     _ = @import("turn/error_recovery.zig");
+    _ = @import("turn/takeback.zig"); // 2026-12-30 P65 Phase C1：撤回族（含搬来的测试）
+    _ = @import("turn/pressure.zig"); // Phase B4：压力梯子（当前无测试，收集以备）
     _ = @import("session/memory_ops.zig");
     _ = @import("commands/config_menu.zig");
     _ = @import("session/model_switcher.zig");
