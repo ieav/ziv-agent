@@ -93,7 +93,6 @@ const self_diagnostic = @import("runtime/self_diagnostic.zig");
 const decision_trace = @import("runtime/decision_trace.zig");
 const runtime_monitor = @import("runtime/monitor.zig");
 const runtime_rules = @import("runtime/rules.zig");
-const error_handler = @import("runtime/error_handler.zig");
 const allocator = std.heap.smp_allocator;
 
 /// The REPL's cron scheduler, for mid-turn UI slices (same pattern as

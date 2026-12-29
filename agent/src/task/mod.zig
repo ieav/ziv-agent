@@ -1,9 +1,7 @@
 pub const mpsc_queue = @import("mpsc_queue.zig");
-pub const thread_pool = @import("thread_pool.zig");
 pub const event_bus = @import("event_bus.zig");
 pub const cron = @import("cron.zig");
 
-pub const ThreadPool = thread_pool.ThreadPool;
 pub const EventBus = event_bus.EventBus;
 pub const Event = event_bus.Event;
 pub const EventType = event_bus.EventType;
