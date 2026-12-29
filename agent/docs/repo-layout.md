@@ -56,10 +56,10 @@
 
 | 模块 | 职责 |
 |---|---|
-| `main.zig` / `repl.zig` | 入口（Windows 控制台初始化、VT gate、cleanup 注册、把各模块测试收进 test 构建）+ REPL 主循环（提示符、回合循环、压缩决策、错误恢复、工具批次 UI 循环、ziv.md 热加载）。**repl.zig 3340 行，最近 60 笔提交有 21 笔动过**——下表里带「经 `repl_mod`」字样的模块都反向依赖它 |
-| `commands/` | 斜杠命令分发 `dispatch.zig`（1675 行，37 分支的 `else if` 链；命令名与说明另存一份在 `util/slash_commands.zig`，两处之间**没有一致性测试**）+ /config 菜单 `config_menu.zig` + 历史命令 |
+| `main.zig` / `repl.zig` | 入口（Windows 控制台初始化、VT gate、cleanup 注册、把各模块测试收进 test 构建）+ REPL（启动装配、提示符循环、回合收尾、ziv.md 热加载）。**2026-12-30 P65 Phase A–C 后 repl.zig 2180 行、`run()` 1695 行；下层对它的反向依赖为零（护栏 R1 基线为空）**；回合循环在 `turn/loop.zig` |
+| `commands/` | 斜杠命令分发 `dispatch.zig`（37 分支的 `else if` 链；命令名与说明另存一份在 `util/slash_commands.zig`，**一致性由 `tests/guards.zig` 守着**）+ /config 菜单 `config_menu.zig` + 历史命令 + `/help`（`help.zig`）+ `/knowledge`（`knowledge_cmds.zig`）——后两者 2026-12-29 从 repl.zig 搬来 |
 | `tools/` | 给 LLM 的工具层（21 个内置（2026-12-29 对账，`registry.zig` 的 `default_tools`）：bash、文件三件套、Glob/Grep/DirTree、WebSearch/WebFetch、Task 四件、BgTask、ask_user、plan_approve、ToolSearch、SessionNotes、MemoryForget、KnowledgeGraph、MemorySearch；另有 agent / ScheduleWakeup / ToolRecall 三个动态注册）+ 注册器 `registry` + 权限管道 `auth_mode` + 编排 `orchestration` + MCP 动态工具 `runtime_registry` |
-| `turn/` | 单回合执行：流式输出 `stream`、工具执行与显示档 `tools`、历史压缩/折叠 `history`（2293 行）、ask 门 `ask`、错误恢复 `error_recovery`（其中四选项选择器是死代码） |
+| `turn/` | 单回合执行：**回合循环 `loop`（runTurn，2026-12-30 从 repl.run 搬出）**、压力梯子 `pressure`、失败分流 `error_recovery.classifyFailure`、撤回 / 粘图一族 `takeback`、可中断等待 `wait`、请求尾注叠加层 `overlay`、流式输出 `stream`、工具执行与显示档 `tools`、历史压缩/折叠 `history`、ask 门 `ask` |
 | `agent/` | oneshot（`-p` 打印模式）+ subagent 子代理 |
 | `llm/` | 后端适配（openai / claude / ollama）+ 历史 compaction + 推理强度 `effort` + 消息模型 |
 | `session/` | 会话存储 `session_store`、输入历史、模型切换器 `model_switcher`、**`memory_ops`（全仓最大文件：会话事实提取（含教训）、cron 任务体、`/memory` `/research` `/diagnose` 命令体；其中约 3000 行是测试）** |

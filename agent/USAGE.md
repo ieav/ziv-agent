@@ -986,7 +986,7 @@ const provider = ollama.toProvider();
 | `llm/` | LLM 后端（Claude/OpenAI/Ollama、流式、压缩） |
 | `tools/` | 21 内置工具 + 注册器 + 权限 + 编排 + agent 派发（+ 会话笔记存储 notes_store、记忆行快照 memory_search） |
 | `agent/` | 子代理执行器（subagent）+ -p 一发模式（oneshot） |
-| `turn/` | 回合子系统：stream（流式+工具头）/ tools（执行+LastTools+显示档）/ history（压缩梯子、折叠、事实块、计划块、环境块；2293 行）/ ask（权限门）/ error_recovery |
+| `turn/` | 回合子系统：**loop（回合循环 runTurn，2026-12-30 从 repl.run 搬出）** / pressure（上下文压力梯子）/ error_recovery（退避梯子 + classifyFailure 失败分流）/ takeback（Esc / ↑ 撤回、粘图收回）/ wait（可中断退避等待）/ overlay（请求尾注 / 临时叠加层）/ stream（流式+工具头）/ tools（执行+LastTools+显示档）/ history（压缩、折叠、事实块、保留块、plan 块、环境块）/ ask（权限门） |
 | `commands/` | 斜杠命令：dispatch（1675 行、37 分支的 `else if` 分发链）/ config_menu / history_cmds |
 | `session/` | session_store（sessions.db）/ model_switcher / input_history / **memory_ops**（提取、cron 任务体、`/memory` `/research` `/diagnose` 命令体） |
 | `hooks/` | 外部钩子：PreToolUse / PostToolUse（三个工具执行口齐全）+ Stop / PreCompact / SessionStart 生命周期钩子（仅 REPL）。PreCompact 所有压缩路径都触发（摘要式的三条经 `compactHistoryKeep`；`/compact phi` 在 `compactHistoryPhi` 里；自动梯子的 φ+slim 兜底在 `maybeCompact` 里；上下文溢出应急在 repl 的调用点——2026-12-12 / 14 分两次补齐）；没什么可压的时候不触发。**钩子失败语义是 fail-open**：PreToolUse 超时、非 0/非 2 退出、启动失败都放行，只有 `exit 2` 阻断——不要把它当安全边界（2026-12-14 起不再静默：这几种情况会在下一个提示符打一行黄色 `[钩子异常] …已放行`，同一条只提示一次；`ziv -p` 里写 stderr 与 `ziv.log`） |
@@ -1003,7 +1003,7 @@ const provider = ollama.toProvider();
 | `util/` | 50 个文件（lineinput 多行编辑器 + live-region 协议，5608 行、menu、zivroot 锚定、uwidth utf8proc 宽度、treesitter、turn_clock 遥测、llm_watchdog、env_context 会话环境块（2026-12-29 搬到 tools/——它要执行 Bash/DirTree；attachment 收件箱搬到 task/）） |
 | `tests/` | E2E（agent_e2e）+ 集成测试 |
 | `config.zig` | 设置加载/保存（三层文件 + 环境变量兜底 + 默认值；见 §6.1） |
-| `repl.zig` | REPL + TUI v2 状态机 + 回合循环（压缩决策、错误恢复、工具批次 UI 循环）；3340 行，最近 60 笔提交有 21 笔动过——改它前先看 TODO P49 的结构结论 |
+| `repl.zig` | REPL：启动装配 + 提示符循环 + 回合收尾 + TUI v2 状态机；2180 行（2026-12-30 P65 Phase A–C 后；此前 4660 行、`run()` 一个函数 2960 行）。回合循环在 `turn/loop.zig`，下层对它的反向依赖为零（护栏 R1 基线为空） |
 | `system_prompt.zig` | 系统提示词（输出风格/工具清单动态生成） |
 
 ---

@@ -1908,4 +1908,8 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 
 **删前逐项分析（用户要求）**：每项"原来做什么 / 被谁替代"见本节提交信息与 2026-12-29 的分析记录；**保留** φ 剪枝 `pruneWeakEdges`（函数完整，所有边权恒 1.0 所以从未生效，等边权）、黄金分割 `goldenSectionSearch`（从没调用，可接 `scripts/memory_baseline.zig` 的阈值调优）、`ropeRotateInto`（RoPE 裁决留档）、`check_permissions_fn` 槽；**π 索引**（`PiRingBuffer.getByPiIndex/piIterator/pi_indices/getOldest`）——用户 2026-12-30 裁定**删**：消费者"经验回放喂反思"已随反思引擎删除（`7d23152`），索引连自己的测试都只敢断言覆盖 ≥ 一半（取整碰撞本就不均匀）；DESIGN 对账表 §一"piSample"那行失实的 ✅ 同日改正。环本体留作事件 FIFO。
 
-**残余**：Phase B（Esc 撤回 ×4 合一、压缩/重试梯子抽 turn/）与 Phase C（回合状态机）未开始。
+| B | `692c6c9` | **消重与抽离**：Esc 撤回 ×4 → `takebackOnInterrupt()`（等待的两份此前漏发 `user_concern_raised`，四处一律发——用户裁定）；单块入史 ×5 → `appendUserText()`；压缩梯子 → `turn/pressure.zig runPressureLadder`（与 HEAD 块归一化比对，差异只有指针写法）；失败分流 → `error_recovery.classifyFailure`（纯函数，判定顺序逐项一致，表驱动单测锁住）；`traceAddStep` → `decision_trace.addTraceStep` | 692/699（+1）；pty 99/99 |
+| C1+C2 | `cf94f0f` | 撤回 / 粘图一族（含 onTakeback 回调与两条测试）、`waitInterruptible`、请求尾注叠加层（`buildIterTail` / `codeContextOverlay`）搬进 turn/（takeback / wait / overlay.zig）——回合循环搬走的前置 | 692/699；pty 99/99 |
+| C3 | 本笔 | **回合循环 → `turn/loop.zig runTurn`**：1042 行的 `while (agent_iterations < max_agent_iters)` 连同回合级局部变量整体搬出；会话级状态经 `TurnCtx`（42 个字段，全是指针 / 借用）传入，回合级计数随 `TurnSummary` 交回；轮间命令经不透明指针 + trampoline 回调（turn 不认识 commands 层的 ReplCtx）。与 HEAD 归一化比对：差异只有改名（cron_ptr→cron、回调）、两个新局部与 return 块 | 692/699；pty 99/99 |
+
+**结果**：repl.zig 4660 → 2180 行，`run()` 2960 → 1695 行（剩下的是启动装配、提示符循环、回合收尾）；turn/ 新增 loop / pressure / takeback / overlay / wait 五个文件。P49 登记的「拆分没有护栏」已由 guards.zig 兜底：R1 / R2 基线为空，任何新的反向依赖即红。护栏 R3 仍 1 条（effort→registry）、R5 11 个环。
