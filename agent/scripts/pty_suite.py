@@ -5973,10 +5973,22 @@ def s70_related_off():
             z.wait_prompt()
             z.send("how do we configure sqlite WAL mode\n")
             z.read_until("完成", 60)
+            # 等新提示符画出再清屏（2026-12-30）：冻结的「✓ 完成」行可能被 TUI 重绘再吐
+            # 一个"完成"，第二次 read_until 被它骗过，第二回合的请求还没发出就断言
+            # （全量套件里偶发 "expected two chat requests, got 1"）。
+            z.read_until("ziv[", 10)
             z.clear_buf()
             z.send("tell me a pasta carbonara recipe\n")
             z.read_until("完成", 60)
-            chat = [m for m in reqs if m and "You are Ziv" in m[0]]
+            z.read_until("ziv[", 10)
+            # 请求由 mock 的处理线程追加到 reqs；给落盘一拍（上限 2 s），超时仍按实际数报。
+            chat = []
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                chat = [m for m in reqs if m and "You are Ziv" in m[0]]
+                if len(chat) >= 2:
+                    break
+                time.sleep(0.05)
             if len(chat) != 2:
                 raise Fail(f"expected two chat requests, got {len(chat)}")
             if "pasta carbonara" in chat[0][0]:
