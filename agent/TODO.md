@@ -843,7 +843,7 @@ USAGE.md（/config 截图补成 16 项并按真实顺序、MODAL 退出不再「
 
 ### 续：文档里仍未更正的过时条目（已核实存在，留待下次动对应章节时一并改）
 
-- USAGE §5.1 / §5.9 的数学口径：`USAGE.md:515`、`:521`（π 环形索引、Fibonacci 哈希——`getByPiIndex` / `goldenSectionSearch` / `fibonacciHash` 零生产消费者）、`:517`（「e 驱动并发上限与重试退避」——并发是双曲衰减 `math/e_growth.zig:48-63`，LLM 重试固定 1 s / 2 s）、`:662`（「7 条规则」与 `runtime/builtin_rules.zig` 的清单不符）
+- ~~USAGE §5.1 / §5.9 的数学口径：`:515`、`:521`（π 环形索引、Fibonacci 哈希）、`:517`（「e 驱动并发上限与重试退避」）~~ → **2026-12-30 已对账**（P66 清理 + 本笔：§5.1 表逐行改成实际落点）；`:662`「7 条规则」复核：`builtin_rules.len == 7`（单测锁定），USAGE:736 的七项与清单一一对应——本就已一致，登记项撤销
 - DESIGN.md 的 §一 / §九 / §十 / 十四 里已消失的符号与参数：`:192`（64 维 → 256 维、候选池 200 → 1000）、`:194`（反思窗口 20 → 256）、`:2110`、`:2155`（Zig 0.16 → 0.17）、`:2174`（800 → 1200）、`:2175`（cron 清单）、`:920-983`（`repl/error_handler.zig` 的四个函数不存在）、`:1255-1278`（/config 两级菜单 + Save & Exit）、`:1556-1641`、`:1782-1908`（SelfDiagnostic / OptimizationResearcher 的 LLM 深析与呈现步骤未实现，`:14.2` 自己承认）、`:2053-2066`（`diagnose_tool.zig` / `research_tool.zig` 不存在）
 - docs/tui-event-loop-plan.md:13、:19、:34、:144（进度快照里的旧数字）；docs/bug-patterns.md:118-121、:379-380（四目标 → 五目标）；docs/workflow-spike.md:12（并发 1-3 → 默认 4）；docs/tui-architecture.md:15、:63-64（「10 处调用」→ 17 处，结论不变）
 - USAGE.md:483 架构图标题版本号、`:314-319` 提示符示例（实际是 `ziv (模型) [N%] > `）、`:877` 架构图 hooks 行（已改树图一行，另一处待核）
