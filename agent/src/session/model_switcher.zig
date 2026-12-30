@@ -245,6 +245,14 @@ pub const ModelSwitcher = struct {
 
 /// Swap in freshly loaded (hot-reloaded) settings, dropping cached providers
 /// whose credentials changed so the next getProvider() rebuilds them.
+///
+/// 为什么这里立即 deinit 而不是像 retireProvider 那样延迟一代（2026-12-30 审计
+/// 核对，用户要求标注）：UAF 要成立，重载那一刻必须有别的线程握着 switcher 缓存
+/// 的 provider。实际：热重载只在提示符循环顶（repl.zig 的 settings 指纹分支）发生，
+/// 那时回合已结束；流式 pump 线程在 streamComplete 返回前等到 isDone()；子代理
+/// （agent_dispatch.ProviderStorage）和后台提取（memory_ops.backgroundLlmConfig 拷贝
+/// 配置）各建自己的 provider。没有任何线程能在这个时刻持有它。
+/// 若将来把热重载搬进回合内、或让提取复用这里的 provider，此处必须改走 retireProvider。
 pub fn applyReloadedSettings(switcher: *ModelSwitcher, fresh: config_mod.Settings) void {
     invalidateStaleProviders(switcher, &fresh);
     switcher.settings = fresh;
