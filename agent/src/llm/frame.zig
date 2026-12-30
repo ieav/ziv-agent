@@ -40,9 +40,14 @@ pub fn skillTaskText(msg: Message) ?[]const u8 {
     return null;
 }
 
-fn mkUser(text: []const u8) Message {
-    const blocks = [_]provider.ContentBlock{.{ .text = text }};
-    return .{ .role = .user, .content = @constCast(&blocks), .timestamp = 0 };
+/// `text` 必须是字面量（comptime）：块数组放进每个调用点自己的静态存储。此前是函数
+/// 栈上的数组取地址返回——出函数即悬垂，macOS 上栈没被改写所以"能用"，Linux 的栈布局
+/// 不同，CI 上 content 读到垃圾、skillTaskText 返回 null 后 `.?` panic（2026-12-30）。
+fn mkUser(comptime text: []const u8) Message {
+    const S = struct {
+        const blocks = [_]provider.ContentBlock{.{ .text = text }};
+    };
+    return .{ .role = .user, .content = @constCast(&S.blocks), .timestamp = 0 };
 }
 
 test "isHarnessFrame / skillTaskText (B5)" {
