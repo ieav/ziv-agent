@@ -376,6 +376,9 @@ pub fn dispatchSlash(ctx: *ReplCtx, input_orig: []const u8) !DispatchOutcome {
                 st.flush(ctx.history.items);
                 st.markExit(true);
             }
+            // MCP 子进程在 Goodbye 之前收（2026-12-30，见 mcp/connect.shutdownSessions）：
+            // 此前断连是 repl 最晚跑的 defer，而 Goodbye 一出外部就可能 SIGTERM / SIGHUP。
+            mcp_connect.shutdownSessions(ctx.mcp_sessions, ctx.reg, ctx.io);
             try std.Io.Writer.writeAll(ctx.w, "Goodbye!\n");
             try std.Io.File.Writer.flush(ctx.file_writer);
             return .quit;

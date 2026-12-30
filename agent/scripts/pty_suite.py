@@ -148,7 +148,16 @@ class ZivSession:
     def wait_prompt(self, timeout: float = 20.0) -> None:
         self.read_until("Type your message", timeout)
 
-    def close(self) -> None:
+    def close(self, grace: float = 5.0) -> None:
+        # 先给它 grace 秒自己退（2026-12-30）：quit_and_wait 只等到 Goodbye 文本，而 ziv
+        # 打完 Goodbye 还要跑回收 defer；此前这里紧接着就 SIGTERM，等于每次都在收尾中途
+        # 把进程杀掉（MCP 子进程因此成孤儿——ziv 侧已改为 Goodbye 之前收，这里是套件侧的
+        # 对等修正，也更像真用户：看到 Goodbye 不会反手 kill）。退了就立刻返回。
+        # grace=0 用于"立刻杀掉这个实例"的场合（S77：先起一个 ziv、再写坏配置、杀掉、
+        # 再起第二个——给它时间它会自己热重载发现坏文件并挪走，第二个就测不到提示）。
+        if grace > 0 and self._wait_exit(grace):
+            self._close_master_and_dir()
+            return
         try:
             os.kill(self.pid, 15)
         except ProcessLookupError:
@@ -165,6 +174,9 @@ class ZivSession:
                 pass
             if not self._wait_exit(10):
                 print(f"  [warn] ziv pid {self.pid} did not exit after SIGKILL; closing the pty master", flush=True)
+        self._close_master_and_dir()
+
+    def _close_master_and_dir(self) -> None:
         try:
             os.close(self.master)
         except OSError:
@@ -1587,7 +1599,7 @@ def s77_broken_settings():
         os.utime(local, (old, old))
         # 配置是在进程启动时读的：ZivSession 构造即起进程，所以先关掉它、写坏
         # 文件、再起一个。
-        z.close()
+        z.close(grace=0.0)  # 立刻杀：这个实例不能活着看到坏文件（见 close 的 grace 注释）
         z = ZivSession(reuse_dir=d, env_extra={"ZIV_S77_RERUN": "1"})
         try:
             z.wait_prompt(20)
@@ -6914,9 +6926,22 @@ def s93_mcp_stdio_autostart_with_args():
             if "No tools found" in out:
                 raise Fail("ToolSearch does not see runtime MCP tools: " + out[-300:])
             quit_and_wait(z)
-            return "stdio MCP: auto-connected at startup, args verbatim, tool callable; ToolSearch finds it ✓"
+            # 复刻"看到 Goodbye 就杀"（2026-12-30 前 close() 的行为，等价于用户看到
+            # Goodbye 立刻关终端窗口的 SIGHUP）：ziv 必须在这之前就把 MCP 子进程收掉。
+            try:
+                os.kill(z.pid, 15)
+            except ProcessLookupError:
+                pass
         finally:
             z.close()
+        # MCP 子进程不得比 ziv 活得久（2026-12-30）：此前每跑一轮漏一个 mock——Goodbye
+        # 打印在回收 defer 之前，套件见 Goodbye 就 SIGTERM，而断 MCP 挂在最晚跑的
+        # defer 上（累积 22 个孤儿）。ziv 侧改为 Goodbye 之前收；这里锁住。
+        import subprocess as _sp
+        r = _sp.run(["pgrep", "-f", "ziv-s93-token"], capture_output=True)
+        if r.returncode == 0:
+            raise Fail(f"MCP server process outlived ziv: pids {r.stdout.decode().split()}")
+        return "stdio MCP: auto-connected at startup, args verbatim, tool callable; ToolSearch finds it; server dies with ziv ✓"
     finally:
         shutil.rmtree(d, ignore_errors=True)
 

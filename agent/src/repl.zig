@@ -758,15 +758,7 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     var mcp_cfg = mcp_mod.config.McpConfig.init(allocator, io);
     defer mcp_cfg.deinit();
     mcp_cfg.load();
-    var mcp_sessions = std.ArrayList(*mcp_mod.session.McpSession).empty;
-    defer {
-        for (mcp_sessions.items) |sess| {
-            sess.disconnect(io);
-            sess.deinit();
-            allocator.destroy(sess);
-        }
-        mcp_sessions.deinit(allocator);
-    }
+    // mcp_sessions 随运行时注册表声明（见下 reg 处）：退出收尾要摘桥，得拿着 reg。
 
     // Skills (T7/T8): SKILL.md packs from ~/.config/ziv/skills + ./.ziv/skills.
     var skill_loader = skills_mod.loader.SkillLoader.init(allocator, io);
@@ -940,6 +932,16 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
     // reads this one list.
     var reg = runtime_registry.RuntimeRegistry.init(allocator);
     defer reg.deinit();
+
+    // MCP 会话列表（接在 reg 之后声明：它的 defer 先于 reg.deinit 跑——摘桥时
+    // 注册表得还活着）。这里的 shutdownSessions 只是兜底：三条退出路径（/quit、
+    // Ctrl-D / 双击 Ctrl-C、读输入出错）都在 Goodbye 之前显式调过，走到这里时
+    // 列表通常已空（2026-12-30；此前它是唯一的断连点，排在最后跑，子进程成孤儿）。
+    var mcp_sessions = std.ArrayList(*mcp_mod.session.McpSession).empty;
+    defer {
+        mcp_connect.shutdownSessions(&mcp_sessions, &reg, io);
+        mcp_sessions.deinit(allocator);
+    }
 
     // AskUserQuestion: hand the stub the live REPL reader/writer so "ask
     // the user" actually asks (it used to return "(Awaiting user response)"
@@ -1361,6 +1363,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
         } else {
             maybe_line = lineinput.readLine(w, r, &file_writer, prompt, &input_history, allocator) catch |err| {
                 std.debug.print("Error reading input: {}\n", .{err});
+                // 终端已坏（主端关闭等）：先把 MCP 子进程收掉再走 defer 链。
+                mcp_connect.shutdownSessions(&mcp_sessions, &reg, io);
                 return;
             };
             // T5.2：真实键入（非 auto_submit——用户排队幸存者/Stop 续跑/
@@ -1384,6 +1388,8 @@ pub fn run(io: std.Io, stdin_file: std.Io.File, stdout_file: std.Io.File) !void 
                 st.flush(history.items);
                 st.markExit(true);
             }
+            // MCP 子进程在 Goodbye 之前收（2026-12-30，见 mcp/connect.shutdownSessions）。
+            mcp_connect.shutdownSessions(&mcp_sessions, &reg, io);
             try std.Io.Writer.writeAll(w, "\nGoodbye!\n");
             try std.Io.File.Writer.flush(&file_writer);
             return;

@@ -16,6 +16,33 @@ pub fn findMcpSession(sessions: []*session.McpSession, name: []const u8) ?*sessi
     return null;
 }
 
+/// 退出时收掉全部会话：摘桥 → 断连（关 stdin + 组杀子进程）→ 销毁。幂等——
+/// 列表清空后再调是空操作。
+///
+/// **必须在 Goodbye 之前调**（2026-12-30）。此前断连只挂在 run() 的 defer 上，
+/// 而那个 defer 注册得最早、LIFO 之下最后才跑；Goodbye 又打在 run() 返回之前。
+/// 于是 Goodbye 一出：pty 套件立刻 SIGTERM、终端用户关窗口是 SIGHUP，而收尾期
+/// 只对 SIGINT 免疫（menu.ignoreInterrupt）——ziv 死在 defer 链中途，MCP 子进程
+/// 成了孤儿（套件每跑一轮漏一个 S93 的 mock，实查累积 22 个）。
+pub fn shutdownSessions(
+    sessions: *std.ArrayList(*session.McpSession),
+    reg: *runtime_registry.RuntimeRegistry,
+    io: std.Io,
+) void {
+    for (sessions.items) |sess| {
+        session.unbridgeSessionTools(sess, reg);
+        sess.disconnect(io);
+        // 有调用在飞就不销毁对象（与 /mcp remove 同一口径）；提示符处退出不会有。
+        if (sess.call_mutex.tryLock()) {
+            sess.call_mutex.unlock(io);
+            sess.deinit();
+            sess.allocator.free(sess.name);
+            sess.allocator.destroy(sess);
+        }
+    }
+    sessions.clearRetainingCapacity();
+}
+
 /// Spawn + handshake + bridge one server's tools into the runtime registry.
 pub fn connectMcpServer(
     entry: *config.ServerEntry,
