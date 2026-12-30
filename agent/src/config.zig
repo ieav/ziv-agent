@@ -1821,6 +1821,7 @@ test "T2.2 appendAllowRuleAtPath: merge, idempotency, foreign keys, bad-file gua
 
     const path = ".zig-cache/t422-settings.local.json";
     defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    std.Io.Dir.cwd().createDirPath(io, ".zig-cache") catch return error.TestSetup; // CI 上缓存目录不在 agent/（2026-12-30）
 
     // ① 首写：空文件不存在 → 创建，含一条规则 + 一个外来键
     {
@@ -1884,6 +1885,7 @@ test "F2 writeFileAtomic: replace takes effect, no .tmp residue" {
     const tmp = ".zig-cache/f2-atomic.json.tmp";
     defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+    std.Io.Dir.cwd().createDirPath(io, ".zig-cache") catch return error.TestSetup; // 同上
 
     std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = path, .data = "{\"old\":true}" }) catch return error.TestSetup;
     try writeFileAtomic(io, path, "{\"new\":1}", alloc);

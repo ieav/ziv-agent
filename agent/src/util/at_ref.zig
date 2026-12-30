@@ -276,12 +276,15 @@ test "T7.1 renderRefs: missing file degrades to note, no refs → null" {
 
     // 复审 🟢7：≥64 KiB 的文件标注「文件过大」（StreamTooLong 分型），
     // 不再误报「读取失败」；并给出行域重试提示。
-    const big_path = ".zig-cache/t71-big.txt";
+    const big_path = ".zig-cache/t71-scratch/big.txt";
     const big = try alloc.alloc(u8, 4 * MAX_BYTES + 1);
     defer alloc.free(big);
     @memset(big, 'x');
+    // 先建目录：CI 上构建缓存不在 agent/.zig-cache（在仓库根），此前对不存在的目录写文件
+    // 直接 FileNotFound → TestSetup（Linux 首跑 2026-12-30）。
+    std.Io.Dir.cwd().createDirPath(io, ".zig-cache/t71-scratch") catch return error.TestSetup;
+    defer std.Io.Dir.cwd().deleteTree(io, ".zig-cache/t71-scratch") catch {};
     std.Io.Dir.writeFile(std.Io.Dir.cwd(), io, .{ .sub_path = big_path, .data = big }) catch return error.TestSetup;
-    defer std.Io.Dir.cwd().deleteFile(io, big_path) catch {};
     const big_ref = try alloc.print("see @{s}", .{big_path});
     defer alloc.free(big_ref);
     const frame2 = renderRefs(alloc, io, big_ref) orelse return error.NoFrame;
