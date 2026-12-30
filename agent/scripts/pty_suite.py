@@ -7402,8 +7402,8 @@ def s101_subagents_share_the_task_list():
                     # 从上一轮的工具结果里拿自己建的 id：Task #N created: done by <name>
                     ids = [int(x) for m in msgs if m.get("role") == "tool"
                            for x in _re.findall(r"Task #(\d+) created: done by " + _re.escape(name), sys_text(m))]
-                    # TaskUpdate 的 taskId 在 schema 里是字符串（TaskGet 的 id 是整数——两个工具不一致，照 schema 来）
-                    msg = call("TaskUpdate", {"taskId": str(ids[-1]), "status": "completed"}) if ids else text("no id")
+                    # 故意传整数：TaskList 显示 "#N"，模型自然传数字——2026-12-30 起两键名两类型都收（P68）。
+                    msg = call("TaskUpdate", {"taskId": ids[-1], "status": "completed"}) if ids else text("no id")
                 else:
                     msg = text(f"{name} finished")
             else:

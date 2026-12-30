@@ -1066,7 +1066,7 @@ pub const task_update_tool: ToolDefinition = .{
     .name = "TaskUpdate",
     .description = "Update task status",
     .input_schema =
-    \\{"type":"object","properties":{"taskId":{"type":"string","description":"Task ID"},"status":{"type":"string","description":"New status"}},"required":["taskId"]}
+    \\{"type":"object","properties":{"taskId":{"type":["string","integer"],"description":"Task id from TaskList (#N), e.g. 3 or \"3\"; key `id` is also accepted"},"status":{"type":"string","description":"New status"}},"required":["taskId"]}
     ,
     .execute_fn = @import("task_update.zig").execute,
     .is_read_only = false,
@@ -1079,7 +1079,7 @@ pub const task_get_tool: ToolDefinition = .{
     .name = "TaskGet",
     .description = "Get one task's full details by id (TaskList truncates descriptions)",
     .input_schema =
-    \\{"type":"object","properties":{"id":{"type":"integer","description":"Task id from TaskList"}},"required":["id"]}
+    \\{"type":"object","properties":{"id":{"type":["string","integer"],"description":"Task id from TaskList (#N), e.g. 3 or \"3\"; key `taskId` is also accepted"}},"required":["id"]}
     ,
     .execute_fn = @import("task_get.zig").execute,
     .is_read_only = true,

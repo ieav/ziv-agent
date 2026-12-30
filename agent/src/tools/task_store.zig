@@ -362,3 +362,49 @@ test "TaskStore is safe under concurrent readers and writers (multi-agent, 2026-
     try std.testing.expectEqual(@as(usize, 3), store.completedCount());
     for (store.tasks.items, 0..) |t, i| try std.testing.expectEqual(i + 1, t.id); // id 连续唯一
 }
+
+/// 任务 id 的宽容解析（2026-12-30，P68）：TaskUpdate 的字段叫 `taskId`、schema 写字符串
+/// （v0.3.0 照搬 Claude Code 的 TaskUpdate）；TaskGet 叫 `id`、写整数（fa3820b 照 BgTask）。
+/// 两次独立加的工具各照各的惯例，而 TaskList 显示的是 "#3"——模型自然传 3，此前传整数给
+/// TaskUpdate 直接 "Missing required field"，白费一轮（多 agent 下子代理标完成常撞上）。
+/// 两边都接受两个键名、两种类型；≤ 0 或非数字视为无效（返回 null，由调用方报缺字段）。
+pub fn parseTaskId(input: std.json.Value) ?usize {
+    if (input != .object) return null;
+    inline for (.{ "taskId", "id" }) |key| {
+        if (input.object.get(key)) |v| {
+            switch (v) {
+                .integer => |n| if (n > 0) return @intCast(n),
+                .float => |f| if (f > 0 and @floor(f) == f) return @intFromFloat(f),
+                .string => |s| {
+                    if (std.fmt.parseInt(usize, std.mem.trim(u8, s, " \t\""), 10)) |n| {
+                        if (n > 0) return n;
+                    } else |_| {}
+                },
+                else => {},
+            }
+        }
+    }
+    return null;
+}
+
+test "parseTaskId accepts taskId/id as integer or numeric string, rejects junk" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator(); // parseFromSliceLeaky 不释放，整池交给 arena
+    const cases = [_]struct { json: []const u8, want: usize }{
+        .{ .json = "{\"taskId\": 3}", .want = 3 },   .{ .json = "{\"taskId\": \"3\"}", .want = 3 },
+        .{ .json = "{\"id\": 3}", .want = 3 },       .{ .json = "{\"id\": \"3\"}", .want = 3 },
+        .{ .json = "{\"taskId\": 7.0}", .want = 7 },
+    };
+    for (cases) |c| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, c.json, .{});
+        try std.testing.expectEqual(@as(?usize, c.want), parseTaskId(v));
+    }
+    for ([_][]const u8{ "{}", "{\"taskId\": 0}", "{\"taskId\": -1}", "{\"id\": \"x\"}", "{\"taskId\": null}", "[]" }) |c| {
+        const v = try std.json.parseFromSliceLeaky(std.json.Value, a, c, .{});
+        try std.testing.expectEqual(@as(?usize, null), parseTaskId(v));
+    }
+    // taskId 优先于 id。
+    const both = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"taskId\": 5, \"id\": 9}", .{});
+    try std.testing.expectEqual(@as(?usize, 5), parseTaskId(both));
+}

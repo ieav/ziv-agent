@@ -1935,7 +1935,7 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 | 热重载 UAF | 0 | **撤回** | 热重载在提示符循环顶（回合间）；pump 线程 join-by-done；子代理 / 后台提取自建 provider——找不到并发持有者 |
 | task_store 读侧无锁 | 0 | **撤回** | 子代理 `deny_tools` 禁全部 Task 工具；写工具 fail-closed 串行、读工具只与只读同波，分批器隔离——`task_get.zig:15` 注释已写明 |
 | 知识图谱去留 | — | **不需要决定** | `KnowledgeGraph` 工具读启动快照（`repl.zig:643`）；只改了 `memory_ops` 的过时注释 |
-| 波次 join 改信号量 | 0.4 P3 | 不做 | 没量过；触发条件：`bench/` 显示慢调用占比 > 20% |
+| 波次 join 改信号量 | 0.4 P3 | 不做（见下方备注） | 活代码，不是缺陷；优化缺证据 |
 | effort 后端 / Ollama / 快照 / op_log | — | 不修 | 后端是 GLM（OpenAI 兼容）effort 生效；快照全在内存；单机磁盘无感 |
 
 ### 执行
@@ -1973,3 +1973,15 @@ P66 把"task_store 读侧无锁"判为不可达而撤回；用户追问后改判
 **S101**：两个子代理并行 TaskCreate → TaskList → TaskUpdate（各标完自己建的），白名单派发的工具清单恰好 `["TaskCreate","TaskList","TaskUpdate"]`；不带白名单的只读派发看得到 List/Get/Update、看不到 TaskCreate；`/run TaskList {}` 显示 2/2 completed、id 不冲突。写 S101 踩的两个 mock 坑记下备查：TaskUpdate 的 `taskId` 在 schema 里是**字符串**（TaskGet 的 `id` 是整数——两个工具类型不一致，模型容易写错，值得统一，本批没动）；认子代理只能看 user 消息，TaskList 的工具结果里两个名字都在。
 
 **没做 / 如实**：主线程批次里写工具仍 fail-closed 串行（一个 agent 自己的写按序是对的）；`taskId` 字符串 vs `id` 整数的不一致没动；子代理请求体多 3–4 个工具定义（每请求多几百 token）。
+
+**备注：工具批次的波次调度（`orchestration.zig:100-118`）——是什么、为什么不动、什么时候再看**
+
+- 是什么：并行工具批次的执行路径，**活代码**。一波最多 `batchCap(hw)` 个调用同时起线程，整波 join 完才开下一波。每次同波里有多个只读工具（Grep / FileRead / Bash 并发安全标记的工具）就走它。
+- 潜在问题（convoy）：一波里最慢的调用决定整波的结束——其它调用早完了也要等。换成计数信号量（谁完事谁补位）理论上吞吐更高。
+- 为什么不动：**没有证据表明这是瓶颈**。慢调用占比要看真实回合里并行批次的耗时分布；`scripts/bench/` 目前没有这项统计。为一个没量过的问题改并发模型，是拿已验证的路径（pty S5/S13/S14 + 单测）换一个假设。
+- 触发条件：`bench/` 加一项"并行批次里最慢调用 / 其余调用耗时比"，真实回合抽样中比值 > 5（即慢调用占波时 80% 以上）且并行批次占回合时间 > 20% 时再做。
+- 做的话怎么改：`std.Thread.Semaphore` 初始 `cap`，每个调用起前 `wait()`、结束后 `post()`；线程仍一调用一线程、join 全部；单测断言"同波并发数 ≤ cap"。
+
+## P68 任务 id 两个工具口径统一（2026-12-30）
+
+写 S101 时发现：`TaskUpdate` 的字段叫 `taskId`、schema 写字符串（v0.3.0 初始提交 `08fd054`，照搬 Claude Code 的 TaskUpdate）；`TaskGet` 叫 `id`、写整数（`fa3820b`，照 BgTask 的惯例）。两次独立加的工具各照各的惯例，没有设计理由。TaskList 显示的是 `#3`，模型自然传 `3`——传整数给 TaskUpdate 直接 "Missing required field"，白费一轮；多 agent 下子代理标完成会经常撞上。**值得修**：`task_store.parseTaskId` 两键名（`taskId` / `id`）、两类型（整数 / 数字字符串，浮点整值也收）都接受，≤ 0 与非数字视为无效；两个工具改用它，schema 标 `["string","integer"]` 并互相注明别名。单测 +1（S101 的 mock 改为故意传整数，端到端锁定）。USAGE 的 `TaskGet {"id":1}` / `TaskUpdate {"taskId":"1"}` 示例仍有效。

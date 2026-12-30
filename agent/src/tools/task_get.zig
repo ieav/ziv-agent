@@ -5,16 +5,11 @@ const registry = @import("registry.zig");
 const task_store = @import("task_store.zig");
 
 pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, _: std.Io) anyerror!registry.ToolResult {
-    const id: usize = blk: {
-        const n = registry.getIntField(input, "id") orelse
-            return registry.ToolResult{ .output = alloc.dupe(u8, "Error: 'id' field is required") catch "", .is_error = true };
-        if (n <= 0) return registry.ToolResult{ .output = alloc.dupe(u8, "Error: id must be positive") catch "", .is_error = true };
-        break :blk @intCast(n);
-    };
+    // 2026-12-30：`taskId` 也接受、字符串也接受（见 task_store.parseTaskId）。
+    const id = task_store.parseTaskId(input) orelse
+        return registry.ToolResult{ .output = alloc.dupe(u8, "Error: 'id' field is required (task id from TaskList, e.g. 3 or \"3\")") catch "", .is_error = true };
     const store = task_store.global();
-    // find() 本身不持锁（读指针借用期间无变更者——TaskUpdate 会原地改
-    // status 字段但不清内存；取完立即渲染，语义与 TaskList 的 render 同
-    // 一窗口）。
+    // find() 锁内取拷贝（2026-12-30 P67）：不再把指针穿出锁外，渲染用拷贝。
     const t = store.find(id) orelse
         return registry.ToolResult{ .output = try alloc.print("No task #{d}", .{id}), .is_error = true };
     return registry.ToolResult{
