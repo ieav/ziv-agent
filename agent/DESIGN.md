@@ -18,7 +18,7 @@
 | 延迟提取在 Linux / Windows 上可用：打开存档目录一律带 `.iterate` | std 源码（Linux O_PATH / Windows LIST 权限）+ 三个发布目标交叉编译通过；**未在目标平台实跑**；memory-fix-plan §7.10 B1 |
 | 提取回复按窗解析：每窗带结束标记，截断 / 没有 JSON / 先回 `{}` 再截 / 合法 JSON 但形状不对都走重试链或被判"没有可用内容"；没来得及请求的窗如实计数；窗内按对话顺序入库 | 单测（解析 13 条、假 provider 2 条）+ pty S32 ⑥⑦、S34 三段；memory-fix-plan §7.10–§7.12 |
 | 事实查重不丢符号：`!=`≠`=`、C#≠C、build.zig≠build.zig.zon、10 Mb/s≠10 MB/s、`3—5`≠`35`（带空格的 `3 — 5` 同）、`10 mW`≠`10 MW`、`→`≠`←`；反引号不是否定；长标识符不会被截断成"翻转"；否定↔否定（不要↔没）不覆盖 | fact_dedup 120 行回归对照表（五轮审查的反例逐行钉住）+ 一条对全表成立的性质测试 |
-| 语义去重（sqlite-vec 内嵌 vec0 KNN + hash 嵌入） | 实测定标阈值 0.35（改写 0.40-0.49 / 无关 0.07-0.10） |
+| 语义去重（sqlite-vec 内嵌 vec0 KNN + hash 嵌入） | ❌ **从未接入生产**：`isSemanticDup`（阈值 0.35 曾实测定标：改写 0.40-0.49 / 无关 0.07-0.10）零消费者，2026-12-29 P65 A5b 删除；入库查重一直是上一行 `fact_dedup` 的词面规则。sqlite-vec 本身仍内嵌，读它的只有 `/memory search` 的"相近"栏（USAGE §2.3 已对账） |
 | 宽度判定 Unicode 表（utf8proc 内嵌） | 歧义字符整类根治（—±×÷），真机混排表格全行对齐 |
 | 表格实心制表线渲染 | ┌─┬─┐ 全框 + CJK 显示宽对齐 + 窄终端收缩 |
 | 配置操作规程 v2.1（唯一事实源文档） | docs/config-ux-design.md：六不变量 + 按键语义总表 |
@@ -559,6 +559,8 @@ pub const EventBus = struct {
 };
 ```
 
+> 现状（2026-12-29 P65 A5b）：上面的 `handlers` / `subscribe`（pub/sub 半边）从未有过消费者，已删。`EventBus` 现在只有 `emit` + `summarize`（退出存档的会话信号：工具报错 / 子代理成败 / 用户打断…），事件环 `PiRingBuffer(Event, 1024)` 按 FIFO 读——它自己的 π 分散索引同日删除（见顶部对账表 §一 行）。原始设计保留在此仅作对照。
+
 ### 定时任务 (Cron)
 
 ```zig
@@ -1083,7 +1085,7 @@ zage/
 │   │
 │   ├── llm/                           # LLM 多模型层
 │   │   ├── mod.zig                    # 模块导出 + 模型工厂 + 后端检测 + 模型目录
-│   │   ├── provider.zig              # 统一 vtable 接口 (complete/stream/countTokens)
+│   │   ├── provider.zig              # 统一 vtable 接口 (complete/stream；countTokens 槽零调用，2026-12-29 删)
 │   │   ├── message.zig              # 消息序列化 + JSON 转义
 │   │   ├── streaming.zig            # SSE 解析器 (通用 + Claude 特化)
 │   │   ├── claude.zig               # Anthropic Claude 后端 (Messages API)
@@ -1102,9 +1104,9 @@ zage/
 │   ├── embedding/                     # 向量嵌入
 │   │   ├── embedder.zig / api_embedder.zig / local_embedder.zig / store.zig
 │   │
-│   ├── tools/                         # comptime 工具系统 (12 工具)
-│   │   ├── mod.zig                    # 模块导出 (12 工具注册)
-│   │   ├── registry.zig              # comptime 注册器 + 增强接口 + 别名
+│   ├── tools/                         # 工具系统：21 内置的编译期静态表 + 运行时注册表（2026-12-29 对账：原写"comptime 工具系统 (12 工具)"，comptime 泛型从未实例化、已删）
+│   │   ├── mod.zig                    # 模块导出
+│   │   ├── registry.zig              # ToolDefinition + 权限规则/模式 + default_tools 静态表；运行时注册在 runtime_registry.zig（agent / ScheduleWakeup / ToolRecall / mcp__*）
 │   │   ├── orchestration.zig          # 工具编排 (并行安全/串行不安全分组)
 │   │   ├── auth_mode.zig             # 6 种授权模式 + 权限管道
 │   │   ├── rule_parser.zig           # 权限规则解析 (Bash(git status) 语法)
