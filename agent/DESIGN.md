@@ -64,7 +64,7 @@
 | §一 π 环形缓冲 / e 并发与衰减 / φ 浓缩与阈值 | 核心算法三件套 | ✅ 全落地（EventBus/file_cache/并发池/压缩/哈希/阈值） |
 | §一 向量旋转编码（RoPE 启发） | 嵌入旋转存储 | ✅ 已实现并实证裁决（P5）：全局同构旋转对 cosine 排序零影响（正交变换，逐对断言锁定），不翻存储格式；检索质量实际收益由 stem-lite 屈折归并达成（MRR 对比胜出）。裁决依据留档于 embedding 离线对比测试 |
 | §一 知识图谱 π 周期扫描 | π 周期巡检 | ✅ P5：scanHealth（孤立节点/断边）+ cron π 小时 + /knowledge 报告 |
-| §一 经验回放采样 | π-均匀回放 | ❌ **已删**：P5 曾接通（`8ee13b1`，piSample 喂反思），2026-12-11 随反思引擎删除（`7d23152`——它只看得到用户提问原文，产出套话；教训改由提取顺带产出）；`PiRingBuffer` 的 π 分散索引 2026-12-29 删除（P65 A5，用户裁定：消费者不存在、取整碰撞本就不均匀）。环本体留作事件 FIFO。**此前本行写 ✅ 已失实一个多月** |
+| §一 经验回放采样 | π-均匀回放 | ❌ **已删**：P5 曾接通（`8ee13b1`，piSample 喂反思），2026-12-11 随反思引擎删除（`7d23152`——它只看得到用户提问原文，产出套话；教训改由提取顺带产出）；`PiRingBuffer` 的 π 分散索引 2026-12-30 删除（P65 A5d `aaeb720`，用户裁定：消费者不存在、取整碰撞本就不均匀）。环本体留作事件 FIFO。**此前本行写 ✅ 已失实一个多月** |
 | §二 异步任务系统 | MPSC/线程池/事件总线/cron | ✅ 落地，但**线程池已退役**（2026-12-09 对账）：`task/thread_pool.zig` 只剩 `task/mod.zig` 的 re-export 与测试收集，二进制里零符号——工具批次自 P4 起每批 `std.Thread.spawn` + detach（tools/orchestration.zig:77 注释）；MPSC 用于流式事件泵与通知收件箱，cron 由提示符循环与回合空闲片排水 |
 | §三 运行时检测 7 规则 | 规则框架 + 监控 | ✅ 落地，速率告警改真实 429 驱动。监控**线程**（`RuntimeMonitor.start/monitorLoop`）从未启动，2026-12-11 删除；规则由 60 s 健康检查 cron 驱动 `runChecks`（session/memory_ops.zig `healthCheckTask`）。7 条规则里 5 条有真数据（429、上下文、子代理成败、库完整性、网络类失败），内存占用 / 并发压力两条没有数据源、`/context` 里标"未启用"（TODO P57 F） |
 | §四 错误处理与用户反馈 | 分类分析 + 编号建议 + 用户选择 | ⚠️ **半边已拆**（2026-12-09 对账）：自动修复梯子仍在（429/网络退避、网关 408/502/503/504 的 2/4/8s 退避（2026-12-15 P62）、溢出自压缩、TTFT 重试统一收口 + `/config` 开关）；**四选项交互选择器自 `238b204`（2026-11-13）起没有生产调用方**——错误面改为「一行红标签 + Esc 撤回输入」，`selectorEligible/offerMenu` 保留为死代码（turn/error_recovery.zig:70 的 DEAD CODE NOTICE 写明重新接线时须先 `regionBegin` 重 arm region）。USAGE 与 `/config` 文案里「关掉自动修复会弹选择器」的说法已过时 |
@@ -2261,7 +2261,7 @@ src/
 | ~~Task 生命周期（cancel/progress/retry）~~ | ✅ cancel=子代理协作取消（SIGINT→原子标志→每轮/每工具检查）、retry=快速失败 job 1s 退避重试 1 次、priority=TaskCreate 1-5 + 列表排序 + 派发优先级申领；Event payload 已类型化。残留：用户侧 Task 无 progress 字段 | progress 展示随任务 UI 另议 |
 | monitor 自动修复半环 | RuntimeRule 无 auto_fix_fn 字段，runChecks 无修复尝试 | 待 monitor 接线时补 |
 | 检测规则集与设计差异 | knowledge_conflict 未实现（缺 recent_conflicts 数据源）；decision_quality 因与 context_overflow 同指标且阈值更高（永不可达）已删除 | knowledge_conflict 需先定义冲突数据源 |
-| 第一章数学场景部分未落地 | RoPE π-旋转、φ 嵌入降维、ε 探索衰减未实现（RoPE 实证否决留档；π 分散索引 2026-12-30 删）；**黄金分割搜索 2026-12-30 接上**——`scripts/memory_baseline.zig --tune` 用它在 [0.05, 0.80] 上找词面检索阈值的最优（DESIGN §一 给它的定位就是超参优化）；知识检索相关度为名次线性（非 e-时间衰减）；π 分散索引（pi_ring getByPiIndex/piIterator）能力就绪但生产零消费（EventBus 读路径走 FIFO） | 已补登记（TODO P37） |
+| 第一章数学场景部分未落地 | RoPE π-旋转、φ 嵌入降维、ε 探索衰减未实现（RoPE 实证否决留档）；π 分散索引（pi_ring getByPiIndex/piIterator）2026-12-30 删除——消费者"经验回放喂反思"已随反思引擎删除，EventBus 读路径一直走 FIFO（见上表 §一 行）；**黄金分割搜索 2026-12-30 接上**——`scripts/memory_baseline.zig --tune` 用它在 [0.05, 0.80] 上找词面检索阈值的最优（DESIGN §一 给它的定位就是超参优化）；知识检索相关度为名次线性（非 e-时间衰减） | 已补登记（TODO P37） |
 | 十章研究工作流首尾 | Step1 本地库预检、Step5 用户选择交互未实现（Step6 学习存储 2026-10-29 补最小版：推荐入记忆+图谱） | 交互环列待办 |
 
 ### 14.3 基础设施重大修复（设计文档未预见）

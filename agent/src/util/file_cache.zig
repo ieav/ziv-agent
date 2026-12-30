@@ -26,7 +26,7 @@ pub const FileStateCache = struct {
     /// Plain slot ring (not PiRingBuffer): the old π-dispersed iterator could
     /// skip entries, which silently leaks their strings on deinit and on
     /// same-path replacement. A linear scan is the same complexity as the
-    /// old iterator walk and completely deterministic.（π 索引 2026-12-29 已删）
+    /// old iterator walk and completely deterministic.（π 索引 2026-12-30 已删）
     slots: [capacity]?FileState = @splat(null),
     head: usize = 0,
     count: usize = 0,
