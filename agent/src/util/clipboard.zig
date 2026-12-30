@@ -42,6 +42,10 @@ const CAP: usize = 64 * 1024 * 1024; // 剪贴板图的上限（PNG 文本 hex �
 
 /// 跑一个命令、收齐 stdout（stderr 丢弃），带 5s 看门狗。返回 alloc 持有的字节。
 fn capture(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![]u8 {
+    // Windows：剪贴板读图未接（wincompat.pipeBlocking 在 Windows 是运行期桩，返回的仍是
+    // posix 的 [2]i32；而 std.Io.File.Handle 在 Windows 是 *anyopaque——下面的 spawn 形态
+    // 过不了类型检查，CI 交叉编译 2026-12-30 首跑即红）。comptime 早返回让后半段不被分析。
+    if (builtin.os.tag == .windows) return error.ReadFailed;
     const pipe = wincompat.pipeBlocking() catch return error.ReadFailed;
     const out_pipe = pipe;
     var child = std.process.spawn(io, .{
