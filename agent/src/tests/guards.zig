@@ -1,4 +1,4 @@
-//! 结构护栏（2026-12-29，TODO P65）——两条源码级回归网，`zig build test` 内强制。
+//! 结构护栏（2026-12-29，TODO P65）——三条源码级回归网，`zig build test` 内强制。
 //!
 //! ① 目录级 import 图（R1-R5）带**基线**（ratchet）：新违规即红；基线里的条目
 //!    被修掉后必须同步删掉（否则红）——基线只减不增。没有护栏时 2026-11-06 的
@@ -7,7 +7,9 @@
 //!    `commands/dispatch.zig` 里都要有分发臂——有目录没臂 = 输入框高亮成已知
 //!    命令却回 Unknown command（P49 登记的两处漂移之一）。
 //!
-//! 两条都读 `src/` 源码（同 registry.zig 的字面量守卫），cwd 必须是 agent/
+//! ③ 巨石行数 ratchet（2026-12-30，P66）：memory_ops.zig / lineinput.zig 总行数只减不增。
+//!
+//! 三条都读 `src/` 源码（同 registry.zig 的字面量守卫），cwd 必须是 agent/
 //! （`zig build test` 的约定）。找不到 src/ 直接红——护栏不许静默空转（main.zig
 //! 的懒分析曾让整套单测空转半年，TODO P37）。
 const std = @import("std");
@@ -326,3 +328,39 @@ test "guard: every catalog slash command has a dispatch arm" {
     try std.testing.expectEqual(@as(usize, 0), missing);
 }
 
+
+// ───────────────── ③ 巨石行数 ratchet（P66 T6，2026-12-30）─────────────────
+
+/// 只减不增的行数基线（总行数 = 换行符数，含测试）。P49 登记的真正痛点是"没有
+/// 护栏地长"——repl.zig 验收 ≤2000 后 11 天回涨 39%，memory_ops 三周 +21%。拆分
+/// 不立专项（风险/收益不划算），但长回去要有代价：超过即红；低于基线必须同步
+/// 下调（否则 STALE 红），和 R1-R5 同一机制。要登记新文件先量再写，不要求一次降到位。
+const size_baselines = [_]struct { file: []const u8, lines: usize }{
+    .{ .file = "session/memory_ops.zig", .lines = 8560 },
+    .{ .file = "util/lineinput.zig", .lines = 5692 },
+};
+
+test "guard: monolith files do not grow beyond baseline (line count ratchet)" {
+    var io_state = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    var src = std.Io.Dir.cwd().openDir(io, "src", .{}) catch |e| {
+        std.debug.print("size guard: cannot open src/ from cwd — run `zig build test` from agent/\n", .{});
+        return e;
+    };
+    defer src.close(io);
+    for (size_baselines) |b| {
+        const text = src.readFileAlloc(io, b.file, std.testing.allocator, .limited(16 * 1024 * 1024)) catch |e| {
+            std.debug.print("size guard: cannot read {s}: {}\n", .{ b.file, e });
+            return e;
+        };
+        defer std.testing.allocator.free(text);
+        const lines = std.mem.count(u8, text, "\n");
+        if (lines > b.lines) {
+            std.debug.print("  MONOLITH GREW: {s} is {d} lines, baseline {d} — move code out (P49 boundaries); if the growth is justified, raise the baseline in the same commit and say why\n", .{ b.file, lines, b.lines });
+        } else if (lines < b.lines) {
+            std.debug.print("  SIZE BASELINE STALE: {s} is {d} lines, baseline {d} — lower the baseline (ratchet only goes down)\n", .{ b.file, lines, b.lines });
+        }
+        try std.testing.expectEqual(b.lines, lines);
+    }
+}
