@@ -3476,6 +3476,15 @@ def _json_dump_to(f, obj):
     _json.dump(obj, f, ensure_ascii=False)
 
 
+def _ziv_log(d):
+    """读会话的 .ziv/logs/ziv.log 全文（文件不在就空串）——日志轨迹断言用。"""
+    try:
+        with open(os.path.join(d, ".ziv", "logs", "ziv.log"), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 def _effort_session(mock, extra_settings=None, reuse_dir=None):
     import json as _json
     d = reuse_dir or tempfile.mkdtemp(prefix="ziv-effort-")
@@ -3616,7 +3625,9 @@ def s38_account_limit_backoff():
     """账户并发占满（429 + 1302）：走 5/15/30/60s 专用梯子而不是 1s/2s 就
     放弃——一次 429 后等 5s 重试成功，回合完成，没有 [API Error]。重试
     发出的仍是规划轮（auto → high）：2026-12-06 复查修复——重试的 continue
-    会推进循环的轮次计数，旧实现据此把重试后的首请求当成续轮降到 low。"""
+    会推进循环的轮次计数，旧实现据此把重试后的首请求当成续轮降到 low。
+    2026-12-30：被自动恢复的失败也要进 ziv.log（`LLM call failed: error.RateLimit`）
+    ——Phase B 曾把日志行收进 fatal 分支，自动恢复的失败不留痕。"""
     mock = _ScriptedGateway("limit_once")
     d, z = _effort_session(mock)
     try:
@@ -3633,8 +3644,10 @@ def s38_account_limit_backoff():
                 raise Fail(f"a retried planning round must stay a planning round (high), got {efforts}")
             if "[API Error" in z.buf.decode("utf-8", "replace"):
                 raise Fail("turn must survive a transient account-concurrency 429")
+            if "LLM call failed: error.RateLimit" not in _ziv_log(d):
+                raise Fail("the auto-recovered 429 left no trace in ziv.log")
             quit_and_wait(z)
-            return "429/1302 → 5s account-limit wait → retry (still the planning round: high) → turn completed ✓"
+            return "429/1302 → 5s account-limit wait → retry (still the planning round: high) → turn completed, 429 logged ✓"
         finally:
             z.close()
     finally:
@@ -6640,7 +6653,7 @@ def s87_esc_interrupts_run():
 def s88_gateway_5xx_retries():
     """网关 5xx 自动重试（2026-12-15）：502/503/504/408 进自动重试梯子（2/4/8s），
     此前一次 503 就把整回合打断。mock 第一次回 503、之后正常：回合自动完成，
-    并打印退避提示。"""
+    并打印退避提示。2026-12-30：被自动恢复的 503 也要进 ziv.log。"""
     mock = _ScriptedGateway("overload_once")
     d, z = _effort_session(mock)
     try:
@@ -6658,6 +6671,8 @@ def s88_gateway_5xx_retries():
                 raise Fail("the turn ended with an API error despite the retry: " + out[-500:])
             if len(mock.bodies) < 2:
                 raise Fail(f"the request was not retried ({len(mock.bodies)} request(s))")
+            if "LLM call failed: error.GatewayOverloaded" not in _ziv_log(d):
+                raise Fail("the auto-recovered 503 left no trace in ziv.log")
             quit_and_wait(z)
             return "gateway 503 → backed off 2s, retried, turn completed ✓"
         finally:
@@ -6747,7 +6762,8 @@ def _make_png(path, w, h, rgb):
 
 def s90_at_image_goes_to_the_model_and_400_strips():
     """`@图片`（2026-12-16，TODO P63）：① 请求里带 image_url（base64 JPEG），提示符下打
-    [Image] 行；② 网关对带图请求回 400 → ziv 去掉图按文字重发一次、打提示，本会话不再附图。"""
+    [Image] 行；② 网关对带图请求回 400 → ziv 去掉图按文字重发一次、打提示，本会话不再附图；
+    被自动恢复的 400 也要进 ziv.log（2026-12-30）。"""
     import json as _json
     mock = _ScriptedGateway("script")
     mock.script = []
@@ -6786,6 +6802,8 @@ def s90_at_image_goes_to_the_model_and_400_strips():
                 raise Fail("the retry still carried the image (or never happened)")
             if "API Error" in out:
                 raise Fail("the turn ended with an API error")
+            if "LLM call failed: error.InvalidRequest" not in _ziv_log(d):
+                raise Fail("the auto-recovered 400 left no trace in ziv.log")
             mock.mode = "script"
             mock.steps = 0
             mock.bodies.clear()

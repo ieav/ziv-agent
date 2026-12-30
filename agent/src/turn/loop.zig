@@ -300,14 +300,20 @@ pub fn runTurn(c: TurnCtx) !TurnSummary {
             }
             // 处置分流在 turn/error_recovery.classifyFailure（2026-12-30 Phase B5 搬出，
             // 判定顺序与此前内联代码逐项一致）；这里只剩 UI：等待 / 撤回 / 红标签。
-            switch (error_recovery.classifyFailure(err, llm.provider.lastErrorDetail(), .{
+            const action = error_recovery.classifyFailure(err, llm.provider.lastErrorDetail(), .{
                 .ttft_retries = ttft_retries,
                 .auto_fix_retries = auto_fix_retries,
                 .auto_fix = c.switcher.settings.auto_fix,
                 .overflow_compacted = overflow_compacted,
                 .images_rejected = tk.images_rejected,
                 .has_images = tk.historyHasImages(c.history),
-            })) {
+            });
+            // 日志轨迹：Esc（用户意图）与首字节超时的前两次重试之外，每次失败都记一行
+            // ——包括随后被自动恢复的 429 / 溢出压缩 / 去图重发。搬出前这一行就在那
+            // 三道判定之前；Phase B 曾把它收进 fatal 分支，自动恢复的失败在 ziv.log 里
+            // 不留痕（2026-12-30 闭环审查发现，pty S38 / S88 / S90 锁定）。
+            if (action != .esc_takeback and action != .retry_ttft) logger.err("LLM call failed: {}", .{err});
+            switch (action) {
                 .esc_takeback => {
                     // Esc: abort this exchange and pull the input back into
                     // the editor — restore AND rewind in one step (CC
@@ -402,7 +408,6 @@ pub fn runTurn(c: TurnCtx) !TurnSummary {
                         try std.Io.Writer.print(c.ow, "\x1b[2m  [网关连续 3 次无首字节响应]\x1b[0m\n", .{});
                         try std.Io.File.Writer.flush(c.file_writer);
                     }
-                    logger.err("LLM call failed: {}", .{err});
                     if (err == error.RateLimit) {
                         _ = c.live_llm_429s.fetchAdd(1, .monotonic); // monitor: real-429 evidence
                     } else if (err == error.NetworkTimeout or err == error.ConnectionRefused or err == error.ConnectionResetByPeer) {
