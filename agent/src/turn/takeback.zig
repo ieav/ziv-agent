@@ -495,8 +495,6 @@ fn takebackRewindTurn(h: *std.ArrayList(llm.Message), prompt_idx: usize) void {
     turn_history.repairToolPairing(h, allocator);
 }
 
-/// 撤回之后给编辑器预填的文本：原提问 + 收回来的补充消息。返回值借用自
-/// last_sent 或 takeback_merged（后者由下一次提交 / 撤回释放）。
 /// 把一条单块文本作为 user 消息入史（2026-12-30，P65 Phase B3：此前五处手写同一段
 /// alloc + append）。文本所有权随之移交 history（clearHistory / freeMessage 释放）。
 pub fn appendUserText(history: *std.ArrayList(llm.Message), alloc: std.mem.Allocator, text: []const u8, ts: i64) !void {
@@ -536,6 +534,8 @@ pub fn takebackOnInterrupt(
     try std.Io.File.Writer.flush(file_writer);
 }
 
+/// 撤回之后给编辑器预填的文本：原提问 + 收回来的补充消息。返回值借用自
+/// last_sent 或 takeback_merged（后者由下一次提交 / 撤回释放）。
 pub fn takebackPrefillText(last_sent: ?[]const u8) ?[]const u8 {
     const base = last_sent orelse return null;
     if (takeback_extras.items.len == 0) {
