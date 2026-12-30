@@ -31,9 +31,13 @@ pub const TaskStore = struct {
     allocator: std.mem.Allocator,
     tasks: std.ArrayList(Task) = .empty,
     next_id: usize = 1,
-    /// TaskList/TaskCreate run on the parallel executor — the shared store
-    /// must survive concurrent calls. Spin lock (short critical sections,
-    /// same style as thread_pool.workerLoop).
+    /// 每个访问者都持锁（2026-12-30，P67）：此前只有 create / update 上锁，读侧
+    /// （find / count / render）裸读——当时安全靠三处约定（子代理禁 Task 工具、
+    /// 写工具 fail-closed 串行、分批器隔离读写）。子代理放开 TaskList / TaskGet /
+    /// TaskUpdate 之后，多个子代理线程与主线程同时读写，安全性必须收回到这把锁。
+    /// 自旋 + yield（与 bg_tasks 同款）：任务几十条、临界区微秒级，Zig 0.17 没有
+    /// 不依赖 Io 的 futex 互斥（std.Io.Mutex.unlock 要 Io 实例），全局单例拿不到。
+    /// 不用读写锁：这个规模下它只是多一种出错方式。
     mu: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
 
     const Self = @This();
@@ -77,32 +81,58 @@ pub const TaskStore = struct {
         return task.id;
     }
 
-    /// Returns false when the id is unknown or the status string invalid.
-    pub fn update(self: *Self, id: usize, status_str: []const u8) bool {
-        const status = std.meta.stringToEnum(TaskStatus, status_str) orelse return false;
+    /// update 的结果。`regression`：多 agent 下状态只许前进（pending → in_progress →
+    /// completed，允许跳级），一个迟到的子代理不能把别人标完的任务拉回去；
+    /// 同状态重写是幂等的 ok。
+    pub const UpdateResult = enum { ok, unknown_id, bad_status, regression };
+
+    fn statusRank(s: TaskStatus) u8 {
+        return switch (s) {
+            .pending => 0,
+            .in_progress => 1,
+            .completed => 2,
+        };
+    }
+
+    pub fn update(self: *Self, id: usize, status_str: []const u8) UpdateResult {
+        const status = std.meta.stringToEnum(TaskStatus, status_str) orelse return .bad_status;
         self.lockMu();
         defer self.unlockMu();
         for (self.tasks.items) |*t| {
             if (t.id == id) {
+                if (statusRank(status) < statusRank(t.status)) return .regression;
                 t.status = status;
-                return true;
+                return .ok;
             }
         }
-        return false;
+        return .unknown_id;
     }
 
-    pub fn find(self: *Self, id: usize) ?*Task {
+    /// 按 id 取一条**拷贝**（锁内复制，字符串归存储所有、进程期内稳定）。此前返回
+    /// `*Task` 穿出锁外——并发下另一个线程 append 触发 realloc，指针即悬垂。
+    pub fn find(self: *Self, id: usize) ?Task {
+        self.lockMu();
+        defer self.unlockMu();
         for (self.tasks.items) |*t| {
-            if (t.id == id) return t;
+            if (t.id == id) return t.*;
         }
         return null;
     }
 
-    pub fn count(self: *const Self) usize {
+    pub fn count(self: *Self) usize {
+        self.lockMu();
+        defer self.unlockMu();
         return self.tasks.items.len;
     }
 
-    pub fn completedCount(self: *const Self) usize {
+    pub fn completedCount(self: *Self) usize {
+        self.lockMu();
+        defer self.unlockMu();
+        return self.completedCountLocked();
+    }
+
+    /// 调用方必须已持锁（render 在锁内用；Mutex 不可重入，不能再调 completedCount）。
+    fn completedCountLocked(self: *Self) usize {
         var n: usize = 0;
         for (self.tasks.items) |t| {
             if (t.status == .completed) n += 1;
@@ -113,7 +143,10 @@ pub const TaskStore = struct {
     /// Render the list; caller owns the returned string. P3: active tasks
     /// first (in_progress over pending), higher priority before lower —
     /// priority finally has a consumer, not just a stored byte.
-    pub fn render(self: *const Self, allocator: std.mem.Allocator) ![]u8 {
+    /// 全程持锁：排序的拷贝与计数读的是同一份快照（并发写不会撕开它）。
+    pub fn render(self: *Self, allocator: std.mem.Allocator) ![]u8 {
+        self.lockMu();
+        defer self.unlockMu();
         var aw: std.Io.Writer.Allocating = .init(allocator);
         defer aw.deinit();
         const w = &aw.writer;
@@ -141,7 +174,7 @@ pub const TaskStore = struct {
             defer allocator.free(sorted);
             std.sort.pdq(Task, sorted, {}, Order.lessThan);
 
-            try w.print("Tasks ({d}/{d} completed):\n", .{ self.completedCount(), self.tasks.items.len });
+            try w.print("Tasks ({d}/{d} completed):\n", .{ self.completedCountLocked(), self.tasks.items.len });
             for (sorted) |t| {
                 try w.print("  #{d} {s} — {s}\n", .{ t.id, t.status.label(), t.subject });
                 if (t.priority != 3) {
@@ -201,10 +234,14 @@ test "TaskStore create/update/render lifecycle" {
     try std.testing.expectEqual(@as(usize, 2), id2);
     try std.testing.expectEqual(@as(usize, 2), store.count());
 
-    try std.testing.expect(store.update(id1, "in_progress"));
-    try std.testing.expect(store.update(id1, "completed"));
-    try std.testing.expect(!store.update(99, "pending")); // unknown id
-    try std.testing.expect(!store.update(id2, "bogus")); // invalid status
+    try std.testing.expectEqual(@as(TaskStore.UpdateResult, .ok), store.update(id1, "in_progress"));
+    try std.testing.expectEqual(@as(TaskStore.UpdateResult, .ok), store.update(id1, "completed"));
+    try std.testing.expectEqual(@as(TaskStore.UpdateResult, .unknown_id), store.update(99, "pending"));
+    try std.testing.expectEqual(@as(TaskStore.UpdateResult, .bad_status), store.update(id2, "bogus"));
+    // 状态只许前进（2026-12-30）：completed 不能被拉回 in_progress / pending；同级重写幂等。
+    try std.testing.expectEqual(@as(TaskStore.UpdateResult, .regression), store.update(id1, "in_progress"));
+    try std.testing.expectEqual(@as(TaskStore.UpdateResult, .regression), store.update(id1, "pending"));
+    try std.testing.expectEqual(@as(TaskStore.UpdateResult, .ok), store.update(id1, "completed"));
 
     const rendered = try store.render(std.testing.allocator);
     defer std.testing.allocator.free(rendered);
@@ -217,6 +254,11 @@ test "TaskStore create/update/render lifecycle" {
     try std.testing.expect(idx2 < idx1);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "[优先级 5/5]") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "SSE delimiter off by one") != null);
+
+    // 跳级允许：pending → completed 不经 in_progress。
+    const id3 = try store.create("skip a level", "", 3);
+    try std.testing.expectEqual(@as(TaskStore.UpdateResult, .ok), store.update(id3, "completed"));
+    try std.testing.expectEqual(@as(usize, 2), store.completedCount());
 }
 
 test "task tools end-to-end via execute()" {
@@ -271,4 +313,52 @@ test "task tools end-to-end via execute()" {
         defer std.testing.allocator.free(r.output);
         try std.testing.expect(std.mem.indexOf(u8, r.output, "1/2 completed") != null);
     }
+}
+
+test "TaskStore is safe under concurrent readers and writers (multi-agent, 2026-12-30)" {
+    // 子代理放开 TaskList / TaskGet / TaskUpdate 之后，多个线程同时 create / update /
+    // render / count。此前读侧裸读：另一个线程 append 触发 realloc 时迭代器即悬垂。
+    // 这里 4 个线程 × 60 轮混合作读，结束后计数、id 唯一性、completed 数都要对得上。
+    const a = std.testing.allocator;
+    var store = TaskStore.init(a);
+    defer store.deinit();
+    const seed = [_]usize{
+        try store.create("seed 0", "", 3),
+        try store.create("seed 1", "", 3),
+        try store.create("seed 2", "", 3),
+    };
+
+    const Worker = struct {
+        fn run(s: *TaskStore, ids: []const usize) void {
+            for (0..60) |round| {
+                switch (round % 4) {
+                    0 => {
+                        _ = s.create("concurrent", "", 2) catch unreachable;
+                    },
+                    1 => {
+                        const id = ids[round % ids.len];
+                        _ = s.update(id, if (round % 8 == 1) "in_progress" else "completed");
+                        _ = s.update(id, "pending"); // regression：必须被拒，不改状态
+                    },
+                    2 => {
+                        const r = s.render(a) catch unreachable;
+                        a.free(r);
+                    },
+                    else => {
+                        _ = s.count();
+                        _ = s.completedCount();
+                        _ = s.find(ids[round % ids.len]);
+                    },
+                }
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Worker.run, .{ &store, &seed });
+    for (threads) |t| t.join();
+
+    try std.testing.expectEqual(@as(usize, 3 + 4 * 15), store.count());
+    // 三个种子任务最后停在 completed（regression 全部被拒），并发新建的停在 pending。
+    try std.testing.expectEqual(@as(usize, 3), store.completedCount());
+    for (store.tasks.items, 0..) |t, i| try std.testing.expectEqual(i + 1, t.id); // id 连续唯一
 }

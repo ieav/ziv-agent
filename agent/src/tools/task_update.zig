@@ -13,9 +13,14 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, _: std.Io) anyer
         return registry.ToolResult{ .output = alloc.dupe(u8, "Invalid taskId: must be a number") catch "", .is_error = true };
 
     const store = task_store.global();
-    if (!store.update(task_id, status)) {
-        const task = store.find(task_id);
-        const reason = if (task == null) "unknown task id" else "invalid status";
+    const reason: []const u8 = switch (store.update(task_id, status)) {
+        .ok => "",
+        // 多 agent 下状态只许前进：迟到的子代理不能把别人标完的任务拉回去。
+        .regression => "status only moves forward (pending → in_progress → completed); reopen is not supported",
+        .unknown_id => "unknown task id",
+        .bad_status => "invalid status",
+    };
+    if (reason.len > 0) {
         return registry.ToolResult{
             .output = try alloc.print("Task update failed: {s}", .{reason}),
             .is_error = true,
