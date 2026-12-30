@@ -1918,3 +1918,39 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 | 退出时序 | 本笔 | **MCP 子进程成孤儿**（用户发现后台残留：套件每跑一轮漏一个 S93 的 mock，累积 22 个 + 4 对 `mcp-server-filesystem`，最早的 12-15）。根因是退出顺序：`/quit` 的 Goodbye 打在 `run()` 返回之前，而断连是最早注册、LIFO 下**最晚**跑的 defer；套件见 Goodbye 就 SIGTERM、用户见 Goodbye 就关窗口（SIGHUP），收尾期只对 SIGINT 免疫（`menu.ignoreInterrupt`）——ziv 死在 defer 链中途，`StdioTransport.close()` 永远到不了。修法：`mcp_connect.shutdownSessions`（摘桥 → 断连/组杀 → 销毁，幂等，顺带补上此前泄漏的 `sess.name`），三条退出路径（`/quit`、Ctrl-D / 双击 Ctrl-C、读输入出错）都在 Goodbye **之前**显式调，原 defer 退为兜底并改到 `reg` 之后声明（摘桥要注册表还活着）；套件 `close()` 先等 5 s 自然退出再 SIGTERM；S93 复刻"见 Goodbye 就杀"并断言 mock 不存活——**旧二进制红、新二进制 3 连绿**。**未解（用户裁定搁置）**：ziv 偶发卡在退出态（`ps` stat `Es`，父进程 1、无 tty、fd 已释放，残骸存活 10 天）——22 轮套件 3 次；纯退出压力 700 次、17 个有状态场景 85 次、最小 tty 竞态程序 600 次均未复现，本地无当时的套件日志。下次见到先 `sample <pid>` 抓全线程栈再杀（这次直接杀了，栈没了） | 单测 692/699；pty 99/99 |
 
 **结果**：repl.zig 4660 → 2180 行，`run()` 2960 → 1695 行（剩下的是启动装配、提示符循环、回合收尾）；turn/ 新增 loop / pressure / takeback / overlay / wait 五个文件。P49 登记的「拆分没有护栏」已由 guards.zig 兜底：R1 / R2 基线为空，任何新的反向依赖即红。护栏 R3 仍 1 条（effort→registry）、R5 11 个环。
+
+## P66 缺陷评估与修复批（2026-12-30）
+
+起因：用户要求按 ziv 的定位（单人、本机、macOS 优先的终端编程代理）评估"缺陷清单里哪些值得修"，再用 dev-senior-blueprint 重排。**分析阶段推翻了三条我自己的结论**：热重载 UAF 与 task_store 读侧无锁在当前代码里不可达，知识图谱不是"只写不读"。
+
+### 逐项结论（Value×Reach×Conf/Effort，证据见各行）
+
+| 项 | Final | 结论 | 证据 |
+|---|---|---|---|
+| 工具批次并发反转 | 14.5 P0 | **修** | `orchestration.zig` 把批量大小喂给 `effectiveConcurrency(load, hw)`：8 核 16 个并行调用 3 个 worker、2 个反而 6 个 |
+| `env -S` 破坏性判定 | 12.6 P0 | **修** | `effectiveVerb`（破坏性门）是 `effectiveCommand`（deny/ask 匹配）的早期简化版，少认 `env -S` / `timeout -k 5 10` / `caffeinate -t` |
+| pty S70 偶发 | 17.8 P0 | **修** | 第一回合后直接 `clear_buf`，冻结行重绘再吐"完成"骗过第二次等待 |
+| 巨石行数护栏 | 19.9 P0 | **修** | P49 真正痛点是"没有护栏地长"；R1–R5 同款 ratchet |
+| 零引用声明清理 | 5.8 P1 | **修** | 3001 个顶层声明扫出 34 个零引用 + 3 个二阶孤儿 |
+| 热重载 UAF | 0 | **撤回** | 热重载在提示符循环顶（回合间）；pump 线程 join-by-done；子代理 / 后台提取自建 provider——找不到并发持有者 |
+| task_store 读侧无锁 | 0 | **撤回** | 子代理 `deny_tools` 禁全部 Task 工具；写工具 fail-closed 串行、读工具只与只读同波，分批器隔离——`task_get.zig:15` 注释已写明 |
+| 知识图谱去留 | — | **不需要决定** | `KnowledgeGraph` 工具读启动快照（`repl.zig:643`）；只改了 `memory_ops` 的过时注释 |
+| 波次 join 改信号量 | 0.4 P3 | 不做 | 没量过；触发条件：`bench/` 显示慢调用占比 > 20% |
+| effort 后端 / Ollama / 快照 / op_log | — | 不修 | 后端是 GLM（OpenAI 兼容）effort 生效；快照全在内存；单机磁盘无感 |
+
+### 执行
+
+| 步 | 提交 | 内容 | 验证 |
+|---|---|---|---|
+| T1+T2 | `05a2b0e` | `bg_tasks.runningCount()`（不分配）+ `batchCap(hw) = effectiveConcurrency(runningCount(), hw)`；e_growth 公式不动 | 单测 +2（694/701）；S5/S13/S14 |
+| T3 | `1870dcb` | `effectiveVerb(seg, buf)` = `effectiveCommand` 首 token，三处调用点各给 512 B 栈缓冲 | 表驱动 +7；S82/S89/S100 |
+| T4 | `e1ff463` | S70 每回合等新提示符再清屏；断言前轮询 reqs ≤2 s，超时仍按实际数报 | S70 单跑 5 次 |
+| T5 | `876bce9` | 34 + 3 个零引用声明、`fibonacciHash` / `retryDelay` 连测试；约 330 行 | 691/698（恰少 3 条 = 删掉的测试）；终扫零引用 2（`llm_mod` / `integration_tests`，测试收集 import，有意保留） |
+| T6 | `b1e3686` | guards.zig 第三条：memory_ops 8560 / lineinput 5692 只减不增 | 加一行即红、恢复即绿 |
+| T7 | 本笔 | 全量 pty + 本节 | 全量 pty **99/99 ALL GREEN**（最终二进制），mock 残留 0 |
+
+**T5 教训**：`main.zig` 的 `llm_mod` / `integration_tests` 名字零引用但是测试收集 import，第一遍脚本删了它们——整套单测会静默空转。靠"测试总数恰少 3"核对才发现。已加注释；零引用扫描不等于可删。
+
+**流程瑕疵（如实）**：T5 那笔用了 `git add -u`，当时工作区只有本次改动、内容无误，但违反"逐文件显式 add"的纪律，后续不再用。
+
+**未推送**：P65 + P66 共 31 笔在本地；T0（推送 + CI 首跑）等用户指令。
