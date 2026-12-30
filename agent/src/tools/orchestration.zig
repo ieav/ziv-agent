@@ -7,6 +7,7 @@ const math = @import("../math/mod.zig");
 const cancel = @import("../util/cancel.zig");
 const util_time = @import("../util/time.zig");
 const hooks = @import("../hooks/hooks.zig");
+const bg_tasks = @import("bg_tasks.zig");
 
 pub const ToolCall = struct {
     tool_name: []const u8,
@@ -70,6 +71,11 @@ pub fn partitionToolCalls(
     return batches.toOwnedSlice(allocator);
 }
 
+/// 一个并行批次最多同时在飞的调用数：压力 = 在飞后台任务数（与批量大小无关）。
+pub fn batchCap(hw: usize) usize {
+    return @max(math.effectiveConcurrency(bg_tasks.runningCount(), hw), 1);
+}
+
 /// Execute batches — safe batches run in parallel, unsafe batches serially.
 ///
 /// Parallelism model: one thread per call, spawned in waves bounded by the
@@ -90,12 +96,12 @@ pub fn executeBatches(
     defer results.deinit(allocator);
 
     const hw = std.Thread.getCpuCount() catch 4;
-    // Feed the designed e-adaptive concurrency its pressure input (total
-    // queued calls) — the load=0 call kept the sigmoid branch dead and the
-    // wave pinned at hw/2.
-    var total_calls: usize = 0;
-    for (batches) |batch| total_calls += batch.calls.len;
-    const cap = @max(math.effectiveConcurrency(total_calls, hw), 1);
+    // e 自适应并发的压力输入（2026-12-30，P66 修正）：公式 hw/(1+load/hw) 的语义是
+    // "系统压力越大留越多余量"。此前喂的是本批排队的调用数——活越多 worker 越少
+    // （8 核 16 个并行调用只给 3 个，2 个反而 6 个），正撞设计意图。ziv 自己的后台
+    // 任务（Bash run_in_background）是唯一真实的压力源；没有后台任务时走 auto
+    // 分支（hw/2，封顶 8）。见 batchCap()。
+    const cap = batchCap(hw);
 
     for (batches) |batch| {
         if (batch.is_concurrency_safe and batch.calls.len > 1) {
@@ -214,6 +220,20 @@ test "partitionToolCalls" {
     try std.testing.expectEqual(@as(usize, 2), batches[0].calls.len);
     try std.testing.expect(!batches[1].is_concurrency_safe);
     try std.testing.expect(batches[2].is_concurrency_safe);
+}
+
+test "batchCap: pressure is background load, never the batch size (2026-12-30)" {
+    // 旧实现把批量里排队的调用数当压力喂给 hw/(1+load/hw)：8 核 16 个并行调用
+    // 只给 3 个 worker，2 个调用反而 6 个。现在压力 = 在飞后台任务数。
+    if (bg_tasks.runningCount() != 0) return; // 别的测试留下的在飞任务：无压力形态无法验
+    const hw: usize = 8;
+    const auto = math.effectiveConcurrency(0, hw);
+    try std.testing.expectEqual(auto, batchCap(hw));
+    try std.testing.expectEqual(@as(usize, 4), auto); // hw/2
+    // 旧公式在 16 个调用时的值——必须比 auto 少，证明那时确实是反的。
+    try std.testing.expect(math.effectiveConcurrency(16, hw) < auto);
+    // 1 核机器永远串行。
+    try std.testing.expectEqual(@as(usize, 1), batchCap(1));
 }
 
 test "executeBatches runs safe batch in parallel with ordered results" {

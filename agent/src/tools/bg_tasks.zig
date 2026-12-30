@@ -304,6 +304,22 @@ pub fn snapshot(alloc: std.mem.Allocator) ![]Snapshot {
     return list.toOwnedSlice(alloc);
 }
 
+/// 在飞后台任务数——给工具批次的并发上限当**压力输入**（2026-12-30，P66）。
+/// `effectiveConcurrency(load, hw)` 的语义是"系统压力越大留越多余量"，此前
+/// 调用方喂的是批量里排队的调用数：活越多 worker 越少（8 核 16 个并行调用只给
+/// 3 个），和设计意图正好反了。ziv 自己的后台任务是唯一真实的压力源。
+/// 不分配；互斥下数一遍 done 未置位的槽位（forget 会释放槽位，裸读指针不安全）。
+pub fn runningCount() usize {
+    mutex();
+    defer unlock();
+    var n: usize = 0;
+    for (&slots) |*s| {
+        const t = s.* orelse continue;
+        if (!t.done.load(.acquire)) n += 1;
+    }
+    return n;
+}
+
 /// 输出预览：运行中取内存尾巴；已结束读落盘文件（caller 释放），取末尾
 /// TAIL_CAP*2。预览是给人和模型看的，不是转储——但落盘文件本身有 256 KiB
 /// 量级，读取上限必须盖住它：此前这里也用 TAIL_CAP*2（8 KiB）去读，超过
@@ -397,6 +413,50 @@ test "empty store: snapshot empty, stop unknown false" {
     defer a.free(snap);
     try std.testing.expectEqual(@as(usize, 0), snap.len);
     try std.testing.expect(!stop(99999));
+    try std.testing.expectEqual(@as(usize, 0), runningCount());
+}
+
+test "runningCount tracks in-flight background tasks (pressure input for tool concurrency, 2026-12-30)" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest; // posix sh spawn below
+    const a = std.testing.allocator;
+    var io_state = std.Io.Threaded.init(a, .{});
+    defer io_state.deinit();
+    const io = io_state.io();
+    // 与下一个测试同一套 scratch cwd：日志落 scratch/.ziv/tasks/，不进真实仓库。
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved_len = std.process.currentPath(io, &cwd_buf) catch return error.TestUnexpectedResult;
+    const saved = try a.dupe(u8, cwd_buf[0..saved_len]);
+    defer a.free(saved);
+    const scratch = std.mem.print(&cwd_buf, "/tmp/ziv_bgtest_{d}", .{util_time.nowMillis()}) catch return error.TestUnexpectedResult;
+    std.Io.Dir.cwd().createDirPath(io, scratch) catch return error.TestUnexpectedResult;
+    std.process.setCurrentPath(io, scratch) catch return error.TestUnexpectedResult;
+    zivroot.init(io);
+    var restored = false;
+    defer if (!restored) {
+        std.process.setCurrentPath(io, saved) catch {};
+    };
+
+    const child = std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 1" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .pgid = 0,
+    }) catch return error.TestUnexpectedResult;
+    const pid: i32 = child.id orelse return error.TestUnexpectedResult;
+    const id = try start(a, io, pid, child.stdout.?, child.stderr.?, "sleep 1");
+    // 任务至少活 1 s：此刻必在飞。
+    try std.testing.expectEqual(@as(usize, 1), runningCount());
+    try std.testing.expect(stop(id));
+    var spins: usize = 0;
+    while (spins < 80 and runningCount() != 0) : (spins += 1) sleepMs(25);
+    try std.testing.expectEqual(@as(usize, 0), runningCount());
+    try std.testing.expect(forget(id));
+
+    std.process.setCurrentPath(io, saved) catch {};
+    restored = true;
+    zivroot.init(io);
+    std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
 }
 
 test "a finished background task completes without the 1s pump grace" {
