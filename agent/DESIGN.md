@@ -59,6 +59,7 @@
 | **黄金分割搜索接上阈值调优**（2026-12-30，用户裁定"新功能"）：`scripts/memory_baseline.zig --tune`——用 `math.goldenSectionSearch` 在 [0.05, 0.80] 上最小化"漏掉的相关 + 混进的噪声"，连同分平台两端与 6 点网格对照一起打出；顺带修掉脚本的双重计数（命中的相关记忆此前同时被计进噪声：0.20 阈值下"噪声 11 条"实为 4 条） | 合成样本 18 提问：最优 ≈0.263（平台 0.221–0.263），与网格最优 0.25 同分；`e877e9f`（计数修复）+ 本笔 |
 | **退出时序：MCP 子进程先于 Goodbye 收掉**（2026-12-30，用户发现后台残留后追查）：pty 套件每跑一轮漏一个 S93 的 mock（累积 22 个 + 4 对 filesystem server）。根因是退出顺序——Goodbye 打在 `run()` 返回之前，断连却是最早注册、LIFO 下最晚跑的 defer；Goodbye 一出套件就 SIGTERM、用户关窗口是 SIGHUP，ziv 死在 defer 链中途。修法：`mcp_connect.shutdownSessions`（摘桥 → 断连/组杀 → 销毁，幂等）在三条退出路径上先于 Goodbye 调，defer 退为兜底；套件 `close()` 先等 5 s 自然退出再 SIGTERM；S93 锁定（旧二进制红）。同批登记未解：ziv 偶发卡在退出态 `Es`（22 轮套件 3 次），多路压力未复现，搁置 | TODO P65「退出时序」行 |
 | **零引用声明清理**（2026-12-30，P66 T5）：机械扫描 3001 个顶层 fn/const 的全仓引用，34 个零引用的删除（util 一批早期辅助函数、工具系统旧的 `*IsConcurrencySafe` 函数指针残骸、未用类型别名、`rule_parser.isDangerousCommand`）；数学模块再删 `fibonacciHash`（§一 清单里的 Fibonacci 哈希，零生产调用，只有自测引用）与 `e_growth.retryDelay`（重试早已是固定梯子）。保留 `sigmoid` / `expDecay`（自测在用）。两条教训：`main.zig` 的 `llm_mod` / `integration_tests` 名字零引用但是**测试收集 import**，删了整套单测静默空转——已加注释；`memory_ops` 里"图谱只写不读"的旧注释改正（KnowledgeGraph 工具读启动快照） | TODO P66 T5 |
+| **多 agent 共享任务表**（2026-12-30，用户裁定，P67）：子代理禁用 Task 工具的设计（"会话级任务跟踪没有 REPL 没有意义"）推翻——TaskList / TaskGet / TaskUpdate 默认可见，TaskCreate 改 opt-in（父代理 dispatch 白名单显式列出才可见）；TaskStore 每个访问者持锁、`find` 返回拷贝、状态只许前进。子代理本来就走 worker 线程并行（默认 4），这次放开的是共享状态的使用。热重载立即释放 provider 只标注不修（重载在回合间，无可达的并发持有者） | TODO P67；pty S101 |
 
 **v3 原表（承诺兑现核对，保持不变）：**
 

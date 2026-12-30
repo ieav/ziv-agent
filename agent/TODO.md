@@ -1954,3 +1954,22 @@ P48（三态显示档）提交时**没有跑 pty 套件**（当时写明「套�
 **流程瑕疵（如实）**：T5 那笔用了 `git add -u`，当时工作区只有本次改动、内容无误，但违反"逐文件显式 add"的纪律，后续不再用。
 
 **推送状态**：P65 的 25 笔已由用户推送（origin/main = `ca3de3c`）；P66 这 6 笔在本地，推送等用户指令。CI 首跑结果未核对。
+
+## P67 多 agent 共享任务表（2026-12-30，用户裁定）
+
+P66 把"task_store 读侧无锁"判为不可达而撤回；用户追问后改判：**隐患要修，而且要把多 agent 一起改**——子代理要能并发使用共享任务表，不是只靠单线程串行。同时用户要求：热重载那条只标注不修；图谱那条只改注释（P66 已改）。
+
+**先纠正的前提**：子代理本来就并行（`agent_dispatch.zig:402`，`subagent_concurrency` 默认 4）。串行的只是两处：主线程里写工具的批次（一个 agent 自己的写按序，应该保持），以及 Task 工具对子代理整体禁用。
+
+**用户拍板的三个决定**：① 子代理默认放开 TaskList / TaskGet / TaskUpdate，TaskCreate 只在父代理 dispatch 白名单里显式列出时可见（`opt_in_tools`）；② 状态只许前进（pending → in_progress → completed，允许跳级，同级幂等），回退报错；③ 共享读用普通互斥而非读写锁（任务几十条、临界区微秒级，读写锁只是多一种出错方式）。
+
+| 步 | 提交 | 内容 | 验证 |
+|---|---|---|---|
+| T0 | `88f4a7e` | 热重载立即释放 provider 为何安全：标注在 `applyReloadedSettings`（重载在回合间、pump join-by-done、子代理/提取自建 provider；将来搬进回合内必须改走 retireProvider） | — |
+| T1 | `0c64729` | TaskStore：四个读访问者全部持锁、render 全程持锁（`completedCountLocked` 供锁内用）、`find` 返回拷贝不再穿指针出锁、`update` 返回 `UpdateResult` 含 `regression`、TaskUpdate 工具按结果给原因。锁仍是自旋 + yield：Zig 0.17 没有不依赖 Io 的 futex 互斥（`std.Io.Mutex.unlock` 要 Io 实例），全局单例拿不到 | 单测 +1：4 线程 × 60 轮 create/update/regression/render/count 交替；693/700 |
+| T2 | `41c2b61` | `deny_tools` 去掉四个 Task 工具，`opt_in_tools = {TaskCreate}`；`toolVisible` 的唯一放宽方向；两份子代理提示改口；USAGE 禁入清单 12 → 8 | S101 新增（见下）；S14/S76/S85 绿 |
+| T3 | 本笔 | 全量 pty + 本节 + DESIGN 对账 | 全量 pty **100/100 ALL GREEN**（含 S101），mock 残留 0 |
+
+**S101**：两个子代理并行 TaskCreate → TaskList → TaskUpdate（各标完自己建的），白名单派发的工具清单恰好 `["TaskCreate","TaskList","TaskUpdate"]`；不带白名单的只读派发看得到 List/Get/Update、看不到 TaskCreate；`/run TaskList {}` 显示 2/2 completed、id 不冲突。写 S101 踩的两个 mock 坑记下备查：TaskUpdate 的 `taskId` 在 schema 里是**字符串**（TaskGet 的 `id` 是整数——两个工具类型不一致，模型容易写错，值得统一，本批没动）；认子代理只能看 user 消息，TaskList 的工具结果里两个名字都在。
+
+**没做 / 如实**：主线程批次里写工具仍 fail-closed 串行（一个 agent 自己的写按序是对的）；`taskId` 字符串 vs `id` 整数的不一致没动；子代理请求体多 3–4 个工具定义（每请求多几百 token）。
