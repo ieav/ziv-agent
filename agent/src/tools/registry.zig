@@ -321,8 +321,9 @@ fn bashIsDestructive(input: std.json.Value) bool {
     const n = splitSegments(cmd, &segs);
     // curl / wget 的产物进了解释器或 sudo：`curl … | sh`。
     var saw_fetch = false;
+    var vbuf: [512]u8 = undefined; // effectiveVerb 的归一化缓冲（git 子命令拼接用）
     for (segs[0..n]) |seg| {
-        const verb = effectiveVerb(seg);
+        const verb = effectiveVerb(seg, &vbuf);
         if (isWrapper(verb) and verbIsAmong(seg, &.{ "curl", "wget" })) saw_fetch = true;
         if (std.mem.eql(u8, verb, "curl") or std.mem.eql(u8, verb, "wget")) saw_fetch = true;
         if (saw_fetch and (isInterpreter(verb) or std.mem.eql(u8, verb, "sudo") or std.mem.eql(u8, verb, "doas"))) return true;
@@ -414,34 +415,16 @@ fn flagTakesValue(verb: []const u8, flag: []const u8) bool {
 }
 
 /// 一段命令**真正执行**的动词：跳过 `VAR=x` 赋值与包装器的选项。
-fn effectiveVerb(seg: []const u8) []const u8 {
-    var it = std.mem.tokenizeAny(u8, seg, " \t");
-    var verb: []const u8 = "";
-    var skip_value = false;
-    while (it.next()) |tok| {
-        if (skip_value) {
-            skip_value = false;
-            continue;
-        }
-        if (verb.len == 0 or isWrapper(verb)) {
-            // 赋值 / 选项
-            if (std.mem.indexOfScalar(u8, tok, '=') != null and tok[0] != '-') continue;
-            if (tok.len > 0 and tok[0] == '-') {
-                if (verb.len > 0 and flagTakesValue(verb, tok)) skip_value = true;
-                continue;
-            }
-            if (verb.len == 0) {
-                verb = tok;
-                if (std.mem.eql(u8, verb, "timeout")) skip_value = true; // 第一个参数是时长
-                continue;
-            }
-            // 当前是包装器，这是它包着的命令。
-            verb = tok;
-            continue;
-        }
-        break;
-    }
-    return verb;
+///
+/// 2026-12-30（P66）：改为 deny/ask 规则匹配用的同一个归一化器（effectiveCommand）
+/// 取首 token。此前这里是它的早期简化版，少认三种形态——`env -S "rm x"`、
+/// `timeout -k 5 10 rm x`、`caffeinate -t 5 rm x`：同一个包装器，规则侧剥得动、
+/// 破坏性门剥不动，auto 模式下 `env -S "rm -rf x"` 就绕过了两步口径。
+/// 两套剥离逻辑并存正是这次漂移的根源，以后只维护 effectiveCommand 一处。
+fn effectiveVerb(seg: []const u8, buf: []u8) []const u8 {
+    const eff = effectiveCommand(seg, buf);
+    var it = std.mem.tokenizeAny(u8, eff, " \t");
+    return it.next() orelse "";
 }
 
 /// 一段命令**从真正执行的动词开始**的后半段——给 deny / ask 规则匹配用
@@ -548,7 +531,8 @@ fn effectiveCommandDepth(seg: []const u8, buf: []u8, depth: u8) []const u8 {
 
 /// `verb` 这一段里（去掉包装器之后）有没有出现 `names` 里的词。
 fn verbIsAmong(seg: []const u8, names: []const []const u8) bool {
-    const v = effectiveVerb(seg);
+    var vbuf: [512]u8 = undefined;
+    const v = effectiveVerb(seg, &vbuf);
     for (names) |x| {
         if (std.mem.eql(u8, v, x)) return true;
     }
@@ -561,7 +545,8 @@ fn segmentDestructive(seg: []const u8, depth: u8) bool {
     if (seg.len == 0) return false;
     if (depth == 0) return true;
     if (writesDevice(seg)) return true;
-    const verb = effectiveVerb(seg);
+    var vbuf: [512]u8 = undefined;
+    const verb = effectiveVerb(seg, &vbuf);
     if (verb.len == 0) return false;
     if (std.mem.startsWith(u8, verb, "mkfs")) return true;
     for (destructive_verbs) |v| {
@@ -1471,6 +1456,8 @@ test "Bash destructive: by word, not substring; wrappers, interpreters, pipes, d
         "rm -rf build",                "rm file",                              "rmdir d",
         "sudo rm -rf /",               "sudo -u root rm x",                    "FOO=1 rm x",
         "env rm x",                    "env -i FOO=1 rm x",                    "xargs rm",
+        "env -S \"rm -rf x\"",          "env -S 'rm x'",                        "timeout -k 5 10 rm x",
+        "caffeinate -t 5 rm x",        // 2026-12-30：effectiveVerb 并入 effectiveCommand 后新认的三种形态
         "xargs -n 1 rm -rf",           "nohup rm x &",                         "timeout 10 rm x",
         "echo a && rm b",              "echo a; rm b",                         "echo a || rm b",
         "sh -c 'rm -rf x'",            "bash -c \"git push --force\"",         "eval 'rm x'",
@@ -1495,6 +1482,7 @@ test "Bash destructive: by word, not substring; wrappers, interpreters, pipes, d
         "git reset --soft HEAD~1",       "git clean -n",                  "git branch -d merged",
         "cat /dev/urandom | head -c 10", "ls 2>/dev/null",                "python3 script.py",
         "python3 -c 'print(1)'",         "sh deploy.sh",                  "",
+        "env -S \"ls -la\"",             "caffeinate -t 5 ls",            "timeout -k 5 10 sleep 1",
     };
     for (yes) |c| {
         if (!check(c)) std.debug.print("expected destructive: {s}\n", .{c});
