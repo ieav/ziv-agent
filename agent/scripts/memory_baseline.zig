@@ -4,10 +4,11 @@
 //! 按问题检索的口径（memory/injection.zig rankRelated：余弦 ≥ 阈值、最多 4
 //! 条、短于 12 字节的提问不查）。样本在 memory-baseline.json，人工编写。
 //!
-//!   cd agent && zig run --dep emb -Mroot=scripts/memory_baseline.zig -Memb=src/util/embedding.zig
+//!   cd agent && zig run --dep emb --dep math -Mroot=scripts/memory_baseline.zig \
+//!          -Memb=src/util/embedding.zig -Mmath=src/math/mod.zig
 //!
-//! （embedding.zig 作为单独模块挂进来：zig 不允许 import 模块根目录之外的
-//! 文件。）
+//! （embedding.zig / math 作为单独模块挂进来：zig 不允许 import 模块根目录之外的
+//! 文件；math 是 `--tune` 用的黄金分割搜索所在，不带 `--dep math` 编不过。）
 //!
 //! 改 embedding、分词或 RELATED_MIN_COS 前后各跑一次，把数字记进
 //! docs/memory-fix-plan.md。这里量的是**词面**检索的极限：同义改写召不回
