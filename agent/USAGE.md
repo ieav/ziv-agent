@@ -317,7 +317,7 @@ ziv -p "..." || echo "回合失败"
   - 重发所带的提醒分两种：续轮是「别再调研、落地 / 验证 / 呈批」那几句；**规划轮**（本回合还没有助手消息，比如一个纯提问）只要求「直接作答，不要再展开长篇推理」——此前规划轮也套「现在就落地一个最小改动」，纯提问的回合被催着去改代码。
   - 子代理与 `-p`：auto 档降 low 同预算重发一次；**本来就是 low 的续轮、或固定档**，把预算翻倍重发一次（上限 32768）；重发后仍被吃光就明确报「没有可用回答」（`-p` 退出码 1），不再把只剩几个 token 的正文（「状态」）当成回答交回去。
   - 此前的判定只认「0 个内容块」：真实会话里思考 16,382 + 正文 2 个 token（「状态」）的响应被当成正常回答收下——等三分钟只看到一个词。
-- **禁入工具**（12 个，`agent/subagent.zig:37` 的 `deny_tools`）：TaskCreate/TaskList/TaskUpdate/TaskGet（会话级任务跟踪）、AskUserQuestion（交互提问）、BgTask（全局后台任务管理）、agent（防递归 fan-out）、plan_approve（出环门只属于主会话）、ScheduleWakeup（定时唤醒只属于主会话）、ToolRecall（读的是主会话操作日志）、SessionNotes（主会话便签，并发写会互相覆盖）、MemoryForget（子代理既不注入记忆、也看不到用户说过什么，让它删记忆等于蒙着眼删）。**注意子代理路径没有检查点快照、不进 op_log**（`subagent.zig:568-614`）——`-p` 模式在 bypass / accept_edits 下真写文件，但这些改动 `/rewind` 回滚不了、ToolRecall 也取不回
+- **禁入工具**（8 个，`agent/subagent.zig` 的 `deny_tools`）：AskUserQuestion（交互提问）、BgTask（全局后台任务管理）、agent（防递归 fan-out）、plan_approve（出环门只属于主会话）、ScheduleWakeup（定时唤醒只属于主会话）、ToolRecall（读的是主会话操作日志）、SessionNotes（主会话便签，并发写会互相覆盖）、MemoryForget（子代理既不注入记忆、也看不到用户说过什么，让它删记忆等于蒙着眼删）。**任务表对子代理开放**（2026-12-30，P67）：TaskList / TaskGet / TaskUpdate 默认可见——子代理看的是父代理的共享任务表，TaskUpdate 把分到的子任务标完成（它是写操作：只读派发里照旧被权限门拒；状态只许前进 pending → in_progress → completed）；TaskCreate 会让子代理往父代理的计划里加条目，**只在父代理于 dispatch 的 `tools` 白名单里显式列出时可见**（`opt_in_tools`）。表本身每个访问者持锁，多个子代理并发读写安全（pty S101）。**注意子代理路径没有检查点快照、不进 op_log**（`subagent.zig:568-614`）——`-p` 模式在 bypass / accept_edits 下真写文件，但这些改动 `/rewind` 回滚不了、ToolRecall 也取不回
 - 每个 LLM 请求由看护狗保护（默认 180s 空闲超时，持续出数据的长流不杀，`ZIV_LLM_TIMEOUT_MS` 可调）
 
 ### 权限模式 (Permission Modes)
@@ -587,7 +587,7 @@ Ziv Agent v0.9.3
 | **WebFetch** | Fetch | 只读 | 安全 | **v0.8.0**：抓取 URL 转 Markdown（搜索的下一步）；结果上限 30K 字符、下载帽 512 KiB；**2026-11-15**：请求级看门狗（20s 首字节 / 30s 块间空闲）——挂死的服务器不再卡住整个回合。**2026-12-15 修复**：SSRF 闸的域名解析此前根本没有做 DNS（只认字面 IP），自 2026-11-19 加闸起抓任何正常域名都被拒——现在域名走解析、任一地址落在内网才拒，解析失败与内网地址分开报 |
 | **TaskCreate** | — | 读写 | 不安全 | 创建任务（`priority` 1-5，默认 3） |
 | **TaskList** | — | 只读 | 安全 | 列出所有任务 |
-| **TaskUpdate** | — | 读写 | 不安全 | 更新任务状态 |
+| **TaskUpdate** | — | 读写 | 不安全 | 更新任务状态；状态只许前进（pending → in_progress → completed，允许跳级），回退报错 |
 | **TaskGet** | — | 只读 | 安全 | **v0.8.0**：按 id 查单条全文详情（列表截断描述，Get 给全文） |
 | **BgTask** | — | 只读* | 安全 | **v0.8.0**：后台任务自管理——`action`: status（全部或按 `id` 单条）/ output（输出尾部；2026-12-15 起日志超过 8 KiB 也能读——此前一律答「No such background task」，没有输出的任务如实说没有输出）/ stop（杀进程组，default 模式走审批） |
 | **AskUserQuestion** | — | 只读 | 不安全 | 向用户提问（阻塞式，Esc 取消）。带 `options`（2-8 项）时渲染编号列表、按数字选择——选项原文回传模型；无 options 为自由文本行 |

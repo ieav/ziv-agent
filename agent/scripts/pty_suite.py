@@ -7339,6 +7339,144 @@ def s100_auto_denial_loop_falls_back_to_user():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def s101_subagents_share_the_task_list():
+    """子代理并发使用共享任务表（2026-12-30，P67）：① 父代理在 tools 白名单里显式列出
+    TaskCreate 时，两个子代理并行跑 TaskCreate → TaskList → TaskUpdate（把自己建的
+    任务标完成），表完整、id 不冲突；② 不带白名单的派发：子代理默认看得到
+    TaskList / TaskGet / TaskUpdate，看不到 TaskCreate（opt-in）。此前 Task 工具对
+    子代理整体禁用，TaskStore 读侧无锁。mock 有状态：主回合奇数次回 agent 派发、
+    偶数次回正文；子代理按各自的名字记步：建任务 → 列表 → 标完成 → 正文。"""
+    import threading, http.server, re as _re, json as _json
+    state = {"main_n": 0, "sub": {}}
+    lock = threading.Lock()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers.get('Content-Length', 0))
+            body = _json.loads(self.rfile.read(n)) if n else {}
+            with lock:
+                bodies.append(body)
+            def sys_text(m):
+                c = m.get("content")
+                return c if isinstance(c, str) else _json.dumps(c)
+            is_sub = any(m.get("role") == "system" and "You are a focused subagent" in sys_text(m) for m in body.get("messages", []))
+
+            def call(name, args):
+                return {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": name, "arguments": _json.dumps(args)}}]}
+
+            def text(t):
+                return {"role": "assistant", "content": t, "tool_calls": None}
+
+            if body.get("stream"):  # 主回合（流式）
+                state["main_n"] += 1
+                if state["main_n"] == 1:
+                    deltas = [{"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {
+                        "name": "agent", "arguments": _json.dumps({"tasks": ["SUB-A: record your step", "SUB-B: record your step"], "write": True,
+                                                                      "tools": ["TaskCreate", "TaskList", "TaskUpdate"]})}}]}]
+                elif state["main_n"] == 3:
+                    deltas = [{"tool_calls": [{"index": 0, "id": "c2", "type": "function", "function": {
+                        "name": "agent", "arguments": _json.dumps({"tasks": ["SUB-C: look around"], "write": False})}}]}]
+                else:
+                    deltas = [{"content": "dispatch finished"}]
+                self.send_response(200); self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                for d in deltas:
+                    chunk = _json.dumps({"choices": [{"index": 0, "delta": d}]})
+                    self.wfile.write(f"data: {chunk}\n\n".encode())
+                fin = _json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                                   "usage": {"prompt_tokens": 5, "completion_tokens": 2}})
+                self.wfile.write(f"data: {fin}\n\ndata: [DONE]\n\n".encode())
+                return
+            if is_sub:
+                msgs = body.get("messages", [])
+                # 只看 user 消息认名字：TaskList 的工具结果里两个名字都在，会误判。
+                name = next((k for k in ("SUB-A", "SUB-B", "SUB-C") if any(m.get("role") == "user" and k in sys_text(m) for m in msgs)), "?")
+                with lock:
+                    k = state["sub"].get(name, 0) + 1
+                    state["sub"][name] = k
+                if k == 1:
+                    msg = call("TaskCreate", {"subject": f"done by {name}"})
+                elif k == 2:
+                    msg = call("TaskList", {})
+                elif k == 3:
+                    # 从上一轮的工具结果里拿自己建的 id：Task #N created: done by <name>
+                    ids = [int(x) for m in msgs if m.get("role") == "tool"
+                           for x in _re.findall(r"Task #(\d+) created: done by " + _re.escape(name), sys_text(m))]
+                    # TaskUpdate 的 taskId 在 schema 里是字符串（TaskGet 的 id 是整数——两个工具不一致，照 schema 来）
+                    msg = call("TaskUpdate", {"taskId": str(ids[-1]), "status": "completed"}) if ids else text("no id")
+                else:
+                    msg = text(f"{name} finished")
+            else:
+                msg = text("ok")
+            resp = _json.dumps({"choices": [{"message": msg, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 5, "completion_tokens": 1}}).encode()
+            self.send_response(200); self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(resp))); self.end_headers(); self.wfile.write(resp)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+    port = srv.server_address[1]
+    bodies = state.setdefault("bodies", [])
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    d = tempfile.mkdtemp(prefix="ziv-s101-")
+    try:
+        z = ZivSession(reuse_dir=d, settings=_json.dumps({"permission_mode": "bypass",
+                                                          "api_keys": {"openai": "sk-mock", "openai_base_url": f"http://127.0.0.1:{port}/v1"}}))
+        try:
+            z.wait_prompt()
+            # ① 白名单显式列出 TaskCreate：两个子代理并行建任务、列表、标完成。
+            z.send("fan out to two subagents\r")
+            out = z.read_until_seen("dispatch finished", 60)
+            z.drain(0.5)
+            if "dispatch finished" not in out:
+                raise Fail("the dispatch did not finish: " + out[-400:])
+            # ② 不带白名单、只读派发：TaskCreate 不可见，三个 Task 读/改工具可见。
+            z.clear_buf()
+            z.send("fan out read-only\r")
+            out = z.read_until_seen("dispatch finished", 60)
+            z.drain(0.5)
+            # 子代理请求体里的工具清单：白名单派发 = 恰好三个；默认只读派发 = 读/改可见、TaskCreate 不可见。
+            def sys_text(m):
+                c = m.get("content")
+                return c if isinstance(c, str) else _json.dumps(c)
+            def sub_req(tag):
+                return next((b for b in bodies if any(m.get("role") == "user" and tag in sys_text(m) for m in b.get("messages", [])) and any(m.get("role") == "system" and "focused subagent" in sys_text(m) for m in b.get("messages", []))), None)
+            def tool_names(b):
+                return [t.get("function", {}).get("name") for t in b.get("tools", [])]
+            ra = sub_req("SUB-A")
+            if ra is None:
+                raise Fail("no SUB-A request reached the gateway")
+            if tool_names(ra) != ["TaskCreate", "TaskList", "TaskUpdate"]:
+                raise Fail(f"whitelist dispatch tools wrong: {tool_names(ra)}")
+            rc = sub_req("SUB-C")
+            if rc is None:
+                raise Fail("no SUB-C request reached the gateway")
+            names_c = tool_names(rc)
+            for want in ("TaskList", "TaskGet", "TaskUpdate"):
+                if want not in names_c:
+                    raise Fail(f"default dispatch must see {want}; saw {names_c}")
+            if "TaskCreate" in names_c or "AskUserQuestion" in names_c:
+                raise Fail(f"default dispatch must NOT see TaskCreate/AskUserQuestion; saw {names_c}")
+            z.clear_buf()
+            z.send("/run TaskList {}\r")
+            out = z.read_until_seen("completed):", 15)
+            out += z.drain(0.5)
+            plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78=]", "", out)
+            if "Tasks (2/2 completed)" not in plain:
+                raise Fail("task list is not 2/2 completed after two concurrent subagents: " + plain[-400:])
+            if "done by SUB-A" not in plain or "done by SUB-B" not in plain:
+                raise Fail("both subagents must have created their own task: " + plain[-400:])
+            quit_and_wait(z)
+            return "two subagents concurrently TaskCreate/TaskList/TaskUpdate on the shared list; ids distinct, both completed ✓"
+        finally:
+            z.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 SCENARIOS = [
     ("S1 raw-session", s1_raw_session),
     ("S2 midturn-keys", s2_midturn_keys),
@@ -7439,6 +7577,7 @@ SCENARIOS = [
     ("S98 exit drains CSI-u keys arriving after the settle window, until exit — /quit, double Ctrl-C, Ctrl-D", s98_exit_drains_beyond_settle),
     ("S99 layout margins: body wraps at W-1 (right gap 1 col); tables indented 1 col from the left edge", s99_layout_margins),
     ("S100 auto mode: 5 classifier denials in a row → the next gray-area call asks the user (classifier suspended); next real input lifts it", s100_auto_denial_loop_falls_back_to_user),
+    ("S101 subagents share the task list: concurrent TaskCreate/TaskList/TaskUpdate with TaskCreate opted in; default dispatch sees List/Get/Update only", s101_subagents_share_the_task_list),
 ]
 
 

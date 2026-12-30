@@ -27,8 +27,8 @@ const logger = @import("../util/log.zig");
 /// settings.agent_loop_limit）。
 pub const MAX_TURNS: usize = 16;
 
-/// Tools a subagent may never see: session-scoped task tracking and
-/// interactive questions make no sense without the REPL around them.
+/// Tools a subagent may never see: interactive questions and the main
+/// session's own state make no sense without the REPL around them.
 /// Names are the registry's canonical ones — "AskUserQuestion", NOT the
 /// "AskUser" shorthand (exact-match deny let the real tool slip through
 /// until 2026-11-10). DirTree/Glob/Grep etc. stay VISIBLE — read-only
@@ -38,7 +38,14 @@ pub const MAX_TURNS: usize = 16;
 /// 便签（随主会话的请求尾注回显），多个子代理并发写会互相覆盖。
 /// 2026-12-10 增补：MemoryForget 动的是用户的长期记忆库，而子代理既不注入
 /// 记忆、也看不到主会话里用户说过什么——让它删记忆等于蒙着眼删。
-const deny_tools = [_][]const u8{ "TaskCreate", "TaskList", "TaskUpdate", "TaskGet", "AskUserQuestion", "BgTask", "agent", "plan_approve", "ScheduleWakeup", "ToolRecall", "SessionNotes", "MemoryForget" };
+/// 2026-12-30（P67，用户裁定）：Task 工具**不再整体禁用**——多 agent 协作时子代理
+/// 要能看到共享任务表、把分到的子任务标完成。TaskList / TaskGet / TaskUpdate 默认
+/// 可见（TaskUpdate 是写：只读派发里照旧被权限门拒）；TaskCreate 会让子代理往父代理
+/// 的计划里加条目、容易碎片化，放进 opt_in_tools：只有父代理显式写进白名单才可见。
+const deny_tools = [_][]const u8{ "AskUserQuestion", "BgTask", "agent", "plan_approve", "ScheduleWakeup", "ToolRecall", "SessionNotes", "MemoryForget" };
+
+/// 默认不可见、父代理在 dispatch 的 `tools` 里显式列出才可见的工具。
+const opt_in_tools = [_][]const u8{"TaskCreate"};
 
 fn toolAllowed(name: []const u8) bool {
     for (deny_tools) |d| {
@@ -47,11 +54,19 @@ fn toolAllowed(name: []const u8) bool {
     return true;
 }
 
+fn isOptIn(name: []const u8) bool {
+    for (opt_in_tools) |o| {
+        if (std.mem.eql(u8, name, o)) return true;
+    }
+    return false;
+}
+
 /// M4：dispatch 传入的工具白名单之上再收一层（null = 全量可见）。
-/// 白名单只能收窄不能放宽——deny_tools 与只读权限语义不变。
+/// 白名单只能收窄不能放宽——deny_tools 与只读权限语义不变；opt_in_tools 是唯一
+/// 的例外方向：它们不在白名单里就不可见（null 也不可见）。
 pub fn toolVisible(name: []const u8, allowed: ?[]const []const u8) bool {
     if (!toolAllowed(name)) return false;
-    const list = allowed orelse return true;
+    const list = allowed orelse return !isOptIn(name);
     for (list) |a| {
         if (std.mem.eql(u8, name, a)) return true;
     }
@@ -130,8 +145,9 @@ pub const SubagentResult = struct {
 const headless_system_prompt =
     \\You are a focused subagent. Complete the assigned task with the tools
     \\available, then reply with a concise result (what you found / did,
-    \\key file paths, and anything the caller must know). You have no
-    \\access to task tracking or user questions — work autonomously and
+    \\key file paths, and anything the caller must know). You may read the
+    \\shared task list (TaskList / TaskGet) but not change it, and you have
+    \\no access to user questions — work autonomously and
     \\report at the end. You are READ-ONLY: if a tool call is denied by
     \\permissions, do NOT retry the same kind of operation — switch to a
     \\different allowed approach or report the denial as your result.
@@ -140,9 +156,10 @@ const headless_system_prompt =
 const headless_system_prompt_write =
     \\You are a focused subagent. Complete the assigned task with the tools
     \\available, then reply with a concise result (what you found / did,
-    \\key file paths, and anything the caller must know). You have no
-    \\access to task tracking or user questions — work autonomously and
-    \\report at the end. You may read and write files, but operations that
+    \\key file paths, and anything the caller must know). You may read and
+    \\update the shared task list (TaskList / TaskGet / TaskUpdate — status
+    \\only moves forward); you have no access to user questions — work
+    \\autonomously and report at the end. You may read and write files, but operations that
     \\would need a confirmation (shell commands and the like) are denied
     \\because nobody can answer: if a tool call is denied by permissions, do
     \\NOT retry the same kind of operation — switch to a different allowed
@@ -875,8 +892,9 @@ test "session rules block: one line per rule, capped, multiline flattened (2026-
 }
 
 test "toolAllowed whitelist (T6.2)" {
-    try std.testing.expect(!toolAllowed("TaskCreate"));
-    try std.testing.expect(!toolAllowed("TaskGet"));
+    try std.testing.expect(toolAllowed("TaskCreate")); // 2026-12-30 P67：不再硬禁，改 opt-in
+    try std.testing.expect(toolAllowed("TaskGet"));
+    try std.testing.expect(toolAllowed("TaskUpdate"));
     try std.testing.expect(!toolAllowed("BgTask"));
     // Registry CANONICAL name — the "AskUser" shorthand never matched
     // (exact eql) and let the real tool slip through (fixed 2026-11-10).
@@ -890,7 +908,12 @@ test "toolAllowed whitelist (T6.2)" {
 test "toolVisible: dispatch whitelist narrows, never widens (M4)" {
     // null = 继承全量（仍走 deny 过滤）。
     try std.testing.expect(toolVisible("Grep", null));
+    // P67（2026-12-30）：读 / 改共享任务表默认可见；TaskCreate 只在父代理显式列出时可见。
+    try std.testing.expect(toolVisible("TaskList", null));
+    try std.testing.expect(toolVisible("TaskGet", null));
+    try std.testing.expect(toolVisible("TaskUpdate", null));
     try std.testing.expect(!toolVisible("TaskCreate", null));
+    try std.testing.expect(toolVisible("TaskCreate", &[_][]const u8{ "TaskCreate", "TaskList" }));
     try std.testing.expect(!toolVisible("AskUserQuestion", null));
     // 白名单命中才可见。
     const only = [_][]const u8{ "FileRead", "Grep" };
@@ -898,8 +921,8 @@ test "toolVisible: dispatch whitelist narrows, never widens (M4)" {
     try std.testing.expect(toolVisible("FileRead", &only));
     try std.testing.expect(!toolVisible("Bash", &only));
     // deny 永远优先——白名单列了也看不见。
-    const bad = [_][]const u8{ "TaskCreate", "agent" };
-    try std.testing.expect(!toolVisible("TaskCreate", &bad));
+    const bad = [_][]const u8{ "AskUserQuestion", "agent" };
+    try std.testing.expect(!toolVisible("AskUserQuestion", &bad));
     try std.testing.expect(!toolVisible("agent", &bad));
 }
 
