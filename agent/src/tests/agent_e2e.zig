@@ -45,6 +45,10 @@ const MockServer = struct {
     /// 只在**只有一发在飞**的场景里读（同步档提取一发一个连接）。
     last_request: [64 * 1024]u8 = undefined,
     last_request_len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// accept 线程已 deinit listener（2026-12-30）：mockStop 等它，端口在下一个测试
+    /// 绑之前一定空闲——Zig 0.17 的 reuse_address 在 POSIX 上同时设 SO_REUSEPORT，
+    /// Linux 上残留 listener 会和下一个同窗口的 server **共享端口并分流连接**。
+    closed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
 /// Fixed port window with probing — std.Io.net has no getsockname helper
@@ -95,6 +99,12 @@ fn mockServe(server: *MockServer) void {
     server.port = listener.port; // published before the accept loop starts
     while (server.running.load(.acquire)) {
         const stream = listener.server.accept(io) catch break; // listener closed → exit
+        // mockStop 的唤醒连接：不再读、不再答——此前残留 server 会用它**旧 mode** 多答
+        // 一发，被同窗口的下一个测试收到（Linux CI 的交叉串线）。
+        if (!server.running.load(.acquire)) {
+            stream.close(io);
+            break;
+        }
         if (!readRequest(stream, io, server)) {
             stream.close(io);
             continue;
@@ -172,6 +182,31 @@ fn mockServe(server: *MockServer) void {
         }
     }
     listener.server.deinit(io);
+    server.closed.store(true, .release);
+}
+
+/// 测试收尾（2026-12-30）：置 running → 自连一次唤醒阻塞中的 accept → 等 accept 线程
+/// 关掉 listener 再返回。端口在下一个测试绑之前一定空闲；残留 server 不会再答任何请求。
+fn mockStop(server: *MockServer) void {
+    server.running.store(false, .release);
+    if (server.port != 0 and !server.closed.load(.acquire)) {
+        // 唤醒连接：连上即关，accept 返回后循环看到 running=false 直接退出。
+        var io_state = std.Io.Threaded.init(std.heap.smp_allocator, .{});
+        defer io_state.deinit();
+        const io = io_state.io();
+        const addr = std.Io.net.IpAddress.parseIp4("127.0.0.1", server.port) catch return;
+        if (addr.connect(io, .{ .mode = .stream })) |st| {
+            st.close(io);
+        } else |_| {}
+    }
+    const t0 = time_mod.nowMillis();
+    while (!server.closed.load(.acquire)) {
+        if (time_mod.nowMillis() - t0 > 2000) {
+            std.debug.print("[mock] stop: listener on {d} did not close within 2s\n", .{server.port});
+            return;
+        }
+        time_mod.sleepMs(5);
+    }
 }
 
 /// P38 shape: the request was consumed, the connection now stays ALIVE but
@@ -376,7 +411,7 @@ test "agent dispatch E2E happy path: 2 tasks, mock gateway, no hang" {
     const alloc = std.heap.smp_allocator;
     const server = try spawnMock(.happy);
     const port = server.port;
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     const t0 = time_mod.nowMillis();
     const result = try runDispatch(port, 2, &.{ "count the zig files", "check the grep tool" });
@@ -415,7 +450,7 @@ test "agent dispatch E2E stall: watchdog kills, retry fails, dispatch still retu
 
     const server = try spawnMock(.stall);
     const port = server.port;
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     const t0 = time_mod.nowMillis();
     const result = try runDispatch(port, 1, &.{"probe the dead gateway"});
@@ -449,7 +484,7 @@ test "hybrid compact E2E: mock gateway summarizes, layout is three-tier" {
     const alloc = std.heap.smp_allocator;
     const server = try spawnMock(.happy);
     const port = server.port;
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -562,7 +597,7 @@ test "bounded exit extraction: stalled gateway falls back within deadline" {
     const alloc = std.heap.smp_allocator;
     const server = try spawnMock(.stall);
     const port = server.port;
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -641,7 +676,7 @@ test "bounded exit extraction: stalled gateway falls back within deadline" {
 test "bounded exit extraction: the sync tier carries the session signals after the transcript" {
     const alloc = std.heap.smp_allocator;
     const server = try spawnMockAt(.slow_ok, 18880); // 死线过了才回 → 这次给足死线
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -715,8 +750,9 @@ test "agent dispatch reads model / backend / credentials live at dispatch time (
     // 此后不再更新：会话中途 /model 换模型，子代理仍打旧后端，模型名切片的
     // 长度还冻在启动那一刻（长名 → 短名，发出去的名字拖着旧尾巴）。
     const alloc = std.heap.smp_allocator;
-    const server = try spawnMockAt(.happy, 18980);
-    defer server.running.store(false, .release);
+    // 19030：原与 stall 同用 18980，同上。
+    const server = try spawnMockAt(.happy, 19030);
+    defer mockStop(server);
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
     const io = io_state.io();
@@ -777,7 +813,7 @@ test "Esc during a dispatch cancels the subagents that are already in flight (20
     // 槽位同步到派发自己的标志：在飞的两个子代理要等 180s 空闲看门狗。
     const alloc = std.heap.smp_allocator;
     const server = try spawnMockAt(.stall, 18985);
-    defer server.running.store(false, .release);
+    defer mockStop(server);
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
     const io = io_state.io();
@@ -901,7 +937,7 @@ test "read-only subagents honor deny rules and explicit allow rules, never inher
     {
         std.Io.Dir.cwd().deleteFile(io, target) catch {};
         const server = try spawnMockAt(.bashtouch_then_text, 18990);
-        defer server.running.store(false, .release);
+        defer mockStop(server);
         try std.testing.expect(!try run(server.port, null, false, io));
     }
     // ② 用户的 deny 规则：拒绝原因进工具结果、随子代理的历史上了线。
@@ -909,7 +945,7 @@ test "read-only subagents honor deny rules and explicit allow rules, never inher
         std.Io.Dir.cwd().deleteFile(io, target) catch {};
         defer std.Io.Dir.cwd().deleteFile(io, target) catch {};
         const server = try spawnMockAt(.bashtouch_then_text, 18991);
-        defer server.running.store(false, .release);
+        defer mockStop(server);
         try std.testing.expect(!try run(server.port, mkRule(.deny, "Bash"), false, io));
         const req = lastReq(server);
         if (std.mem.indexOf(u8, req, "denied by rule") == null) {
@@ -924,11 +960,11 @@ test "read-only subagents honor deny rules and explicit allow rules, never inher
         std.Io.Dir.cwd().deleteFile(io, target) catch {};
         defer std.Io.Dir.cwd().deleteFile(io, target) catch {};
         const server = try spawnMockAt(.bashtouch_then_text, 18992);
-        defer server.running.store(false, .release);
+        defer mockStop(server);
         try std.testing.expect(try run(server.port, mkRule(.allow, "Bash(echo*)"), false, io));
         // 新起一个 mock：同一个只发一次工具调用，第二次会直接给正文。
         const server2 = try spawnMockAt(.bashtouch_then_text, 18994);
-        defer server2.running.store(false, .release);
+        defer mockStop(server2);
         std.Io.Dir.cwd().deleteFile(io, target) catch {};
         try std.testing.expect(!try run(server2.port, mkRule(.allow, "Bash(npm test*)"), false, io));
     }
@@ -937,7 +973,7 @@ test "read-only subagents honor deny rules and explicit allow rules, never inher
     {
         std.Io.Dir.cwd().deleteFile(io, target) catch {};
         const server = try spawnMockAt(.bashtouch_then_text, 18993);
-        defer server.running.store(false, .release);
+        defer mockStop(server);
         try std.testing.expect(!try run(server.port, null, true, io));
         const req = lastReq(server);
         if (std.mem.indexOf(u8, req, "not in this subagent's allowed tools") == null) {
@@ -950,7 +986,7 @@ test "read-only subagents honor deny rules and explicit allow rules, never inher
 test "subagent.run over two rounds (tool call, then the report): the tool path still works after ownership tracking (2026-12-12)" {
     const alloc = std.heap.smp_allocator;
     const server = try spawnMockAt(.tool_then_text, 18900);
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -1033,14 +1069,14 @@ test "a write dispatch edits files only when the user granted it at the permissi
     // ① 没有用户批准（default：写操作落到 ask = 无头拒绝）：文件不该出现。
     {
         const server = try spawnMockAt(.write_then_text, 18920);
-        defer server.running.store(false, .release);
+        defer mockStop(server);
         try std.testing.expect(!try once(server.port, .default, false, io));
     }
     // ② 用户在权限门里批准（grantWriteOnce = 权限门里 y 的效果）：同一个
     //    调用，文件写出来了。
     {
         const server = try spawnMockAt(.write_then_text, 18940);
-        defer server.running.store(false, .release);
+        defer mockStop(server);
         try std.testing.expect(try once(server.port, .default, true, io));
     }
 }
@@ -1086,7 +1122,7 @@ test "subagent.run leaves nothing behind from run to run: the heap does not grow
     // 再跑几趟，活着的分配数不增长"（第一趟里的一次性分配——连接池之类——
     // 算进基数）。
     const server = try spawnMockAt(.tool_then_text, 18960);
-    defer server.running.store(false, .release);
+    defer mockStop(server);
     var ca = CountingAllocator{ .inner = std.heap.smp_allocator };
     const alloc = ca.allocator();
     const once = struct {
@@ -1131,7 +1167,7 @@ test "watchdog cancel path: the request thread unwinds and finishes after the wa
     // mock：连接建立后永不回字节。以前这条路是看门狗先释放、请求线程后写。
     const alloc = std.heap.smp_allocator;
     const server = try spawnMockAt(.stall, 18980);
-    defer server.running.store(false, .release);
+    defer mockStop(server);
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
     const base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{server.port});
@@ -1176,7 +1212,7 @@ test "summary breaker E2E: 3 failed summaries trip, success after cooldown reset
 
     const fail_server = try spawnMock(.fail);
     const fail_port = fail_server.port;
-    defer fail_server.running.store(false, .release);
+    defer mockStop(fail_server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -1255,7 +1291,7 @@ test "summary breaker E2E: 3 failed summaries trip, success after cooldown reset
     // Success leg against a happy gateway resets the breaker completely.
     const ok_server = try spawnMock(.happy);
     const ok_port = ok_server.port;
-    defer ok_server.running.store(false, .release);
+    defer mockStop(ok_server);
 
     settings.api_keys.openai_base_url = try alloc.print("http://127.0.0.1:{d}/v1", .{ok_port});
     var ok_switcher = model_switcher.ModelSwitcher.init(settings, io);
@@ -1276,7 +1312,7 @@ test "summary breaker E2E: 3 failed summaries trip, success after cooldown reset
 test "bounded exit extraction: a worker that finishes after the deadline is reaped, and its late result is not applied" {
     const alloc = std.heap.smp_allocator;
     const server = try spawnMockAt(.slow_ok, 18870); // 独立端口窗口，见 MockServer.port_base
-    defer server.running.store(false, .release);
+    defer mockStop(server);
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
     const io = io_state.io();
@@ -1395,7 +1431,7 @@ test "summary truncation E2E: a length-capped summary is retried with a larger c
     turn_history.noteSummaryOutcome(true);
 
     const server = try spawnMock(.truncate_once);
-    defer server.running.store(false, .release);
+    defer mockStop(server);
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
     const io = io_state.io();
@@ -1446,7 +1482,7 @@ test "summary truncation E2E: a summary that stays cut never replaces the histor
     turn_history.noteSummaryOutcome(true);
 
     const server = try spawnMock(.truncate_always);
-    defer server.running.store(false, .release);
+    defer mockStop(server);
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
     const io = io_state.io();
@@ -1511,7 +1547,7 @@ test "stream() decodes a gzip SSE body" {
     const provider_mod = @import("../llm/provider.zig");
 
     const server = try spawnMockAt(.gzip_sse, 19010); // 独立端口窗口，见 MockServer.port_base
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -1559,9 +1595,9 @@ test "http_body reads plain and gzip bodies as plain bytes (whole read and incre
 
     // ① 整份读：明文 / gzip 各一份。
     const plain_srv = try spawnMockAt(.happy, 18930); // 独立端口窗口，见 MockServer.port_base
-    defer plain_srv.running.store(false, .release);
+    defer mockStop(plain_srv);
     const gzip_srv = try spawnMockAt(.gzip_json, 18950);
-    defer gzip_srv.running.store(false, .release);
+    defer mockStop(gzip_srv);
     for ([_]*MockServer{ plain_srv, gzip_srv }) |srv| {
         var client: std.http.Client = .{ .allocator = alloc, .io = io };
         defer client.deinit();
@@ -1580,7 +1616,7 @@ test "http_body reads plain and gzip bodies as plain bytes (whole read and incre
 
     // ② 增量读：窗口远小于正文，验证的是流式解压而不是一次读全。
     const stream_srv = try spawnMockAt(.gzip_json, 18970);
-    defer stream_srv.running.store(false, .release);
+    defer mockStop(stream_srv);
     {
         var client: std.http.Client = .{ .allocator = alloc, .io = io };
         defer client.deinit();
@@ -1615,8 +1651,9 @@ test "config model list decompresses a gzip /models body" {
     const config_mod = @import("../config.zig");
     const config_menu = @import("../commands/config_menu.zig");
 
-    const server = try spawnMockAt(.gzip_models, 18990); // 独立端口窗口，见 MockServer.port_base
-    defer server.running.store(false, .release);
+    // 19020：原与 bashtouch 同用 18990——Linux 上 REUSEPORT 让残留 listener 分流连接（2026-12-30）。
+    const server = try spawnMockAt(.gzip_models, 19020);
+    defer mockStop(server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -1648,7 +1685,7 @@ test "non-stream complete() decompresses a gzip response body" {
     const provider_mod = @import("../llm/provider.zig");
 
     const server = try spawnMockAt(.gzip_json, 18890); // 独立端口窗口，见 MockServer.port_base
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -1681,7 +1718,7 @@ test "non-stream complete() records why a 200 body is not a completion" {
     const provider_mod = @import("../llm/provider.zig");
 
     const server = try spawnMockAt(.not_json, 18910); // 独立端口窗口，见 MockServer.port_base
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
@@ -1717,7 +1754,7 @@ test "model switcher: retire/park cycle over pooled connections doesn't crash" {
 
     const server = try spawnMock(.happy_ka);
     const port = server.port;
-    defer server.running.store(false, .release);
+    defer mockStop(server);
 
     var io_state = std.Io.Threaded.init(alloc, .{});
     defer io_state.deinit();
