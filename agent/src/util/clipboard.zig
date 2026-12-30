@@ -116,36 +116,11 @@ pub fn typesListHasImage(list: []const u8) bool {
         std.mem.indexOf(u8, list, "image/") != null;
 }
 
-const ps_has_image = "if (Get-Clipboard -Format Image) { 'yes' } else { 'no' }";
-
 /// 临时文件名去重：pid + 进程内序号（Zig 0.17 没有 std.crypto.random）。
 var tmp_seq: std.atomic.Value(u32) = .init(0);
 fn tmpUniq() u32 {
     const pid32: u32 = @truncate(@as(u64, @bitCast(wincompat.pid())));
     return pid32 ^ tmp_seq.fetchAdd(1, .monotonic) *% 7919;
-}
-
-/// 剪贴板里有没有图。
-pub fn hasImage(alloc: std.mem.Allocator, io: std.Io) bool {
-    switch (builtin.os.tag) {
-        .macos => {
-            const info = capture(alloc, io, &.{ "osascript", "-e", "clipboard info" }) catch return false;
-            defer alloc.free(info);
-            return std.mem.indexOf(u8, info, "PNGf") != null or std.mem.indexOf(u8, info, "JPEG") != null;
-        },
-        .linux => {
-            const tool = linuxToolEnv() orelse return false;
-            const list = capture(alloc, io, listTypesArgv(tool)) catch return false;
-            defer alloc.free(list);
-            return typesListHasImage(list);
-        },
-        .windows => {
-            const out = capture(alloc, io, &.{ "powershell", "-NoProfile", "-Command", ps_has_image }) catch return false;
-            defer alloc.free(out);
-            return std.mem.indexOf(u8, out, "yes") != null;
-        },
-        else => return false,
-    }
 }
 
 fn linuxToolEnv() ?LinuxTool {

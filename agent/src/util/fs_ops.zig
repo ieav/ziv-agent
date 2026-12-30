@@ -73,40 +73,12 @@ pub fn deleteFile(path: []const u8) bool {
     return true;
 }
 
-/// Get file size in bytes. Returns 0 if file doesn't exist.
-pub fn fileSize(path: []const u8) !u64 {
-    var io_state = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer io_state.deinit();
-    const st = try std.Io.Dir.cwd().statFile(io_state.io(), path, .{});
-    return st.size;
-}
-
 /// Rename/move a file.
 pub fn rename(old_path: []const u8, new_path: []const u8) !void {
     var io_state = std.Io.Threaded.init(std.heap.smp_allocator, .{});
     defer io_state.deinit();
     const cwd = std.Io.Dir.cwd();
     try cwd.rename(cwd, old_path, cwd, new_path, io_state.io());
-}
-
-/// List files in a directory. Caller owns returned slice and each element.
-pub fn listDir(allocator: std.mem.Allocator, path: []const u8) ![][]u8 {
-    var io_state = std.Io.Threaded.init(std.heap.smp_allocator, .{});
-    defer io_state.deinit();
-    var dir = try std.Io.Dir.cwd().openDir(io_state.io(), path, .{ .iterate = true });
-    defer dir.close(io_state.io());
-
-    var result = std.ArrayList([]u8).empty;
-    defer result.deinit(allocator);
-
-    var iter = dir.iterate();
-    while (try iter.next(io_state.io())) |entry| {
-        if (entry.kind == .file) {
-            const name = try allocator.dupe(u8, entry.name);
-            try result.append(allocator, name);
-        }
-    }
-    return result.toOwnedSlice(allocator);
 }
 
 test "fileExists" {

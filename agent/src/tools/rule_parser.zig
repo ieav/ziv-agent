@@ -30,27 +30,6 @@ pub fn parse(rule_str: []const u8) ?ParsedRule {
     };
 }
 
-/// Known dangerous command patterns that should be flagged.
-pub const dangerous_patterns = [_][]const u8{
-    "rm -rf /",
-    "rm -rf ~",
-    "dd if=/dev/zero",
-    "mkfs.",
-    ":(){:|:&};:",
-    "> /dev/sd",
-    "chmod -R 000 /",
-    "curl *|*sh",
-    "wget *|*sh",
-};
-
-/// Check if a command string matches any dangerous pattern.
-pub fn isDangerousCommand(command: []const u8) bool {
-    for (dangerous_patterns) |pattern| {
-        if (std.mem.indexOf(u8, command, pattern) != null) return true;
-    }
-    return false;
-}
-
 test "parse rule" {
     const r1 = parse("Bash(git status)").?;
     try std.testing.expectEqualStrings("Bash", r1.tool_name);

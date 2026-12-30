@@ -535,10 +535,6 @@ pub var force_editor = false;
 var live_ed: ?*Editor = null;
 var live_ed_buf: []u8 = &.{};
 
-pub fn editorLive() ?*Editor {
-    return live_ed;
-}
-
 /// Session teardown (process exit / tests): releases the persistent
 /// buffer. After this the next readLine lazily re-creates the editor.
 pub fn editorDeinit(alloc: std.mem.Allocator) void {
@@ -1237,12 +1233,6 @@ fn draftSlashToken(ed: *Editor) bool {
 fn paintedSplit() usize {
     if (region_h == 0) return regionRows();
     return @max(@max(region_h, 4) -| (2 +| last_block_rows), 1);
-}
-
-/// repaint hook: converge the popup state to the live draft before any
-/// pinned-band layout math (regionRows counts popupVisibleRows). Idempotent.
-fn popupSync() void {
-    popupSyncFromDraft();
 }
 
 /// P3c Ctrl+O（与 Claude Code 的 verbose 开关同键）：循环工具输出显示档

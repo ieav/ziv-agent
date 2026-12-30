@@ -60,10 +60,6 @@ fn search(alloc: std.mem.Allocator, query: []const u8, tools_list: []const regis
     return registry.ToolResult{ .output = try output.toOwnedSlice(alloc) };
 }
 
-fn toolSearchIsConcurrencySafe(_: std.json.Value) bool {
-    return true;
-}
-
 test "ToolSearch: case-insensitive; the ctx version sees runtime (MCP-style) tools (2026-12-16)" {
     const alloc = std.testing.allocator;
     var io_state = std.Io.Threaded.init(alloc, .{});

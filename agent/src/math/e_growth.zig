@@ -17,16 +17,6 @@ pub fn expDecay(initial: f64, lambda: f64, t: f64) f64 {
     return initial * @exp(-lambda * t);
 }
 
-/// Retry delay with exponential backoff using e base:
-/// delay = min(base × e^(attempt × ln(2)), max_delay)
-/// Equivalent to base × 2^attempt but smoother derivation.
-pub fn retryDelay(base_ms: u64, attempt: u32, max_delay_ms: u64) u64 {
-    const exponent = @as(f64, @floatFromInt(attempt)) * std.math.ln2;
-    const raw = @as(f64, @floatFromInt(base_ms)) * @exp(exponent);
-    const capped = std.math.clamp(raw, 0, @as(f64, @floatFromInt(max_delay_ms)));
-    return @intFromFloat(@round(capped));
-}
-
 /// Compute the effective max concurrent tasks given current queue pressure.
 /// Uses logistic growth bounded by hardware limit.
 pub fn effectiveConcurrency(current_load: usize, hw_threads: usize) usize {
@@ -56,14 +46,6 @@ test "expDecay" {
     try std.testing.expectApproxEqAbs(@as(f64, 0.5), half_life, 1e-10);
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), expDecay(1.0, 0, 100), 1e-10);
     try std.testing.expect(expDecay(1.0, 1.0, 10) < 0.001);
-}
-
-test "retryDelay" {
-    try std.testing.expectEqual(@as(u64, 500), retryDelay(500, 0, 60000));
-    const d1 = retryDelay(500, 1, 60000);
-    try std.testing.expect(d1 >= 900 and d1 <= 1100); // ~1000
-    const d5 = retryDelay(500, 10, 60000);
-    try std.testing.expect(d5 <= 60000); // capped
 }
 
 test "effectiveConcurrency" {

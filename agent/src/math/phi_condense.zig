@@ -4,18 +4,6 @@
 const std = @import("std");
 const constants = @import("constants.zig");
 
-/// Fibonacci hashing — the most uniform hash distribution for integer keys.
-/// Uses floor(φ × 2^64) = 0x9E3779B97F4A7C15 (Knuth's golden-ratio
-/// multiplier) as the multiplier.
-/// table_size_log2 must be in [1, 63].
-pub fn fibonacciHash(key: u64, table_size_log2: u6) usize {
-    if (table_size_log2 == 0) return 0;
-    const product = key *% constants.PHI_64;
-    // Shift right by (64 - table_size_log2), computed in usize to avoid u6 overflow
-    const shift_amt: usize = 64 - @as(usize, table_size_log2);
-    return @intCast(product >> @intCast(shift_amt));
-}
-
 /// Golden section search — finds the minimum of a unimodal function in [a, b].
 /// Each iteration eliminates φ ≈ 61.8% of the remaining interval.
 /// Returns the x value that minimizes f(x).
@@ -60,33 +48,6 @@ pub fn condensationTarget(original_count: usize) usize {
 /// Golden ratio pruning threshold: edges with weight < φ × max_weight are pruned.
 pub fn pruningThreshold(max_weight: f64) f64 {
     return max_weight * constants.PHI;
-}
-
-test "fibonacciHash distribution" {
-    // Hash should distribute keys well
-    var counts: [16]usize = @splat(0);
-    for (0..256) |i| {
-        const idx = fibonacciHash(@intCast(i), 4); // table_size = 2^4 = 16
-        counts[idx] += 1;
-    }
-    // Each bucket should have roughly 256/16 = 16 entries
-    for (counts) |c| {
-        try std.testing.expect(c >= 8 and c <= 32); // reasonable spread
-    }
-}
-
-test "fibonacciHash no collisions for sequential keys in small range" {
-    var seen: [8]bool = @splat(false);
-    var unique: usize = 0;
-    for (0..8) |i| {
-        const idx = fibonacciHash(@intCast(i), 3);
-        if (!seen[idx]) {
-            seen[idx] = true;
-            unique += 1;
-        }
-    }
-    // At least 6 of 8 should be unique (golden ratio hashing is very good)
-    try std.testing.expect(unique >= 6);
 }
 
 test "goldenSectionSearch finds minimum" {

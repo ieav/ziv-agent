@@ -439,10 +439,6 @@ const test_rows = [_]Row{
     .{ .id = rid(0x66), .kind = "project_context", .content = "algorithms/ 高级数据结构项目已 199/199 全部完成", .user_tier = false, .pinned = false },
 };
 
-fn firstIdx(out: *const std.ArrayList(Match)) ?usize {
-    return if (out.items.len > 0) out.items[0].idx else null;
-}
-
 test "MemorySearch tokenize: two-char pieces only, no read past the run (2026-12-11 第二轮审查)" {
     var t = Tokens{};
     tokenize("打招呼", &t);

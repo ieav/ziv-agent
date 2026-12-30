@@ -11,18 +11,6 @@ pub fn formatBytes(allocator: std.mem.Allocator, bytes: u64) ![]u8 {
     return allocator.print("{d:.1} GB", .{@as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0)});
 }
 
-/// Format a token count with comma separators (e.g., "1,234,567").
-/// Caller owns the returned slice.
-pub fn formatTokens(allocator: std.mem.Allocator, tokens: u32) ![]u8 {
-    return allocator.print("{d}", .{tokens});
-}
-
-/// Format a cost in USD (e.g., "$0.0423").
-/// Caller owns the returned slice.
-pub fn formatCost(allocator: std.mem.Allocator, cost_usd: f64) ![]u8 {
-    return allocator.print("${d:.4}", .{cost_usd});
-}
-
 /// Format duration in milliseconds as human-readable (same tiers as
 /// util/time.writeElapsed — that function is the single source of truth).
 /// Caller owns the returned slice.
@@ -44,12 +32,6 @@ pub fn writeCompactTokens(buf: []u8, n: u64) []const u8 {
         return std.mem.print(buf, "{d}K", .{n / 1000}) catch buf[0..0];
     }
     return std.mem.print(buf, "{d:.1}M", .{@as(f64, @floatFromInt(n)) / 1_000_000.0}) catch buf[0..0];
-}
-
-/// Format a percentage with one decimal place.
-/// Caller owns the returned slice.
-pub fn formatPercent(allocator: std.mem.Allocator, value: f64) ![]u8 {
-    return allocator.print("{d:.1}%", .{value * 100.0});
 }
 
 /// Spinner frames for status rows (2026-12-09): the elapsed-seconds counter

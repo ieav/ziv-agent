@@ -200,14 +200,6 @@ pub fn jsonValueSize(v: std.json.Value) usize {
     };
 }
 
-pub const CompactionResult = union(enum) {
-    compacted: struct {
-        messages_removed: usize,
-        tokens_saved: u32,
-    },
-    no_change,
-};
-
 /// Check if compaction is needed based on phi threshold (61.8%).
 pub fn needsCompaction(current_tokens: u32, max_tokens: u32) bool {
     const threshold = math_mod.condensationTarget(@as(usize, max_tokens));

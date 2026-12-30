@@ -16,24 +16,6 @@ pub const EntityType = enum {
     custom,
 };
 
-pub const KnowledgeNode = struct {
-    id: i64,
-    entity: []const u8,
-    entity_type: EntityType,
-    properties: ?[]const u8, // JSON
-    source: ?[]const u8,
-    created_at: i64,
-    updated_at: i64,
-};
-
-pub const KnowledgeEdge = struct {
-    id: i64,
-    from_id: i64,
-    to_id: i64,
-    relation: []const u8,
-    weight: f32,
-};
-
 pub const KnowledgeGraph = struct {
     allocator: std.mem.Allocator,
     db: *database.Database,

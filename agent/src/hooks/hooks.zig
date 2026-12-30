@@ -67,11 +67,6 @@ pub fn setConfig(cfg: HookConfig) void {
     active = cfg;
 }
 
-pub fn configLoaded() bool {
-    return active.pre.len > 0 or active.post.len > 0 or
-        active.stop.len > 0 or active.pre_compact.len > 0 or active.session_start.len > 0;
-}
-
 fn entryMatches(entry: HookEntry, tool_name: []const u8) bool {
     return entry.matcher.len == 0 or std.mem.eql(u8, entry.matcher, tool_name);
 }

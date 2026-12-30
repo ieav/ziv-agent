@@ -163,25 +163,6 @@ pub fn execute(alloc: std.mem.Allocator, input: std.json.Value, io: std.Io) anye
     return registry.ToolResult{ .output = base };
 }
 
-fn fileEditIsConcurrencySafe(_: std.json.Value) bool {
-    return false;
-}
-
-fn fileEditValidateInput(input: std.json.Value) registry.ValidationResult {
-    const path = registry.getStringField(input, "path") orelse
-        return .{ .invalid = .{ .message = "path is required" } };
-    if (path.len == 0) return .{ .invalid = .{ .message = "path cannot be empty" } };
-
-    const old_string = registry.getStringField(input, "old_string") orelse
-        return .{ .invalid = .{ .message = "old_string is required" } };
-    if (old_string.len == 0) return .{ .invalid = .{ .message = "old_string cannot be empty" } };
-
-    _ = registry.getStringField(input, "new_string") orelse
-        return .{ .invalid = .{ .message = "new_string is required" } };
-
-    return .valid;
-}
-
 test "lineOfOffset counts 1-based lines" {
     try std.testing.expectEqual(@as(usize, 1), lineOfOffset("abc", 0));
     try std.testing.expectEqual(@as(usize, 2), lineOfOffset("a\nb\n", 2));

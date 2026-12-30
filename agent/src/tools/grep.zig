@@ -150,10 +150,6 @@ fn print(alloc: std.mem.Allocator, out: *std.ArrayList(u8), comptime fmt: []cons
     return true;
 }
 
-fn grepIsConcurrencySafe(_: std.json.Value) bool {
-    return true;
-}
-
 test "grep context: hit lines carry numbered neighbours; default stays one line per hit" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

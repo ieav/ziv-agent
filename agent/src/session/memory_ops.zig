@@ -1648,7 +1648,8 @@ fn collectHistoryCandidates(
 /// 选出前 target 条，再按出现顺序排回去。
 /// 不写知识图谱（2026-12-10 止噪批）：原先把每条兜底事实的**前 48 字节**
 /// 当一个节点、相邻事实连 co_extracted 边——节点内容是记忆行的截断复制品，
-/// 而图谱只写不读，这部分只贡献孤立节点。
+/// 图谱的读者（KnowledgeGraph 工具读启动快照、/knowledge 的孤儿报告）用不上，
+/// 这部分只贡献孤立节点。（2026-12-30 更正：此前写"图谱只写不读"，不准确。）
 fn storeCandidates(mem: *memory_mod.MemorySystem, bus: ?*task_mod.EventBus, w: *std.Io.Writer, candidates: []const extraction_mod.ExtractedFact, origin_ms: ?i64) !ApplyCounts {
     const alloc = mem.allocator;
     var counts = ApplyCounts{};

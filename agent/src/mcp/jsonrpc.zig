@@ -4,14 +4,6 @@
 const std = @import("std");
 const message = @import("../llm/message.zig");
 
-pub const ErrorCodes = struct {
-    pub const parse_error: i64 = -32700;
-    pub const invalid_request: i64 = -32600;
-    pub const method_not_found: i64 = -32601;
-    pub const invalid_params: i64 = -32602;
-    pub const internal: i64 = -32603;
-};
-
 pub const RpcError = struct {
     code: i64,
     message: []const u8,

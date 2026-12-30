@@ -4,7 +4,6 @@
 /// Adapted for Zig 0.16 I/O API.
 const std = @import("std");
 const termio = @import("util/termio.zig");
-const tools_mod = @import("tools/mod.zig");
 const orchestration_mod = @import("tools/orchestration.zig");
 const auth = @import("tools/auth_mode.zig");
 const classifier_mod = @import("tools/classifier.zig");

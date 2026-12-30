@@ -30,16 +30,6 @@ pub fn fingerprint(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     return allocator.print("{x}", .{digest[0..8]});
 }
 
-/// Compute SHA-256 of a file's contents.
-/// Caller owns the returned slice.
-pub fn fileSha256Hex(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const contents = std.fs.cwd().readFileAlloc(allocator, path, 100 * 1024 * 1024) catch |err| {
-        return err;
-    };
-    defer allocator.free(contents);
-    return sha256Hex(allocator, contents);
-}
-
 /// Simple FNV-1a hash for non-cryptographic use (HashMap keys etc.)
 pub fn fnv1a(data: []const u8) u64 {
     var h: u64 = 14695981039346656037;

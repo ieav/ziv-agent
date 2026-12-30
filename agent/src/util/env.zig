@@ -52,11 +52,6 @@ pub fn editor() []const u8 {
     return get("EDITOR") orelse get("VISUAL") orelse "vi";
 }
 
-/// Get the SHELL environment variable, with fallback.
-pub fn shellPath() []const u8 {
-    return get("SHELL") orelse "/bin/sh";
-}
-
 test "env getOr" {
     const val = getOr("NONEXISTENT_VAR_ZIG_TEST", "default_val");
     try std.testing.expectEqualStrings("default_val", val);

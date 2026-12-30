@@ -69,15 +69,6 @@ pub const ResearchResult = struct {
     }
 };
 
-/// A single search task for concurrent execution.
-pub const SearchTask = struct {
-    query: []const u8,
-    scope: ResearchScope,
-    results: std.ArrayList(knowledge_search.SearchResult),
-    completed: std.atomic.Value(bool),
-    error_occurred: bool,
-};
-
 pub const OptimizationResearcher = struct {
     allocator: std.mem.Allocator,
     web_search: *knowledge_search.WebSearch,

@@ -103,10 +103,6 @@ pub fn initFromEnv() void {
     if (std.mem.eql(u8, v, "warning")) current_level = .warning;
 }
 
-pub fn setLevel(level: Level) void {
-    current_level = level;
-}
-
 pub fn log(comptime level: Level, comptime format: []const u8, args: anytype) void {
     const ts = time_mod.nowMillis();
     const prefix: []const u8 = switch (level) {

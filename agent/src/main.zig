@@ -3,7 +3,7 @@ const std = @import("std");
 const version_mod = @import("util/version.zig");
 
 pub const math = @import("math/mod.zig");
-pub const llm_mod = @import("llm/mod.zig");
+pub const llm_mod = @import("llm/mod.zig"); // 测试收集用：名字零引用，删了 llm/ 的单测就空转
 pub const decision_trace = @import("runtime/decision_trace.zig");
 pub const tools = @import("tools/mod.zig");
 pub const task_mod = @import("task/mod.zig");
@@ -13,8 +13,7 @@ pub const knowledge = @import("knowledge/mod.zig");
 pub const research = @import("research/optimization_researcher.zig");
 pub const util = @import("util/mod.zig");
 pub const checkpoint = @import("checkpoint/mod.zig");
-pub const integration_tests = @import("tests/integration.zig");
-
+pub const integration_tests = @import("tests/integration.zig"); // 测试收集用，同上
 // Collect every module's tests into the test build. The `pub const` imports
 // above are lazily analyzed (nothing references them in test mode), so
 // without this block `zig build test` silently runs zero tests. Files are
@@ -353,11 +352,6 @@ fn runTests() TestResult {
 
     const c = math.condensationTarget(1000);
     if (c != 618) return .{ .fail = error.TestFailed };
-
-    // Verify φ hash distribution
-    const h1 = math.fibonacciHash(1, 4);
-    const h2 = math.fibonacciHash(2, 4);
-    if (h1 == h2) return .{ .fail = error.TestFailed };
 
     // Verify e decay
     const d = math.expDecay(1.0, std.math.ln2, 1.0);

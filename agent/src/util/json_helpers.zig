@@ -16,16 +16,6 @@ pub fn getInt(value: std.json.Value, key: []const u8) ?i64 {
     };
 }
 
-/// Get a float field from a JSON value. Returns null if missing or not a number.
-pub fn getFloat(value: std.json.Value, key: []const u8) ?f64 {
-    const obj = value.object.get(key) orelse return null;
-    return switch (obj) {
-        .float => |v| v,
-        .integer => |v| @floatFromInt(v),
-        else => null,
-    };
-}
-
 /// Get a boolean field from a JSON value. Returns null if missing or not a bool.
 pub fn getBool(value: std.json.Value, key: []const u8) ?bool {
     const obj = value.object.get(key) orelse return null;
@@ -67,14 +57,6 @@ pub fn serialize(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     defer aw.deinit();
     try std.json.Stringify.value(value, .{}, &aw.writer);
-    return allocator.dupe(u8, aw.written());
-}
-
-/// Serialize a JSON Value to a pretty-printed string. Caller owns the returned slice.
-pub fn serializePretty(allocator: std.mem.Allocator, value: std.json.Value) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-    try std.json.Stringify.value(value, .{ .whitespace = .indent_2 }, &aw.writer);
     return allocator.dupe(u8, aw.written());
 }
 

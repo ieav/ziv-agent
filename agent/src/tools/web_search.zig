@@ -83,7 +83,3 @@ test "sourceOrder chains brave to ddg only with a key (T5.1)" {
     try std.testing.expect(keyless[0] == .duckduckgo);
     try std.testing.expect(keyless[1] == null);
 }
-
-fn webSearchIsConcurrencySafe(_: std.json.Value) bool {
-    return true;
-}

@@ -6,14 +6,6 @@ const llm = @import("../llm/mod.zig");
 
 // ──── Core types ────
 
-pub const ToolError = error{
-    InvalidInput,
-    PermissionDenied,
-    ExecutionFailed,
-    Timeout,
-    ToolNotFound,
-};
-
 pub const ToolResult = struct {
     output: []const u8,
     is_error: bool = false,

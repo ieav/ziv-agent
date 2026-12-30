@@ -3,11 +3,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Get current Unix timestamp in seconds.
-pub fn nowSeconds() i64 {
-    return @divTrunc(nowMillis(), 1000);
-}
-
 /// Get current Unix timestamp in milliseconds.
 const win32_time = struct {
     pub extern "kernel32" fn GetSystemTimeAsFileTime(lpFileTime: *std.os.windows.FILETIME) callconv(.winapi) void;
@@ -158,11 +153,6 @@ pub fn localDateTime(ts_ms: i64) DateTime {
         .minute = @intCast(tm.min),
         .weekday = @intCast(tm.wday),
     };
-}
-
-/// Calculate elapsed milliseconds since a start timestamp.
-pub fn elapsedSince(start_ms: i64) i64 {
-    return nowMillis() - start_ms;
 }
 
 /// 时长的人读口径（2026-12-06 统一——此前 12 处显示点各自手写 `{d}.{d}s`，

@@ -34,27 +34,6 @@ pub fn dataDir(allocator: std.mem.Allocator) ![]u8 {
     return std.fs.path.join(allocator, &.{ home, ".local", "share", "ziv" });
 }
 
-/// Get the cache directory (~/.cache/ziv or $XDG_CACHE_HOME/ziv).
-/// Caller owns the returned slice.
-pub fn cacheDir(allocator: std.mem.Allocator) ![]u8 {
-    if (builtin.os.tag == .windows) {
-        return knownFolder(allocator, "LOCALAPPDATA") orelse error.NoHomeDir;
-    }
-    if (env.get("XDG_CACHE_HOME")) |xdg| {
-        return std.fs.path.join(allocator, &.{ xdg, "ziv" });
-    }
-    const home = env.homeDir() orelse return error.NoHomeDir;
-    return std.fs.path.join(allocator, &.{ home, ".cache", "ziv" });
-}
-
-/// Get the checkpoints directory (for file history backups).
-/// Caller owns the returned slice.
-pub fn checkpointsDir(allocator: std.mem.Allocator) ![]u8 {
-    const data = try dataDir(allocator);
-    defer allocator.free(data);
-    return std.fs.path.join(allocator, &.{ data, "checkpoints" });
-}
-
 /// Ensure a directory exists (creates parents as needed).
 pub fn ensureDir(dir_path: []const u8, io: std.Io) !void {
     std.Io.Dir.createDirPath(std.Io.Dir.cwd(), io, dir_path) catch |err| switch (err) {
